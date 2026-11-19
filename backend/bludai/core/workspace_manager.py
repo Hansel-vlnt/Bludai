@@ -8,18 +8,7 @@ from contextvars import ContextVar
 from typing import Optional, List, Dict, Tuple, Any
 
 from bludai.core.skills_manager import skills_manager
-
-def safe_join_and_resolve(base: str, subpath: str) -> str:
-    resolved = os.path.normpath(os.path.join(base, subpath))
-    try:
-        common = os.path.commonpath([os.path.normpath(base), resolved])
-        if os.path.normcase(common) != os.path.normcase(os.path.normpath(base)):
-            raise ValueError("Access denied: path is outside the workspace.")
-    except ValueError as e:
-        if "drive" in str(e).lower() or "access denied" in str(e).lower():
-            raise ValueError("Access denied: path is outside the workspace.")
-        raise
-    return resolved
+from bludai.core.path_sanitizer import safe_join_and_resolve
 
 class WorkspaceManager:
     _instance = None
@@ -150,13 +139,7 @@ class WorkspaceManager:
 
     def read_file_content(self, target_file_path: str) -> dict:
         base = self.get_active_path()
-        full_path = safe_join_and_resolve(base, target_file_path) if not os.path.isabs(target_file_path) else os.path.normpath(target_file_path)
-        try:
-            common = os.path.commonpath([os.path.normpath(base), os.path.normpath(full_path)])
-            if os.path.normcase(common) != os.path.normcase(os.path.normpath(base)):
-                raise ValueError("Access denied: path is outside the workspace.")
-        except Exception:
-            raise ValueError("Access denied: path is outside the workspace.")
+        full_path = str(safe_join_and_resolve(base, target_file_path))
 
         if not os.path.exists(full_path):
             raise FileNotFoundError(f"File not found: {target_file_path}")
@@ -312,7 +295,7 @@ class WorkspaceManager:
     def get_directory_tree(self, subpath: str = "", max_depth: int = 1) -> dict:
         target_path = self.get_active_path()
         if subpath:
-            target_path = safe_join_and_resolve(target_path, subpath)
+            target_path = str(safe_join_and_resolve(target_path, subpath))
             
         def build_tree(path, depth):
             if depth > max_depth:

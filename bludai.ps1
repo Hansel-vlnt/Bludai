@@ -10,10 +10,8 @@ if (-not (Test-Path $PythonExe)) {
     $PythonExe = "python"
 }
 
-$Launcher = Join-Path $RootDir "backend\launcher.py"
-
 if ($Command -eq "start") {
-    & $PythonExe $Launcher
+    & $PythonExe -m bludai.launcher
 } elseif ($Command -eq "cli") {
     & $PythonExe -m bludai.cli cli
 } else {

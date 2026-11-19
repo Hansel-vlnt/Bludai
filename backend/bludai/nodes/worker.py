@@ -190,53 +190,41 @@ def execute_tools_node(state: AgentState, config: RunnableConfig = None) -> dict
     tool_ids = agent.get("tools", []) if agent else []
     bound_tools = resolve_tools(tool_ids)
 
+    from bludai.tools.artifact_tools import active_thread_id_ctx
+    token = active_thread_id_ctx.set(thread_id)
     tool_messages = []
-    for tc in last_ai.tool_calls:
-        t_name = tc.get("name")
-        t_args = tc.get("args", {})
-        t_id = tc.get("id")
+    try:
+        for tc in last_ai.tool_calls:
+            t_name = tc.get("name")
+            t_args = tc.get("args", {})
+            t_id = tc.get("id")
 
-        tool_to_run = next((t for t in bound_tools if t.name == t_name), None)
-        if tool_to_run:
-            if t_name == "run_terminal_command":
-                cmd = t_args.get("command", "")
-                if any(cmd.startswith(x) or f" {x}" in cmd for x in ["rm ", "rmdir ", "kill ", "git push --force"]):
-                    from langgraph.types import interrupt
-                    approval_payload = {
-                        "type": "permission_required",
-                        "agent": agent_name,
-                        "target": "Terminal",
-                        "scope": "destructive terminal command",
-                        "command": cmd,
-                        "options": ["Approve Once", "Always Allow", "Deny"]
-                    }
-                    user_choice = interrupt(approval_payload)
-                    choice = getattr(user_choice, "get", lambda x: None)("action") if isinstance(user_choice, dict) else user_choice
-                    if choice == "reject" or choice == "Deny":
-                        t_output = "Permission Denied by User."
-                        tool_msg = ToolMessage(content=str(t_output), name=t_name, tool_call_id=t_id)
-                        tool_messages.append(tool_msg)
-                        continue
-                        
-            try:
-                t_output = tool_to_run.invoke(t_args)
-                if t_name == "read_file" and isinstance(t_output, str) and len(t_output) > 12000:
-                    t_output = t_output[:6000] + f"\n\n... [Content truncated for LLM context: {len(t_output)} characters total. Showing head and tail] ...\n\n" + t_output[-4000:]
-            except Exception as e:
-                t_output = f"Error executing tool {t_name}: {e}"
-        else:
-            t_output = f"Permission Denied: Tool '{t_name}' is not assigned to agent '{agent_name}'."
+            tool_to_run = next((t for t in bound_tools if t.name == t_name), None)
+            if tool_to_run:
+                try:
+                    t_output = tool_to_run.invoke(t_args)
+                    if t_name == "read_file" and isinstance(t_output, str) and len(t_output) > 12000:
+                        t_output = t_output[:6000] + f"\n\n... [Content truncated for LLM context: {len(t_output)} characters total. Showing head and tail] ...\n\n" + t_output[-4000:]
+                except Exception as e:
+                    from langgraph.errors import GraphInterrupt
+                    if isinstance(e, GraphInterrupt):
+                        raise
+                    t_output = f"Error executing tool {t_name}: {e}"
+            else:
+                t_output = f"Permission Denied: Tool '{t_name}' is not assigned to agent '{agent_name}'."
 
-        tool_msg = ToolMessage(content=str(t_output), name=t_name, tool_call_id=t_id)
-        tool_messages.append(tool_msg)
+            tool_msg = ToolMessage(content=str(t_output), name=t_name, tool_call_id=t_id)
+            tool_messages.append(tool_msg)
 
-        emit_semantic_event(
-            thread_id=thread_id,
-            event_type="tool_execution",
-            node="ToolExecutor",
-            content=str(t_output),
-            metadata={"tool_name": t_name, "args": t_args, "agent": agent_name}
-        )
+            emit_semantic_event(
+                thread_id=thread_id,
+                event_type="tool_execution",
+                node="ToolExecutor",
+                content=str(t_output),
+                metadata={"tool_name": t_name, "args": t_args, "agent": agent_name}
+            )
+    finally:
+        active_thread_id_ctx.reset(token)
 
     return {
         "messages": tool_messages

@@ -1,4 +1,5 @@
 from langchain_core.tools import tool
+from bludai.core.path_sanitizer import safe_join_and_resolve
 from bludai.core.vector_store import vector_store
 from bludai.core.workspace_manager import workspace_manager
 
@@ -27,7 +28,11 @@ def index_project_codebase(path: str = ".") -> str:
     Scans the project files and generates vector embeddings to update the semantic code search index.
     Call this when new files have been created or modified significantly.
     """
-    target = workspace_manager.get_active_path() if path == "." else path
+    active_root = workspace_manager.get_active_path()
+    try:
+        target = str(safe_join_and_resolve(active_root, path))
+    except Exception as e:
+        return f"Error indexing codebase: Path traversal blocked: {e}"
     res = vector_store.index_codebase(target)
     return f"Successfully indexed {res.get('files', 0)} files into {res.get('chunks', 0)} vector embeddings in ChromaDB."
 

@@ -10,16 +10,42 @@ ENV_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "nine_router_base_url": "http://localhost:20128/v1",
     "default_model": "ag/gemini-3.8-flash",
+    "subagent_model": "",
     "default_temperature": 0.5,
     "max_tokens": 4096,
     "system_instructions": "You are Bludai, an elite autonomous AI software engineer and terminal assistant. Provide clean, modular, and robust code. Think step-by-step and maintain clarity. When reasoning through problems, formulating architectures, or planning solutions, wrap your preliminary thought process and internal monologue inside <think>...</think> tags before providing your final response.",
-    "execution_mode": "auto",  # "auto" or "supervised"
+    "execution_mode": "supervised",  # "supervised" or "auto"
     "max_steps": 25,
     "show_thinking": True,
-    "theme_accent": "cyan"     # "cyan", "green", "amber", "purple"
+    "theme_accent": "cyan",          # "cyan", "green", "amber", "purple"
+    "verify_citations": True,
+    "max_parallel_subagents": 5,
+    "default_subagent_budget": 8,
+    "search_provider": "auto",       # "auto", "tavily", "brave", "searxng"
+    "searxng_url": "",
 }
 
 from dotenv import load_dotenv
+
+
+def mask_secret(value: Optional[str]) -> str:
+    """Return a non-reversible masked preview of an API key or secret."""
+    if not value:
+        return ""
+    clean = str(value).strip()
+    if not clean:
+        return ""
+    if len(clean) <= 8:
+        return "*" * len(clean)
+    return f"{clean[:3]}...{clean[-4:]}"
+
+
+def is_masked_secret(value: Optional[str]) -> bool:
+    """Detect whether a client echoed back a previously masked secret string."""
+    if not value:
+        return False
+    clean = str(value).strip()
+    return ("..." in clean and len(clean) <= 16) or set(clean) == {"*"}
 
 class SettingsManager:
     def __init__(self):
@@ -37,8 +63,10 @@ class SettingsManager:
                 with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
                     saved = json.load(f)
                     # Safety check: ensure no API keys are ever read from JSON
-                    saved.pop("nine_router_api_key", None)
-                    saved.pop("api_key", None)
+                    saved = {
+                        k: v for k, v in saved.items()
+                        if not k.endswith("api_key") and k != "api_key"
+                    }
                     settings.update(saved)
             except Exception as e:
                 print(f"[SettingsManager] Failed to load settings from {SETTINGS_FILE}: {e}")
@@ -92,41 +120,70 @@ class SettingsManager:
         self.save_settings()
         return dict(self.settings)
 
-    def get_api_key(self) -> str:
-        """Reads API key strictly from environment or backend/.env file."""
+    def _get_env_secret(self, *env_vars: str) -> str:
+        """Reads a secret strictly from environment or backend/.env file."""
         if os.path.exists(ENV_FILE):
             load_dotenv(ENV_FILE, override=True)
-        return os.environ.get("NINE_ROUTER_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+        for var in env_vars:
+            val = os.environ.get(var)
+            if val:
+                return val
+        return ""
 
-    def set_api_key(self, api_key: str):
-        """Writes API key strictly to backend/.env file and updates current process environment."""
-        api_key = api_key.strip()
-        os.environ["NINE_ROUTER_API_KEY"] = api_key
-        os.environ["OPENAI_API_KEY"] = api_key
+    def _set_env_secrets(self, pairs: Dict[str, str]) -> None:
+        """Writes one or more secrets strictly to backend/.env and process environment."""
+        cleaned: Dict[str, str] = {}
+        for key, raw_val in pairs.items():
+            val = str(raw_val).replace("\r", "").replace("\n", "").strip()
+            cleaned[key] = val
+            os.environ[key] = val
 
         lines = []
-        found_nine = False
-        found_openai = False
-
+        found = set()
         if os.path.exists(ENV_FILE):
             with open(ENV_FILE, "r", encoding="utf-8") as f:
                 for line in f:
-                    if line.startswith("NINE_ROUTER_API_KEY="):
-                        lines.append(f'NINE_ROUTER_API_KEY="{api_key}"\n')
-                        found_nine = True
-                    elif line.startswith("OPENAI_API_KEY="):
-                        lines.append(f'OPENAI_API_KEY="{api_key}"\n')
-                        found_openai = True
+                    matched_key = next((k for k in cleaned if line.startswith(f"{k}=")), None)
+                    if matched_key is not None:
+                        lines.append(f'{matched_key}="{cleaned[matched_key]}"\n')
+                        found.add(matched_key)
                     else:
                         lines.append(line)
 
-        if not found_nine:
-            lines.append(f'NINE_ROUTER_API_KEY="{api_key}"\n')
-        if not found_openai:
-            lines.append(f'OPENAI_API_KEY="{api_key}"\n')
+        for key, val in cleaned.items():
+            if key not in found:
+                lines.append(f'{key}="{val}"\n')
 
         with open(ENV_FILE, "w", encoding="utf-8") as f:
             f.writelines(lines)
+
+    def get_api_key(self) -> str:
+        """Reads 9Router API key strictly from environment or backend/.env file."""
+        return self._get_env_secret("NINE_ROUTER_API_KEY", "OPENAI_API_KEY")
+
+    def set_api_key(self, api_key: str):
+        """Writes 9Router API key strictly to backend/.env file and updates process environment."""
+        self._set_env_secrets({"NINE_ROUTER_API_KEY": api_key, "OPENAI_API_KEY": api_key})
+
+    def get_tavily_api_key(self) -> str:
+        """Reads optional TAVILY_API_KEY strictly from environment or backend/.env."""
+        return self._get_env_secret("TAVILY_API_KEY")
+
+    def set_tavily_api_key(self, api_key: str):
+        """Writes optional TAVILY_API_KEY strictly to backend/.env."""
+        self._set_env_secrets({"TAVILY_API_KEY": api_key})
+
+    def get_brave_api_key(self) -> str:
+        """Reads optional BRAVE_API_KEY strictly from environment or backend/.env."""
+        return self._get_env_secret("BRAVE_API_KEY")
+
+    def set_brave_api_key(self, api_key: str):
+        """Writes optional BRAVE_API_KEY strictly to backend/.env."""
+        self._set_env_secrets({"BRAVE_API_KEY": api_key})
+
+    @staticmethod
+    def mask_secret(value: Optional[str]) -> str:
+        return mask_secret(value)
 
     def get_base_url(self) -> str:
         return self.settings.get("nine_router_base_url") or os.environ.get("NINE_ROUTER_BASE_URL", "http://localhost:20128/v1")

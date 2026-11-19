@@ -1,3 +1,4 @@
+import hashlib
 import os
 import glob
 from pathlib import Path
@@ -13,14 +14,23 @@ SUPPORTED_EXTENSIONS = {
     ".py": "python",
     ".jsx": "javascript",
     ".js": "javascript",
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".go": "go",
+    ".rs": "rust",
+    ".java": "java",
     ".css": "css",
     ".html": "html",
     ".md": "markdown",
     ".json": "json",
     ".toml": "toml",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+    ".sql": "sql",
+    ".txt": "text",
     ".sh": "bash",
     ".bat": "batch",
-    ".ps1": "powershell"
+    ".ps1": "powershell",
 }
 
 # Directories and patterns to strictly ignore
@@ -30,30 +40,53 @@ IGNORED_PATTERNS = {
     "openclaw", ".bludai_history", "package-lock.json"
 }
 
+def collection_name_for_workspace(workspace_path: str) -> str:
+    """Return a deterministic ChromaDB collection name scoped to a normalized workspace path."""
+    norm = os.path.normcase(os.path.normpath(os.path.abspath(workspace_path)))
+    digest = hashlib.sha1(norm.encode("utf-8")).hexdigest()[:10]
+    return f"bludai_code_{digest}"
+
+
 class VectorStoreManager:
     def __init__(self, persist_dir: str = VECTOR_DB_DIR):
         self.persist_dir = persist_dir
         os.makedirs(self.persist_dir, exist_ok=True)
-        
+
         # Initialize embedded persistent Chroma client
         self.client = chromadb.PersistentClient(path=self.persist_dir)
-        
+
         # Use fast, local, offline-capable MiniLM embeddings
         self.embed_fn = embedding_functions.DefaultEmbeddingFunction()
-        
-        # 1. Codebase collection for semantic code search (Code RAG)
-        self.code_coll = self.client.get_or_create_collection(
-            name="bludai_codebase",
-            embedding_function=self.embed_fn,
-            metadata={"hnsw:space": "cosine"}
-        )
-        
-        # 2. Semantic memory collection for cross-session facts and rules
+
+        # Semantic memory collection for cross-session facts and rules
         self.memory_coll = self.client.get_or_create_collection(
             name="bludai_semantic_memory",
             embedding_function=self.embed_fn,
-            metadata={"hnsw:space": "cosine"}
+            metadata={"hnsw:space": "cosine"},
         )
+
+    def _resolve_workspace_root(self, root_dir: Optional[str] = None) -> str:
+        if root_dir:
+            return os.path.normpath(os.path.abspath(root_dir))
+        try:
+            from bludai.core.workspace_manager import workspace_manager
+            return os.path.normpath(os.path.abspath(workspace_manager.get_active_path()))
+        except Exception:
+            return os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+
+    def get_code_collection(self, root_dir: Optional[str] = None):
+        """Return the workspace-scoped ChromaDB code collection."""
+        target_root = self._resolve_workspace_root(root_dir)
+        coll_name = collection_name_for_workspace(target_root)
+        return self.client.get_or_create_collection(
+            name=coll_name,
+            embedding_function=self.embed_fn,
+            metadata={"hnsw:space": "cosine"},
+        )
+
+    @property
+    def code_coll(self):
+        return self.get_code_collection()
 
     def _chunk_file(self, file_path: str, root_dir: str) -> List[Dict[str, Any]]:
         """Splits a source file into logical chunks with line number metadata."""
@@ -105,15 +138,14 @@ class VectorStoreManager:
         return chunks
 
     def index_codebase(self, root_dir: Optional[str] = None) -> Dict[str, Any]:
-        """Scans the project directory and indexes code into the vector store."""
-        if not root_dir:
-            # Default to Bludai project root (2 levels up from this file)
-            root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+        """Scans the workspace directory and indexes code into its workspace-scoped vector collection."""
+        target_root = self._resolve_workspace_root(root_dir)
+        coll_name = collection_name_for_workspace(target_root)
 
         all_chunks = []
         indexed_files = 0
 
-        for root, dirs, files in os.walk(root_dir):
+        for root, dirs, files in os.walk(target_root):
             # Prune ignored directories in-place
             dirs[:] = [d for d in dirs if d not in IGNORED_PATTERNS and not d.startswith(".")]
 
@@ -121,31 +153,32 @@ class VectorStoreManager:
                 ext = os.path.splitext(file)[1].lower()
                 if ext in SUPPORTED_EXTENSIONS and file not in IGNORED_PATTERNS and not file.startswith("."):
                     file_path = os.path.join(root, file)
-                    chunks = self._chunk_file(file_path, root_dir)
+                    chunks = self._chunk_file(file_path, target_root)
                     if chunks:
                         all_chunks.extend(chunks)
                         indexed_files += 1
 
         if not all_chunks:
-            return {"status": "success", "files": 0, "chunks": 0}
+            return {"status": "success", "files": 0, "chunks": 0, "root_dir": target_root, "collection": coll_name}
 
-        # Clear existing code index to keep it fresh
+        # Clear only this workspace's code index to keep it fresh without touching other workspaces
         try:
-            self.client.delete_collection("bludai_codebase")
-            self.code_coll = self.client.get_or_create_collection(
-                name="bludai_codebase",
-                embedding_function=self.embed_fn,
-                metadata={"hnsw:space": "cosine"}
-            )
+            self.client.delete_collection(coll_name)
         except Exception:
             pass
+
+        coll = self.client.get_or_create_collection(
+            name=coll_name,
+            embedding_function=self.embed_fn,
+            metadata={"hnsw:space": "cosine"},
+        )
 
         # Insert in batches of 100
         batch_size = 100
         total_chunks = len(all_chunks)
         for i in range(0, total_chunks, batch_size):
             batch = all_chunks[i:i + batch_size]
-            self.code_coll.add(
+            coll.add(
                 ids=[c["id"] for c in batch],
                 documents=[c["text"] for c in batch],
                 metadatas=[c["metadata"] for c in batch]
@@ -155,17 +188,20 @@ class VectorStoreManager:
             "status": "success",
             "files": indexed_files,
             "chunks": total_chunks,
-            "root_dir": root_dir
+            "root_dir": target_root,
+            "collection": coll_name,
         }
 
-    def search_code(self, query: str, n_results: int = 5) -> List[Dict[str, Any]]:
-        """Performs semantic similarity search against the indexed codebase."""
-        if self.code_coll.count() == 0:
+    def search_code(self, query: str, n_results: int = 5, root_dir: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Performs semantic similarity search against the workspace-scoped codebase index."""
+        coll = self.get_code_collection(root_dir)
+        count = coll.count()
+        if count == 0:
             return []
 
-        results = self.code_coll.query(
+        results = coll.query(
             query_texts=[query],
-            n_results=min(n_results, self.code_coll.count())
+            n_results=min(n_results, count)
         )
 
         formatted = []
@@ -217,10 +253,12 @@ class VectorStoreManager:
             return results["documents"][0]
         return []
 
-    def get_stats(self) -> Dict[str, Any]:
-        """Returns statistics about current vector collections."""
+    def get_stats(self, root_dir: Optional[str] = None) -> Dict[str, Any]:
+        """Returns statistics about current workspace-scoped vector collections."""
+        coll = self.get_code_collection(root_dir)
         return {
-            "codebase_chunks": self.code_coll.count(),
+            "codebase_chunks": coll.count(),
+            "collection": coll.name,
             "semantic_memories": self.memory_coll.count(),
             "storage_path": self.persist_dir
         }

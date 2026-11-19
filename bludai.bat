@@ -14,7 +14,7 @@ echo          .\bludai cli   (untuk Terminal CLI)
 exit /b 1
 
 :run_start
-"%PYTHON_EXE%" "%ROOT_DIR%backend\launcher.py"
+"%PYTHON_EXE%" -m bludai.launcher
 exit /b %ERRORLEVEL%
 
 :run_cli
