@@ -14,17 +14,19 @@ from bludai.tools.artifact_tools import active_thread_id_ctx
 console = Console()
 
 DESTRUCTIVE_PATTERNS = [
-    re.compile(r"(?:^|[;&|(\s])rm\s+", re.IGNORECASE),
+    re.compile(r"(?:^|[;&|(\s])(?:rm|ri|del|erase)\s+", re.IGNORECASE),
     re.compile(r"(?:^|[;&|(\s])(?:rmdir|rd)\b", re.IGNORECASE),
-    re.compile(r"(?:^|[;&|(\s])del\s+", re.IGNORECASE),
     re.compile(r"(?:^|[;&|(\s])remove-item\b", re.IGNORECASE),
     re.compile(r"(?:^|[;&|(\s])format-[a-z0-9_-]+", re.IGNORECASE),
+    re.compile(r"(?:^|[;&|(\s])format(?:\.com|\.exe)?(?:\s+/\S+)*\s+[a-z]:", re.IGNORECASE),
     re.compile(r"(?:^|[;&|(\s])kill\s+", re.IGNORECASE),
-    re.compile(r"(?:^|[;&|(\s])stop-process\b", re.IGNORECASE),
+    re.compile(r"(?:^|[;&|(\s])(?:stop-process|taskkill)\b", re.IGNORECASE),
     re.compile(r"\bgit\s+push\b[^\n;&|]*(?:--force(?:-with-lease)?|\s-f(?:\s|$))", re.IGNORECASE),
     re.compile(r"\bgit\s+reset\b[^\n;&|]*--hard\b", re.IGNORECASE),
-    re.compile(r"(?:^|[;&|(\s])invoke-expression\b", re.IGNORECASE),
-    re.compile(r"(?:^|[;&|(\s])iex\s+", re.IGNORECASE),
+    re.compile(r"\bgit\s+clean\b", re.IGNORECASE),
+    re.compile(r"\bgit\s+checkout\b[^\n;&|]*\s--(?:\s|$)", re.IGNORECASE),
+    re.compile(r"(?i:\bgit\s+branch\b)[^\n;&|]*(?:\s-D(?:\s|$)|(?i:--delete\s+--force|--force\s+--delete))"),
+    re.compile(r"(?:^|[;&|(\s])(?:invoke-expression|iex)(?:[\s(]|$)", re.IGNORECASE),
     re.compile(r"\b(?:curl|wget|irm|invoke-webrequest)\b[^|\n]*\|", re.IGNORECASE),
 ]
 

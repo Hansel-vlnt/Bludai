@@ -21,7 +21,15 @@ HEADERS = {
 }
 
 MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024  # 2 MB cap for web_fetch
-SKIP_HTML_TAGS = {"script", "style", "noscript", "svg", "nav", "footer"}
+RAW_SKIP_TAGS = {"script", "style", "noscript"}
+CONTAINER_SKIP_TAGS = {"svg", "nav", "footer"}
+SKIP_HTML_TAGS = RAW_SKIP_TAGS | CONTAINER_SKIP_TAGS
+LANDMARK_BREAK_TAGS = {"main", "article", "body", "header"}
+HTML_BREAK_SVG_TAGS = {
+    "main", "article", "section", "body", "div", "p", "ul", "ol", "table",
+    "form", "header", "footer", "nav", "h1", "h2", "h3", "h4", "h5", "h6",
+}
+UNWIND_PARENT_END_TAGS = {"header", "aside", "body", "html"}
 BLOCK_HTML_TAGS = {
     "p", "div", "br", "li", "tr", "section", "article", "main",
     "header", "blockquote", "pre", "h1", "h2", "h3", "h4", "h5", "h6",
@@ -29,25 +37,27 @@ BLOCK_HTML_TAGS = {
 
 
 class SSRFBlockedError(ValueError):
-    """Raised when a URL targets a disallowed scheme, localhost, or private IP."""
+    """Raised when a URL targets a disallowed scheme, localhost, or non-public IP."""
 
 
 def _is_blocked_ip(ip_str: str) -> bool:
-    ip = ipaddress.ip_address(ip_str)
+    clean_ip = ip_str.split("%", 1)[0]
+    ip = ipaddress.ip_address(clean_ip)
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     return (
-        ip.is_private
+        (not ip.is_global)
+        or ip.is_multicast
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
-        or ip.is_multicast
         or ip.is_reserved
         or ip.is_unspecified
     )
 
 
 def validate_public_url(url: str) -> str:
-    """Validate scheme and confirm DNS resolves exclusively to public IPs (anti-SSRF)."""
+    """Validate scheme and confirm DNS resolves exclusively to globally routable public IPs (anti-SSRF)."""
     cleaned = (url or "").strip()
     parsed = urlparse(cleaned)
     if parsed.scheme not in ("http", "https"):
@@ -60,13 +70,16 @@ def validate_public_url(url: str) -> str:
     if hostname == "localhost" or hostname.endswith((".localhost", ".local", ".internal")):
         raise SSRFBlockedError(f"Blocked local/internal hostname: '{hostname}'.")
 
-    # Fast check if hostname is already an IP literal
+    # Parse literal IP separately so SSRFBlockedError is never caught by ValueError
     try:
-        if _is_blocked_ip(hostname):
-            raise SSRFBlockedError(f"Blocked private or loopback IP address: '{hostname}'.")
-        return cleaned
+        ip_literal = ipaddress.ip_address(hostname.split("%", 1)[0])
     except ValueError:
-        pass  # Not a literal IP; resolve via DNS
+        ip_literal = None
+
+    if ip_literal is not None:
+        if _is_blocked_ip(str(ip_literal)):
+            raise SSRFBlockedError(f"Blocked non-public IP address: '{hostname}'.")
+        return cleaned
 
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     try:
@@ -78,9 +91,7 @@ def validate_public_url(url: str) -> str:
         raise ValueError(f"No IP addresses resolved for hostname '{hostname}'.")
 
     for info in addr_infos:
-        ip_str = info[4][0]
-        # Strip IPv6 scope ID if present (e.g. fe80::1%eth0)
-        ip_str = ip_str.split("%", 1)[0]
+        ip_str = info[4][0].split("%", 1)[0]
         if _is_blocked_ip(ip_str):
             raise SSRFBlockedError(
                 f"Blocked SSRF target: '{hostname}' resolved to non-public address '{ip_str}'."
@@ -160,21 +171,44 @@ class _DDGLiteParser(HTMLParser):
 
 
 class _ReadableHTMLParser(HTMLParser):
-    """Stdlib HTMLParser that extracts title and readable text, stripping boilerplate tags."""
+    """
+    Stdlib HTMLParser that extracts title and readable text while stripping
+    boilerplate tags and recovering cleanly from unclosed <nav>/<footer>/<svg>.
+    """
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self._skip_depth = 0
+        self._skip_stack: List[str] = []
+        self._in_foreign_object = False
         self._in_title = False
         self._title_parts: List[str] = []
         self._chunks: List[str] = []
 
+    def _unwind_container_skips(self, break_tag: str) -> None:
+        while self._skip_stack:
+            top = self._skip_stack[-1]
+            if top in ("nav", "footer") and (break_tag in LANDMARK_BREAK_TAGS or break_tag == top):
+                self._skip_stack.pop()
+            elif top == "svg" and break_tag in HTML_BREAK_SVG_TAGS and not self._in_foreign_object:
+                self._skip_stack.pop()
+            else:
+                break
+
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         t = tag.lower()
+        if self._skip_stack:
+            if self._skip_stack[-1] == "svg" and t == "foreignobject":
+                self._in_foreign_object = True
+                return
+            self._unwind_container_skips(t)
+
         if t in SKIP_HTML_TAGS:
-            self._skip_depth += 1
+            # Don't push structural tags inside raw-text script/style blocks
+            if not (self._skip_stack and self._skip_stack[-1] in RAW_SKIP_TAGS):
+                self._skip_stack.append(t)
             return
-        if self._skip_depth > 0:
+
+        if self._skip_stack:
             return
         if t == "title":
             self._in_title = True
@@ -183,17 +217,31 @@ class _ReadableHTMLParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if t in SKIP_HTML_TAGS:
-            if self._skip_depth > 0:
-                self._skip_depth -= 1
+        if t == "foreignobject":
+            self._in_foreign_object = False
             return
+
+        if t in self._skip_stack:
+            # Pop back through the matching open skip tag (also unwinds unclosed inner skip tags)
+            idx = len(self._skip_stack) - 1 - self._skip_stack[::-1].index(t)
+            self._skip_stack = self._skip_stack[:idx]
+            if t == "svg":
+                self._in_foreign_object = False
+            return
+
+        if t in UNWIND_PARENT_END_TAGS and self._skip_stack:
+            while self._skip_stack and self._skip_stack[-1] in CONTAINER_SKIP_TAGS:
+                popped = self._skip_stack.pop()
+                if popped == "svg":
+                    self._in_foreign_object = False
+
         if t == "title":
             self._in_title = False
-        elif self._skip_depth == 0 and t in BLOCK_HTML_TAGS:
+        elif not self._skip_stack and t in BLOCK_HTML_TAGS:
             self._chunks.append("\n")
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth > 0:
+        if self._skip_stack:
             return
         if self._in_title:
             self._title_parts.append(data)
@@ -203,7 +251,6 @@ class _ReadableHTMLParser(HTMLParser):
     def extract(self) -> Tuple[str, str]:
         title = " ".join("".join(self._title_parts).split()).strip()
         raw_text = "".join(self._chunks)
-        # Normalize horizontal whitespace per line and collapse excessive blank lines
         cleaned_lines = []
         blank_run = 0
         for line in raw_text.splitlines():
@@ -218,9 +265,9 @@ class _ReadableHTMLParser(HTMLParser):
         return title, "\n".join(cleaned_lines).strip()
 
 
-def _search_tavily(query: str, max_results: int, api_key: str) -> List[Dict[str, str]]:
+def _search_tavily(query: str, max_results: int, api_key: str) -> Tuple[List[Dict[str, str]], Optional[str]]:
     if not api_key:
-        return []
+        return [], "TAVILY_API_KEY is not configured."
     try:
         with httpx.Client(timeout=12.0) as client:
             resp = client.post(
@@ -228,9 +275,10 @@ def _search_tavily(query: str, max_results: int, api_key: str) -> List[Dict[str,
                 json={"api_key": api_key, "query": query, "max_results": max_results},
             )
             if resp.status_code != 200:
-                return []
+                detail = resp.text[:160].strip()
+                return [], f"HTTP {resp.status_code}" + (f": {detail}" if detail else "")
             data = resp.json()
-            return [
+            results = [
                 {
                     "title": str(item.get("title") or "").strip(),
                     "url": str(item.get("url") or "").strip(),
@@ -239,13 +287,14 @@ def _search_tavily(query: str, max_results: int, api_key: str) -> List[Dict[str,
                 for item in data.get("results", [])[:max_results]
                 if item.get("url") or item.get("title")
             ]
-    except Exception:
-        return []
+            return results, None
+    except Exception as exc:
+        return [], str(exc)
 
 
-def _search_brave(query: str, max_results: int, api_key: str) -> List[Dict[str, str]]:
+def _search_brave(query: str, max_results: int, api_key: str) -> Tuple[List[Dict[str, str]], Optional[str]]:
     if not api_key:
-        return []
+        return [], "BRAVE_API_KEY is not configured."
     try:
         headers = {
             "Accept": "application/json",
@@ -257,10 +306,11 @@ def _search_brave(query: str, max_results: int, api_key: str) -> List[Dict[str, 
                 params={"q": query, "count": max_results},
             )
             if resp.status_code != 200:
-                return []
+                detail = resp.text[:160].strip()
+                return [], f"HTTP {resp.status_code}" + (f": {detail}" if detail else "")
             data = resp.json()
             web_results = data.get("web", {}).get("results", [])
-            return [
+            results = [
                 {
                     "title": str(item.get("title") or "").strip(),
                     "url": str(item.get("url") or "").strip(),
@@ -269,21 +319,23 @@ def _search_brave(query: str, max_results: int, api_key: str) -> List[Dict[str, 
                 for item in web_results[:max_results]
                 if item.get("url") or item.get("title")
             ]
-    except Exception:
-        return []
+            return results, None
+    except Exception as exc:
+        return [], str(exc)
 
 
-def _search_searxng(query: str, max_results: int, base_url: str) -> List[Dict[str, str]]:
+def _search_searxng(query: str, max_results: int, base_url: str) -> Tuple[List[Dict[str, str]], Optional[str]]:
     if not base_url:
-        return []
+        return [], "searxng_url is not configured."
     endpoint = base_url.rstrip("/") + "/search"
     try:
         with httpx.Client(timeout=12.0, headers=HEADERS) as client:
             resp = client.get(endpoint, params={"q": query, "format": "json"})
             if resp.status_code != 200:
-                return []
+                detail = resp.text[:160].strip()
+                return [], f"HTTP {resp.status_code}" + (f": {detail}" if detail else "")
             data = resp.json()
-            return [
+            results = [
                 {
                     "title": str(item.get("title") or "").strip(),
                     "url": str(item.get("url") or "").strip(),
@@ -292,8 +344,9 @@ def _search_searxng(query: str, max_results: int, base_url: str) -> List[Dict[st
                 for item in data.get("results", [])[:max_results]
                 if item.get("url") or item.get("title")
             ]
-    except Exception:
-        return []
+            return results, None
+    except Exception as exc:
+        return [], str(exc)
 
 
 def _search_duckduckgo_lite(query: str, max_results: int) -> List[Dict[str, str]]:
@@ -341,12 +394,32 @@ def _search_wikipedia(query: str, max_results: int = 3) -> List[Dict[str, str]]:
         return []
 
 
+def _format_search_results(
+    query: str,
+    source_label: str,
+    results: List[Dict[str, str]],
+    warnings: Optional[List[str]] = None,
+) -> str:
+    output = [f"### Live Web Search Results ({source_label}) for: '{query}'\n"]
+    if warnings:
+        output.append(f"> Warning: {'; '.join(warnings)} (fell back to {source_label})\n")
+    for idx, r in enumerate(results, 1):
+        output.append(f"**[{idx}] {r['title']}**")
+        if r.get("url"):
+            output.append(f"Link: {r['url']}")
+        if r.get("snippet"):
+            output.append(f"Summary: {r['snippet']}\n")
+        else:
+            output.append("")
+    return "\n".join(output)
+
+
 @tool
 def web_search(query: str, max_results: int = 5) -> str:
     """
     Search the live internet for up-to-date information, documentation, releases, and facts.
-    Automatically selects Tavily, Brave Search, or SearXNG if configured, otherwise falls back
-    to zero-config DuckDuckGo HTML Lite and Wikipedia OpenSearch.
+    Supports explicit provider selection (tavily, brave, searxng) with visible error reporting,
+    or 'auto' mode falling back through configured APIs to DuckDuckGo HTML Lite and Wikipedia.
     """
     query = (query or "").strip()
     if not query:
@@ -359,18 +432,50 @@ def web_search(query: str, max_results: int = 5) -> str:
     tavily_key = settings_manager.get_tavily_api_key()
     brave_key = settings_manager.get_brave_api_key()
 
+    # Explicit provider selection: surface errors directly instead of silently hiding 401/429
+    explicit_providers = {
+        "tavily": ("Tavily", lambda: _search_tavily(query, limit, tavily_key)),
+        "brave": ("Brave Search", lambda: _search_brave(query, limit, brave_key)),
+        "searxng": ("SearXNG", lambda: _search_searxng(query, limit, searxng_url)),
+    }
+    if provider in explicit_providers:
+        label, fn = explicit_providers[provider]
+        results, err = fn()
+        if err:
+            return (
+                f"Error: Configured search provider '{label}' failed ({err}). "
+                f"Check your API key/endpoint settings or switch search_provider to 'auto'."
+            )
+        if not results:
+            return f"No live search results found via {label} for: '{query}'."
+        return _format_search_results(query, label, results)
+
+    # Auto mode: try configured APIs first, surfacing warnings if they fail before falling back
     results: List[Dict[str, str]] = []
     source_label = ""
+    warnings: List[str] = []
 
-    if provider in ("auto", "tavily") and tavily_key:
-        results = _search_tavily(query, limit, tavily_key)
-        source_label = "Tavily"
-    if not results and provider in ("auto", "brave") and brave_key:
-        results = _search_brave(query, limit, brave_key)
-        source_label = "Brave Search"
-    if not results and provider in ("auto", "searxng") and searxng_url:
-        results = _search_searxng(query, limit, searxng_url)
-        source_label = "SearXNG"
+    if tavily_key:
+        results, err = _search_tavily(query, limit, tavily_key)
+        if results:
+            source_label = "Tavily"
+        elif err:
+            warnings.append(f"Tavily failed ({err})")
+
+    if not results and brave_key:
+        results, err = _search_brave(query, limit, brave_key)
+        if results:
+            source_label = "Brave Search"
+        elif err:
+            warnings.append(f"Brave Search failed ({err})")
+
+    if not results and searxng_url:
+        results, err = _search_searxng(query, limit, searxng_url)
+        if results:
+            source_label = "SearXNG"
+        elif err:
+            warnings.append(f"SearXNG failed ({err})")
+
     if not results:
         results = _search_duckduckgo_lite(query, limit)
         source_label = "DuckDuckGo"
@@ -379,26 +484,18 @@ def web_search(query: str, max_results: int = 5) -> str:
         source_label = "Wikipedia"
 
     if not results:
+        if warnings:
+            return f"No live search results found for: '{query}'. Provider errors: {'; '.join(warnings)}"
         return f"No live search results found for: '{query}'."
 
-    output = [f"### Live Web Search Results ({source_label}) for: '{query}'\n"]
-    for idx, r in enumerate(results, 1):
-        output.append(f"**[{idx}] {r['title']}**")
-        if r.get("url"):
-            output.append(f"Link: {r['url']}")
-        if r.get("snippet"):
-            output.append(f"Summary: {r['snippet']}\n")
-        else:
-            output.append("")
-
-    return "\n".join(output)
+    return _format_search_results(query, source_label, results, warnings=warnings)
 
 
 @tool
 def web_fetch(url: str, max_chars: int = 12000) -> str:
     """
     Fetches and extracts readable text from a public http/https webpage.
-    Blocks localhost, private LAN IPs, and non-HTTP schemes to prevent SSRF.
+    Blocks localhost, private/CGNAT LAN IPs, and non-HTTP schemes to prevent SSRF.
     """
     try:
         validated_url = validate_public_url(url)

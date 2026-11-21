@@ -3,11 +3,12 @@ import os
 import re
 import shutil
 import subprocess
-from typing import List
+from pathlib import Path
+from typing import Callable, List
 from langchain_core.tools import tool
 from rich.console import Console
 
-from bludai.core.path_sanitizer import safe_join_and_resolve
+from bludai.core.path_sanitizer import is_within_base, safe_join_and_resolve
 from bludai.core.workspace_manager import workspace_manager
 
 console = Console()
@@ -22,7 +23,9 @@ PRUNE_DIRS = {
     "build",
     ".cache",
 }
+SENSITIVE_FILE_GLOBS = (".env", ".env.*", "*.pem", "*.key")
 MAX_READ_CHARS = 12000
+MAX_READ_FILE_BYTES = 5 * 1024 * 1024  # 5 MB safety limit for read_file
 MAX_LIST_ENTRIES = 200
 
 
@@ -33,6 +36,69 @@ def _enforce_jail(filepath: str) -> str:
         return str(abs_path)
     except Exception as e:
         raise PermissionError(f"Path traversal blocked: {e}")
+
+
+def is_sensitive_file(filename: str) -> bool:
+    """Return True for credential/secret files excluded from search by default."""
+    low = (filename or "").strip().lower()
+    return any(fnmatch.fnmatch(low, pat) for pat in SENSITIVE_FILE_GLOBS)
+
+
+def is_binary_file(filepath: str) -> bool:
+    try:
+        with open(filepath, "rb") as f:
+            return b"\x00" in f.read(4096)
+    except OSError:
+        return True
+
+
+def _compile_file_glob(file_glob: str) -> Callable[[str, str], bool]:
+    """
+    Compile a glob like '*.py', '**/*.py', 'sub/*.py', or 'a/**/*.py' into a
+    matcher(rel_from_search, rel_from_root) matching ripgrep's -g semantics.
+    """
+    g = (file_glob or "").strip().replace("\\", "/")
+    if not g or g == "*":
+        return lambda _rel_search, _rel_root: True
+
+    if "/" not in g:
+        return lambda rel_search, _rel_root: fnmatch.fnmatch(os.path.basename(rel_search), g)
+
+    pattern_str = g.lstrip("/")
+    if pattern_str.startswith("./"):
+        pattern_str = pattern_str[2:]
+
+    regex_parts: List[str] = ["^"]
+    i = 0
+    n = len(pattern_str)
+    while i < n:
+        if pattern_str[i : i + 3] == "**/":
+            regex_parts.append("(?:.*/)?")
+            i += 3
+        elif pattern_str[i : i + 3] == "/**" and i + 3 == n:
+            regex_parts.append("(?:/.*)?")
+            i += 3
+        elif pattern_str[i : i + 2] == "**":
+            regex_parts.append(".*")
+            i += 2
+        elif pattern_str[i] == "*":
+            regex_parts.append("[^/]*")
+            i += 1
+        elif pattern_str[i] == "?":
+            regex_parts.append("[^/]")
+            i += 1
+        else:
+            regex_parts.append(re.escape(pattern_str[i]))
+            i += 1
+    regex_parts.append("$")
+    compiled = re.compile("".join(regex_parts))
+
+    def _matches(rel_search: str, rel_root: str) -> bool:
+        rs = rel_search.replace("\\", "/").lstrip("./")
+        rr = rel_root.replace("\\", "/").lstrip("./")
+        return bool(compiled.match(rs) or compiled.match(rr))
+
+    return _matches
 
 
 def format_line_slice(
@@ -80,11 +146,17 @@ def format_line_slice(
     header = f"[{label} | Lines {start}-{actual_end} of {total_lines}]"
     body = "\n".join(out_lines)
     if char_capped:
-        next_end = min(total_lines, next_start + 249)
-        footer = (
-            f"\n... [Output capped at {max_chars:,} chars. "
-            f"Call {tool_hint} with start_line={next_start}, end_line={next_end} to continue.]"
-        )
+        if next_start <= total_lines:
+            next_end = min(total_lines, next_start + 249)
+            footer = (
+                f"\n... [Output capped at {max_chars:,} chars. "
+                f"Call {tool_hint} with start_line={next_start}, end_line={next_end} to continue.]"
+            )
+        else:
+            footer = (
+                f"\n... [Output capped at {max_chars:,} chars on final line {actual_end} of {total_lines}. "
+                f"Line exceeds character limit; use grep_search for targeted inspection.]"
+            )
         return f"{header}\n{body}{footer}"
     if actual_end < total_lines:
         next_end = min(total_lines, actual_end + 250)
@@ -125,6 +197,16 @@ def read_file(filepath: str, start_line: int = 1, end_line: int = 250) -> str:
             return f"Error: File does not exist at {filepath}"
         if os.path.isdir(abs_path):
             return f"Error: '{filepath}' is a directory. Use list_dir instead."
+
+        file_size = os.path.getsize(abs_path)
+        if file_size > MAX_READ_FILE_BYTES:
+            return (
+                f"Error: File '{filepath}' is too large to read directly "
+                f"({file_size:,} bytes; limit is {MAX_READ_FILE_BYTES:,} bytes). "
+                f"Use grep_search to locate specific lines."
+            )
+        if is_binary_file(abs_path):
+            return f"Error: File '{filepath}' appears to be a binary file and cannot be read as text."
 
         with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
             lines = f.readlines()
@@ -212,7 +294,8 @@ def replace_content(
 def list_dir(path: str = ".", max_depth: int = 2) -> str:
     """
     Lists files and subdirectories inside the active workspace up to max_depth.
-    Automatically skips noisy folders (.git, node_modules, .venv, __pycache__, dist, build).
+    Automatically skips noisy folders (.git, node_modules, .venv, __pycache__, dist, build)
+    and rejects symlinks or Windows NTFS junctions escaping the workspace.
     """
     try:
         abs_path = _enforce_jail(path)
@@ -223,6 +306,7 @@ def list_dir(path: str = ".", max_depth: int = 2) -> str:
 
         depth_limit = max(1, min(int(max_depth), 6))
         active_root = workspace_manager.get_active_path()
+        base_root = Path(active_root).resolve(strict=True)
         rel_root = os.path.relpath(abs_path, active_root).replace("\\", "/")
         if rel_root == ".":
             rel_root = os.path.basename(active_root) or "."
@@ -247,6 +331,8 @@ def list_dir(path: str = ".", max_depth: int = 2) -> str:
                 if name in PRUNE_DIRS:
                     continue
                 full = os.path.join(curr_dir, name)
+                if not is_within_base(full, base_root):
+                    continue
                 if os.path.isdir(full):
                     dirs.append((name, full))
                 else:
@@ -290,18 +376,11 @@ def list_dir(path: str = ".", max_depth: int = 2) -> str:
         return f"Error listing directory: {e}"
 
 
-def _is_binary_file(filepath: str) -> bool:
-    try:
-        with open(filepath, "rb") as f:
-            return b"\x00" in f.read(4096)
-    except OSError:
-        return True
-
-
 def _grep_with_rg(
     pattern: str,
     abs_path: str,
     active_root: str,
+    base_root: Path,
     file_glob: str,
     max_results: int,
 ) -> tuple[bool, List[str], bool]:
@@ -316,11 +395,12 @@ def _grep_with_rg(
         "--no-heading",
         "--color=never",
         "--no-messages",
-        "--no-ignore",
         "--max-columns=300",
     ]
     for pruned in sorted(PRUNE_DIRS):
         cmd.extend(["-g", f"!{pruned}/**", "-g", f"!{pruned}"])
+    for secret_glob in SENSITIVE_FILE_GLOBS:
+        cmd.extend(["-g", f"!{secret_glob}"])
     if file_glob and file_glob != "*":
         cmd.extend(["-g", file_glob])
     cmd.extend(["--", pattern, abs_path])
@@ -351,10 +431,12 @@ def _grep_with_rg(
         if not m:
             continue
         fpath, line_no, text = m.group(1), m.group(2), m.group(3)
+        if is_sensitive_file(os.path.basename(fpath)) or not is_within_base(fpath, base_root):
+            continue
         try:
             rel = os.path.relpath(fpath, active_root).replace("\\", "/")
         except ValueError:
-            rel = fpath.replace("\\", "/")
+            continue
         if len(matches) >= max_results:
             truncated = True
             break
@@ -372,7 +454,8 @@ def grep_search(
 ) -> str:
     """
     Searches workspace files for lines matching a regular expression pattern.
-    Returns matches as 'filepath:line_number: line_text', skipping binary and build directories.
+    Returns matches as 'filepath:line_number: line_text', skipping binary files,
+    sensitive secret files (.env*, *.pem, *.key), build directories, and symlinks/junctions.
     """
     try:
         if not pattern:
@@ -389,16 +472,26 @@ def grep_search(
 
         limit = max(1, min(int(max_results), 200))
         active_root = workspace_manager.get_active_path()
+        base_root = Path(active_root).resolve(strict=True)
 
-        used_rg, matches, truncated = _grep_with_rg(pattern, abs_path, active_root, file_glob, limit)
+        if os.path.isfile(abs_path) and is_sensitive_file(os.path.basename(abs_path)):
+            return f"No matches found for pattern '{pattern}' in '{path}' (sensitive secret files are excluded by default)."
+
+        used_rg, matches, truncated = _grep_with_rg(pattern, abs_path, active_root, base_root, file_glob, limit)
 
         if not used_rg:
             matches = []
             truncated = False
+            glob_matches = _compile_file_glob(file_glob)
 
             def scan_file(fpath: str) -> None:
                 nonlocal truncated
-                if truncated or _is_binary_file(fpath):
+                if truncated:
+                    return
+                fname = os.path.basename(fpath)
+                if is_sensitive_file(fname) or not is_within_base(fpath, base_root):
+                    return
+                if is_binary_file(fpath):
                     return
                 rel = os.path.relpath(fpath, active_root).replace("\\", "/")
                 try:
@@ -413,15 +506,24 @@ def grep_search(
                     return
 
             if os.path.isfile(abs_path):
-                if not file_glob or file_glob == "*" or fnmatch.fnmatch(os.path.basename(abs_path), file_glob):
+                rel_root = os.path.relpath(abs_path, active_root).replace("\\", "/")
+                if glob_matches(os.path.basename(abs_path), rel_root):
                     scan_file(abs_path)
             else:
                 for root, dirs, files in os.walk(abs_path):
-                    dirs[:] = sorted(d for d in dirs if d not in PRUNE_DIRS)
+                    dirs[:] = sorted(
+                        d for d in dirs
+                        if d not in PRUNE_DIRS and is_within_base(os.path.join(root, d), base_root)
+                    )
                     for fname in sorted(files):
-                        if file_glob and file_glob != "*" and not fnmatch.fnmatch(fname, file_glob):
+                        if is_sensitive_file(fname):
                             continue
-                        scan_file(os.path.join(root, fname))
+                        fpath = os.path.join(root, fname)
+                        rel_search = os.path.relpath(fpath, abs_path).replace("\\", "/")
+                        rel_root = os.path.relpath(fpath, active_root).replace("\\", "/")
+                        if not glob_matches(rel_search, rel_root):
+                            continue
+                        scan_file(fpath)
                         if truncated:
                             break
                     if truncated:

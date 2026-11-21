@@ -6,7 +6,12 @@ from typing import Optional
 from langchain_core.tools import tool
 
 from bludai.core.path_sanitizer import safe_join_and_resolve
-from bludai.tools.file_tools import MAX_READ_CHARS, format_line_slice
+from bludai.tools.file_tools import (
+    MAX_READ_CHARS,
+    MAX_READ_FILE_BYTES,
+    format_line_slice,
+    is_binary_file,
+)
 
 ARTIFACTS_ROOT = os.environ.get(
     "BLUDAI_ARTIFACTS_DIR",
@@ -84,6 +89,15 @@ def read_artifact(filename: str, start_line: int = 1, end_line: int = 250) -> st
             return f"Error: Artifact not found: artifact://{clean_name}"
         if target.is_dir():
             return f"Error: '{clean_name}' is a directory, not an artifact file."
+
+        file_size = target.stat().st_size
+        if file_size > MAX_READ_FILE_BYTES:
+            return (
+                f"Error: Artifact '{clean_name}' is too large to read directly "
+                f"({file_size:,} bytes; limit is {MAX_READ_FILE_BYTES:,} bytes)."
+            )
+        if is_binary_file(str(target)):
+            return f"Error: Artifact '{clean_name}' appears to be binary and cannot be read as text."
 
         lines = target.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
         rel_name = target.relative_to(thread_dir).as_posix()

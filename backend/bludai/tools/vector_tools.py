@@ -33,7 +33,7 @@ def index_project_codebase(path: str = ".") -> str:
         target = str(safe_join_and_resolve(active_root, path))
     except Exception as e:
         return f"Error indexing codebase: Path traversal blocked: {e}"
-    res = vector_store.index_codebase(target)
+    res = vector_store.index_codebase(root_dir=active_root, scan_dir=target)
     return f"Successfully indexed {res.get('files', 0)} files into {res.get('chunks', 0)} vector embeddings in ChromaDB."
 
 vector_tools = [semantic_code_search, index_project_codebase]

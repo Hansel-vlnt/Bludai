@@ -203,8 +203,6 @@ def execute_tools_node(state: AgentState, config: RunnableConfig = None) -> dict
             if tool_to_run:
                 try:
                     t_output = tool_to_run.invoke(t_args)
-                    if t_name == "read_file" and isinstance(t_output, str) and len(t_output) > 12000:
-                        t_output = t_output[:6000] + f"\n\n... [Content truncated for LLM context: {len(t_output)} characters total. Showing head and tail] ...\n\n" + t_output[-4000:]
                 except Exception as e:
                     from langgraph.errors import GraphInterrupt
                     if isinstance(e, GraphInterrupt):

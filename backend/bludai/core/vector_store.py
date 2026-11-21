@@ -137,31 +137,58 @@ class VectorStoreManager:
 
         return chunks
 
-    def index_codebase(self, root_dir: Optional[str] = None) -> Dict[str, Any]:
-        """Scans the workspace directory and indexes code into its workspace-scoped vector collection."""
-        target_root = self._resolve_workspace_root(root_dir)
-        coll_name = collection_name_for_workspace(target_root)
+    def index_codebase(
+        self,
+        root_dir: Optional[str] = None,
+        scan_dir: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Scans the workspace directory (or a subpath within it) and indexes code into the
+        workspace-root-scoped ChromaDB collection, always clearing stale entries first.
+        """
+        from bludai.core.path_sanitizer import is_within_base
+
+        workspace_root = self._resolve_workspace_root(root_dir)
+        base_root = Path(workspace_root).resolve(strict=True)
+        target_scan = os.path.normpath(os.path.abspath(scan_dir)) if scan_dir else workspace_root
+        if not is_within_base(target_scan, base_root):
+            raise ValueError(f"Scan directory '{target_scan}' is outside workspace root '{workspace_root}'.")
+
+        coll_name = collection_name_for_workspace(workspace_root)
 
         all_chunks = []
         indexed_files = 0
 
-        for root, dirs, files in os.walk(target_root):
-            # Prune ignored directories in-place
-            dirs[:] = [d for d in dirs if d not in IGNORED_PATTERNS and not d.startswith(".")]
+        if os.path.isfile(target_scan):
+            fname = os.path.basename(target_scan)
+            ext = os.path.splitext(fname)[1].lower()
+            if ext in SUPPORTED_EXTENSIONS and fname not in IGNORED_PATTERNS and not fname.startswith("."):
+                chunks = self._chunk_file(target_scan, workspace_root)
+                if chunks:
+                    all_chunks.extend(chunks)
+                    indexed_files += 1
+        else:
+            for root, dirs, files in os.walk(target_scan):
+                # Prune ignored directories, hidden dirs, and symlinks/NTFS junctions
+                dirs[:] = [
+                    d for d in dirs
+                    if d not in IGNORED_PATTERNS
+                    and not d.startswith(".")
+                    and is_within_base(os.path.join(root, d), base_root)
+                ]
 
-            for file in files:
-                ext = os.path.splitext(file)[1].lower()
-                if ext in SUPPORTED_EXTENSIONS and file not in IGNORED_PATTERNS and not file.startswith("."):
-                    file_path = os.path.join(root, file)
-                    chunks = self._chunk_file(file_path, target_root)
-                    if chunks:
-                        all_chunks.extend(chunks)
-                        indexed_files += 1
+                for file in files:
+                    ext = os.path.splitext(file)[1].lower()
+                    if ext in SUPPORTED_EXTENSIONS and file not in IGNORED_PATTERNS and not file.startswith("."):
+                        file_path = os.path.join(root, file)
+                        if not is_within_base(file_path, base_root):
+                            continue
+                        chunks = self._chunk_file(file_path, workspace_root)
+                        if chunks:
+                            all_chunks.extend(chunks)
+                            indexed_files += 1
 
-        if not all_chunks:
-            return {"status": "success", "files": 0, "chunks": 0, "root_dir": target_root, "collection": coll_name}
-
-        # Clear only this workspace's code index to keep it fresh without touching other workspaces
+        # Always clear and recreate this workspace's collection so deleted files never stay stale
         try:
             self.client.delete_collection(coll_name)
         except Exception:
@@ -172,6 +199,15 @@ class VectorStoreManager:
             embedding_function=self.embed_fn,
             metadata={"hnsw:space": "cosine"},
         )
+
+        if not all_chunks:
+            return {
+                "status": "success",
+                "files": 0,
+                "chunks": 0,
+                "root_dir": workspace_root,
+                "collection": coll_name,
+            }
 
         # Insert in batches of 100
         batch_size = 100
@@ -188,7 +224,7 @@ class VectorStoreManager:
             "status": "success",
             "files": indexed_files,
             "chunks": total_chunks,
-            "root_dir": target_root,
+            "root_dir": workspace_root,
             "collection": coll_name,
         }
 

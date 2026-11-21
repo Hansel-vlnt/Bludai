@@ -7,8 +7,10 @@ import concurrent.futures
 from contextvars import ContextVar
 from typing import Optional, List, Dict, Tuple, Any
 
+from pathlib import Path
+
 from bludai.core.skills_manager import skills_manager
-from bludai.core.path_sanitizer import safe_join_and_resolve
+from bludai.core.path_sanitizer import is_within_base, safe_join_and_resolve
 
 class WorkspaceManager:
     _instance = None
@@ -126,11 +128,15 @@ class WorkspaceManager:
 
     def count_files(self, target_path: str) -> int:
         prune_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".cache"}
+        base_root = Path(target_path).resolve(strict=False)
         count = 0
         try:
             for root, dirs, files in os.walk(target_path):
-                dirs[:] = [d for d in dirs if d not in prune_dirs]
-                count += len(files)
+                dirs[:] = [
+                    d for d in dirs
+                    if d not in prune_dirs and is_within_base(os.path.join(root, d), base_root)
+                ]
+                count += sum(1 for f in files if is_within_base(os.path.join(root, f), base_root))
                 if count > 10000:
                     break
         except Exception:
@@ -293,7 +299,9 @@ class WorkspaceManager:
         return "\n".join(lines)
 
     def get_directory_tree(self, subpath: str = "", max_depth: int = 1) -> dict:
-        target_path = self.get_active_path()
+        active_path = self.get_active_path()
+        base_root = Path(active_path).resolve(strict=True)
+        target_path = active_path
         if subpath:
             target_path = str(safe_join_and_resolve(target_path, subpath))
             
@@ -313,6 +321,8 @@ class WorkspaceManager:
                 if item in prune_dirs:
                     continue
                 item_path = os.path.join(path, item)
+                if not is_within_base(item_path, base_root):
+                    continue
                 rel_path = os.path.relpath(item_path, self.get_active_path())
                 rel_path = rel_path.replace("\\", "/")
                 is_dir = os.path.isdir(item_path)
