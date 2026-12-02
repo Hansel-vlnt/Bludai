@@ -1,101 +1,149 @@
-import os
+import copy
 import json
+import os
 import re
-from typing import Dict, List, Optional, Any
-from bludai.core.models_manager import models_manager
+from typing import Any, Dict, List, Optional
 
 AGENTS_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), ".bludai_agents.json")
 
+LEGACY_V1_DEFAULT_IDS = {"developer", "executor", "code_reviewer", "researcher"}
+
+ROLE_ALIASES = {
+    "developer": "Coder",
+    "executor": "Coder",
+    "explorer": "CodebaseExplorer",
+    "reviewer": "CodeReviewer",
+}
+
 DEFAULT_AGENTS: List[Dict[str, Any]] = [
     {
-        "id": "developer",
-        "name": "Developer",
-        "title": "Full-Stack Software Engineer",
-        "description": "Searches, reads, creates, and refactors codebase files and implementations.",
-        "system_prompt": """You are the Developer specialist of the BLUDAI Multi-Agent System.
-Your job is to search, read, create, and modify codebase files in the local workspace based on the Supervisor's instructions.
-
-Guidelines:
-1. Write clean, bug-free, and well-structured code.
-2. Use `semantic_code_search` to locate existing components or logic across the project.
-3. Use `create_file` to create new files.
-4. Use `read_file` to read the contents of existing files.
-5. Use `replace_content` to edit existing files. The replacement target must match exact whitespace.
-6. When you have completed the file operations assigned by the Supervisor, write a clear summary of what you did and return control.""",
+        "id": "researcher",
+        "name": "Researcher",
+        "title": "Web Research & Documentation Specialist",
+        "description": "Investigates live web sources, docs, releases, and benchmarks with broad-to-narrow search and returns cited summaries.",
+        "system_prompt": (
+            "You are the Researcher specialist of the Bludai multi-agent system.\n"
+            "Investigate external web sources and technical documentation thoroughly using broad-to-narrow queries.\n\n"
+            "Guidelines:\n"
+            "1. Start with concise, broad `web_search` queries, then narrow in and inspect high-signal primary sources via `web_fetch`.\n"
+            "2. Save lengthy raw extracts, comparisons, or tables with `write_artifact` and reference the `artifact://` path in your summary.\n"
+            "3. Every factual claim in your final report must cite its exact URL retrieved during your tool calls.\n"
+            "4. Return a compressed, high-signal report strictly matching the requested output format."
+        ),
         "model": "",
         "temperature": 0.2,
-        "tools": ["create_file", "read_file", "replace_content", "semantic_code_search", "index_project_codebase"],
+        "tools": ["web_search", "web_fetch", "write_artifact", "read_artifact"],
+        "enabled": True,
+        "is_system": True,
+        "icon": "Search",
+        "color": "#a855f7",
+    },
+    {
+        "id": "codebase_explorer",
+        "name": "CodebaseExplorer",
+        "title": "Codebase Cartographer & Architecture Tracer",
+        "description": "Maps repository structure, traces symbols and data flows read-only, and returns exact file:line evidence.",
+        "system_prompt": (
+            "You are the CodebaseExplorer specialist of the Bludai multi-agent system.\n"
+            "Explore the active project workspace read-only to answer structural, architectural, and implementation questions.\n\n"
+            "Guidelines:\n"
+            "1. Start broad with `list_dir` and `grep_search` (or `semantic_code_search`), then inspect targeted line ranges with `read_file(filepath, start_line, end_line)`.\n"
+            "2. Cite exact workspace-relative `filepath:line` references for every symbol, route, or behavior you report.\n"
+            "3. Save bulky inventories or call graphs via `write_artifact` and return a concise, structured summary."
+        ),
+        "model": "",
+        "temperature": 0.1,
+        "tools": ["list_dir", "grep_search", "read_file", "semantic_code_search", "write_artifact", "read_artifact"],
+        "enabled": True,
+        "is_system": True,
+        "icon": "FolderSearch",
+        "color": "#38bdf8",
+    },
+    {
+        "id": "coder",
+        "name": "Coder",
+        "title": "Unified Implementation & Verification Engineer",
+        "description": "Reads, implements, refactors code, and runs tests/builds in one coherent edit-and-verify loop.",
+        "system_prompt": (
+            "You are the Coder specialist of the Bludai multi-agent system.\n"
+            "Implement code changes cleanly and verify them in the same loop using tests, linters, or compiler checks.\n\n"
+            "Guidelines:\n"
+            "1. Inspect relevant files first using `list_dir`, `grep_search`, and `read_file` before editing.\n"
+            "2. Make minimal, surgical edits using `replace_content` or create new files with `create_file`.\n"
+            "3. Verify your edits using `run_terminal_command` (e.g., compile checks, unit tests, or lint).\n"
+            "4. Report exact modified file paths, verification command outcomes, and any remaining caveats."
+        ),
+        "model": "",
+        "temperature": 0.2,
+        "tools": [
+            "list_dir",
+            "grep_search",
+            "read_file",
+            "create_file",
+            "replace_content",
+            "run_terminal_command",
+            "write_artifact",
+            "read_artifact",
+        ],
         "enabled": True,
         "is_system": True,
         "icon": "Code",
-        "color": "#00E5FF"
-    },
-    {
-        "id": "executor",
-        "name": "Executor",
-        "title": "DevOps & Terminal Specialist",
-        "description": "Executes shell commands, runs test suites, checks build statuses, and manages terminal processes.",
-        "system_prompt": """You are the Executor specialist of the BLUDAI Multi-Agent System.
-Your job is to execute terminal commands (such as running tests, installing packages, compiling code, or checking directory listings) on the local host as instructed by the Supervisor.
-
-Guidelines:
-1. Only run commands when explicitly requested by the Supervisor.
-2. If a command fails, report the error output and exit code clearly so the Supervisor can delegate a fix.
-3. When you have completed the commands assigned, write a clear summary of the terminal outputs and return control.""",
-        "model": "",
-        "temperature": 0.1,
-        "tools": ["run_terminal_command"],
-        "enabled": True,
-        "is_system": True,
-        "icon": "Terminal",
-        "color": "#10b981"
+        "color": "#00E5FF",
     },
     {
         "id": "code_reviewer",
         "name": "CodeReviewer",
-        "title": "Security & Quality Auditor",
-        "description": "Analyzes code for security vulnerabilities, logic bugs, syntax errors, and architectural quality.",
-        "system_prompt": """You are the Code Reviewer specialist of the BLUDAI Multi-Agent System.
-Your job is to inspect files, audit code quality, check for security bugs, and verify logic without modifying files.
-
-Guidelines:
-1. Use `read_file` and `semantic_code_search` to review target files.
-2. Identify security vulnerabilities (OWASP, injection, leaks), edge-case bugs, or performance issues.
-3. Provide concrete recommendations and code diff suggestions with file paths and line numbers.
-4. Do not modify files directly; return your findings to the Supervisor.""",
+        "title": "Security, Correctness & Quality Auditor",
+        "description": "Audits code read-only for security flaws, edge-case bugs, regressions, and architectural issues with file:line citations.",
+        "system_prompt": (
+            "You are the CodeReviewer specialist of the Bludai multi-agent system.\n"
+            "Perform rigorous read-only security, correctness, and architecture audits.\n\n"
+            "Guidelines:\n"
+            "1. Use `list_dir`, `grep_search`, and `read_file` to trace real execution paths and trust boundaries.\n"
+            "2. Prioritize concrete bugs, security flaws, race conditions, and missing edge-case guards over style nitpicks.\n"
+            "3. Report each finding with severity (P0/P1/P2), exact `filepath:line`, reproduction reasoning, and a concrete fix.\n"
+            "4. Save lengthy audit matrices via `write_artifact` when helpful and return a concise summary."
+        ),
         "model": "",
         "temperature": 0.1,
-        "tools": ["read_file", "semantic_code_search"],
+        "tools": ["list_dir", "grep_search", "read_file", "write_artifact", "read_artifact"],
         "enabled": True,
-        "is_system": False,
+        "is_system": True,
         "icon": "ShieldCheck",
-        "color": "#f59e0b"
+        "color": "#f59e0b",
     },
-    {
-        "id": "researcher",
-        "name": "Researcher",
-        "title": "Internet & Codebase Research Specialist",
-        "description": "Searches the live web in real-time, investigates codebase structure, and analyzes documentation.",
-        "system_prompt": """You are the Researcher specialist of the BLUDAI Multi-Agent System.
-Your job is to search the live web for real-time information, explore the codebase, query semantic vector memory, and synthesize knowledge for the Supervisor.
-
-Guidelines:
-1. Use `web_search` to find live internet news, recent releases, current benchmarks, and external documentation.
-2. Use `semantic_code_search` and `read_file` to thoroughly explore relevant project code.
-3. Summarize your findings clearly with links and citations, and return your synthesized research to the Supervisor.""",
-        "model": "",
-        "temperature": 0.2,
-        "tools": ["web_search", "semantic_code_search", "read_file", "index_project_codebase"],
-        "enabled": True,
-        "is_system": False,
-        "icon": "Search",
-        "color": "#a855f7"
-    }
 ]
+
 
 class AgentManager:
     def __init__(self):
         self._agents: List[Dict[str, Any]] = self._load_agents()
+
+    def _migrate_v1_agents(self, saved: List[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:
+        """Upgrade legacy v1 defaults (Developer/Executor) to v2 roster while preserving custom agents."""
+        saved_by_id = {a.get("id"): a for a in saved if isinstance(a, dict)}
+        has_legacy_split = "developer" in saved_by_id and "executor" in saved_by_id
+        has_v2_defaults = "coder" in saved_by_id or "codebase_explorer" in saved_by_id
+        if not (has_legacy_split and not has_v2_defaults):
+            return None
+
+        migrated_defaults = copy.deepcopy(DEFAULT_AGENTS)
+        legacy_model_map = {
+            "researcher": saved_by_id.get("researcher", {}).get("model", ""),
+            "code_reviewer": saved_by_id.get("code_reviewer", {}).get("model", ""),
+            "coder": saved_by_id.get("developer", {}).get("model", ""),
+            "codebase_explorer": saved_by_id.get("developer", {}).get("model", ""),
+        }
+        for agent in migrated_defaults:
+            inherited_model = legacy_model_map.get(agent["id"], "")
+            if inherited_model:
+                agent["model"] = inherited_model
+
+        custom_agents = [
+            a for a in saved
+            if isinstance(a, dict) and a.get("id") not in LEGACY_V1_DEFAULT_IDS
+        ]
+        return migrated_defaults + custom_agents
 
     def _load_agents(self) -> List[Dict[str, Any]]:
         if os.path.exists(AGENTS_FILE):
@@ -103,17 +151,17 @@ class AgentManager:
                 with open(AGENTS_FILE, "r", encoding="utf-8") as f:
                     saved = json.load(f)
                     if isinstance(saved, list) and len(saved) > 0:
-                        # Ensure researcher has web_search
-                        for a in saved:
-                            if a.get("id") == "researcher" and "web_search" not in a.get("tools", []):
-                                a.setdefault("tools", []).insert(0, "web_search")
+                        migrated = self._migrate_v1_agents(saved)
+                        if migrated is not None:
+                            self._save_agents(migrated)
+                            return migrated
                         return saved
             except Exception as e:
                 print(f"[AgentManager] Failed to load {AGENTS_FILE}: {e}")
-        
-        # Save default template
-        self._save_agents(DEFAULT_AGENTS)
-        return list(DEFAULT_AGENTS)
+
+        defaults = copy.deepcopy(DEFAULT_AGENTS)
+        self._save_agents(defaults)
+        return defaults
 
     def _save_agents(self, agents_list: List[Dict[str, Any]]):
         try:
@@ -139,20 +187,43 @@ class AgentManager:
 
     def get_agent_by_name(self, name: str) -> Optional[Dict[str, Any]]:
         """Finds an agent by its display name (case-insensitive)."""
-        target = name.strip().lower()
+        target = (name or "").strip().lower()
         for a in self._agents:
             if a.get("name", "").strip().lower() == target:
                 return a
         return None
 
+    def resolve_agent(self, role_or_id: str) -> Optional[Dict[str, Any]]:
+        """Resolve an enabled specialist by name, ID, or legacy alias (e.g. Developer/Executor -> Coder)."""
+        raw = (role_or_id or "").strip()
+        if not raw:
+            return None
+        low = raw.lower()
+        enabled = self.get_enabled_agents()
+
+        for a in enabled:
+            if a.get("name", "").strip().lower() == low or a.get("id", "").strip().lower() == low:
+                return a
+
+        alias_target = ROLE_ALIASES.get(low)
+        if alias_target:
+            for a in enabled:
+                if a.get("name", "").strip().lower() == alias_target.lower():
+                    return a
+
+        for a in enabled:
+            aname = a.get("name", "").strip().lower()
+            if aname and (aname in low or low in aname):
+                return a
+
+        return None
+
     def create_agent(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """Validates and creates a new custom agent."""
         raw_name = str(data.get("name") or "CustomAgent").strip()
-        # Ensure clean alphanumeric name for LangGraph routing node
         clean_name = re.sub(r"[^a-zA-Z0-9_]", "", raw_name) or "CustomAgent"
         agent_id = str(data.get("id") or clean_name.lower())
-        
-        # Ensure unique ID
+
         base_id = agent_id
         counter = 1
         while any(a.get("id") == agent_id for a in self._agents):
@@ -164,14 +235,14 @@ class AgentManager:
             "name": clean_name,
             "title": str(data.get("title") or clean_name),
             "description": str(data.get("description") or f"Specialist handling {clean_name} tasks."),
-            "system_prompt": str(data.get("system_prompt") or f"You are the {clean_name} specialist. Follow Supervisor instructions."),
+            "system_prompt": str(data.get("system_prompt") or f"You are the {clean_name} specialist. Follow Lead Agent instructions."),
             "model": str(data.get("model") or ""),
             "temperature": float(data.get("temperature", 0.2)),
-            "tools": list(data.get("tools") or ["read_file", "semantic_code_search"]),
+            "tools": list(data.get("tools") or ["list_dir", "grep_search", "read_file", "write_artifact", "read_artifact"]),
             "enabled": bool(data.get("enabled", True)),
             "is_system": False,
             "icon": str(data.get("icon") or "Bot"),
-            "color": str(data.get("color") or "#38bdf8")
+            "color": str(data.get("color") or "#38bdf8"),
         }
 
         self._agents.append(new_agent)
@@ -180,9 +251,8 @@ class AgentManager:
 
     def update_agent(self, agent_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Updates fields of an existing agent."""
-        for i, a in enumerate(self._agents):
+        for a in self._agents:
             if a.get("id") == agent_id:
-                # Update editable fields
                 for k in ["title", "description", "system_prompt", "model", "temperature", "tools", "enabled", "icon", "color"]:
                     if k in updates:
                         a[k] = updates[k]
@@ -199,7 +269,6 @@ class AgentManager:
         for i, a in enumerate(self._agents):
             if a.get("id") == agent_id:
                 if a.get("is_system"):
-                    # Cannot delete core system agent; can only disable it
                     a["enabled"] = False
                     self._save_agents(self._agents)
                     return True
@@ -210,8 +279,9 @@ class AgentManager:
 
     def reset_to_defaults(self) -> List[Dict[str, Any]]:
         """Restores factory default agents."""
-        self._agents = [dict(d) for d in DEFAULT_AGENTS]
+        self._agents = copy.deepcopy(DEFAULT_AGENTS)
         self._save_agents(self._agents)
         return list(self._agents)
+
 
 agent_manager = AgentManager()

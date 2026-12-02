@@ -224,9 +224,9 @@ class TestFileTools(unittest.TestCase):
             shutil.rmtree(outside, ignore_errors=True)
 
     def test_worker_does_not_double_truncate_read_file(self):
-        """P0 #3: execute_tools_node must preserve full read_file output without destroying middle lines."""
-        from langchain_core.messages import AIMessage
-        from bludai.nodes.worker import execute_tools_node
+        """P0 #3: subagent_worker_node must preserve full read_file output without destroying middle lines."""
+        from langchain_core.messages import AIMessage, ToolMessage
+        from bludai.nodes.worker import subagent_worker_node
         from bludai.tools.file_tools import read_file
 
         # Create a 160-line file whose read_file output is ~12,050 chars (over 12,000 with header/footer)
@@ -237,20 +237,51 @@ class TestFileTools(unittest.TestCase):
         self.assertGreater(len(direct_output), 12000)
         self.assertIn("LINE_080_MARKER_", direct_output)
 
-        fake_agent = {"name": "Coder", "tools": ["read_file"]}
-        ai_msg = AIMessage(
-            content="",
-            tool_calls=[{"name": "read_file", "args": {"filepath": "src/medium.txt"}, "id": "tc_1"}],
-            additional_kwargs={"agent": "Coder"},
-        )
+        captured_tool_outputs = []
+
+        class FakeBoundLLM:
+            def __init__(self):
+                self.calls = 0
+
+            def invoke(self, messages):
+                self.calls += 1
+                if self.calls == 1:
+                    return AIMessage(
+                        content="",
+                        tool_calls=[{"name": "read_file", "args": {"filepath": "src/medium.txt"}, "id": "tc_1"}],
+                    )
+                for m in messages:
+                    if isinstance(m, ToolMessage):
+                        captured_tool_outputs.append(m.content)
+                return AIMessage(content="Read complete.")
+
+        class FakeLLM:
+            def bind_tools(self, _tools):
+                return FakeBoundLLM()
+
+            def invoke(self, messages):
+                return AIMessage(content="Wrap-up.")
+
+        fake_agent = {"name": "Coder", "tools": ["read_file"], "temperature": 0.1, "model": "test-model"}
         with (
-            mock.patch("bludai.nodes.worker.agent_manager.get_agent_by_name", return_value=fake_agent),
+            mock.patch("bludai.nodes.worker.agent_manager.resolve_agent", return_value=fake_agent),
+            mock.patch("bludai.nodes.worker.get_llm_client", return_value=FakeLLM()),
             mock.patch("bludai.nodes.worker.emit_semantic_event"),
         ):
-            res = execute_tools_node({"messages": [ai_msg]}, config={"configurable": {"thread_id": "t_trunc"}})
-            tool_out = res["messages"][0].content
-            self.assertEqual(tool_out, direct_output)
-            self.assertIn("LINE_080_MARKER_", tool_out)
+            subagent_worker_node(
+                {
+                    "subagent_id": "sub_trunc",
+                    "role": "Coder",
+                    "objective": "Inspect medium.txt",
+                    "max_tool_calls": 3,
+                    "project_path": str(self.tmp),
+                    "thread_id": "t_trunc",
+                },
+                config={"configurable": {"thread_id": "t_trunc"}},
+            )
+            self.assertEqual(len(captured_tool_outputs), 1)
+            self.assertEqual(captured_tool_outputs[0], direct_output)
+            self.assertIn("LINE_080_MARKER_", captured_tool_outputs[0])
 
     def test_replace_content_ambiguity_and_replace_all(self):
         from bludai.tools.file_tools import replace_content
