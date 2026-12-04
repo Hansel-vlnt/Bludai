@@ -1,13 +1,15 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Loader2 } from 'lucide-react';
+import { Loader2, AlertTriangle } from 'lucide-react';
 
 export default function TerminalApprovalCard({ interruptData, onRespond, onClose, className = '' }) {
   const [submitting, setSubmitting] = useState(false);
   const [activeKey, setActiveKey] = useState(null);
 
-  // Normalize interrupt fields from backend payloads or demo mocks
-  const agent = interruptData?.agent || interruptData?.worker || (interruptData?.command ? 'executor' : 'specialist');
-  
+  const agent =
+    interruptData?.agent ||
+    interruptData?.worker ||
+    (interruptData?.command ? 'Coder' : 'Specialist');
+
   let action = interruptData?.action;
   if (!action) {
     if (interruptData?.command) {
@@ -19,51 +21,50 @@ export default function TerminalApprovalCard({ interruptData, onRespond, onClose
     }
   }
 
-  let scope = interruptData?.scope;
-  if (!scope) {
-    if (interruptData?.cwd) {
-      scope = `directory: ${interruptData.cwd} • isolated execution`;
-    } else if (interruptData?.description && interruptData?.command) {
-      scope = interruptData.description;
-    } else {
-      scope = 'workspace runtime • system security policy';
-    }
-  }
+  // Preserve the canonical backend scope token (e.g. "terminal" or "destructive_terminal")
+  const rawScope =
+    interruptData?.scope ||
+    (interruptData?.destructive ? 'destructive_terminal' : 'terminal');
 
-  const handleAction = useCallback(async (option) => {
-    if (submitting) return;
-    setSubmitting(true);
-    setActiveKey(option);
+  const displayScope = interruptData?.cwd
+    ? `${rawScope} · cwd: ${interruptData.cwd}`
+    : interruptData?.description && interruptData?.command
+      ? `${rawScope} · ${interruptData.description}`
+      : rawScope;
 
-    try {
-      if (option === 1) {
-        // Approve Once
-        await onRespond?.(true);
-      } else if (option === 2) {
-        // Always Allow for Session
-        try {
-          const stored = JSON.parse(sessionStorage.getItem('bludai_allowed_scopes') || '[]');
-          stored.push(scope);
-          sessionStorage.setItem('bludai_allowed_scopes', JSON.stringify(stored));
-        } catch {}
-        await onRespond?.(true);
-      } else if (option === 3) {
-        // Deny
-        await onRespond?.(false);
+  const isDestructive = Boolean(interruptData?.destructive);
+
+  const handleAction = useCallback(
+    async (option) => {
+      if (submitting) return;
+      setSubmitting(true);
+      setActiveKey(option);
+
+      try {
+        if (option === 1) {
+          await onRespond?.(true, { alwaysAllow: false, scope: rawScope });
+        } else if (option === 2) {
+          await onRespond?.(true, { alwaysAllow: true, scope: rawScope });
+        } else if (option === 3) {
+          await onRespond?.(false, { alwaysAllow: false, scope: rawScope });
+        }
+      } catch (err) {
+        console.error('Approval action error:', err);
+      } finally {
+        setSubmitting(false);
+        setActiveKey(null);
       }
-    } catch (err) {
-      console.error('Approval action error:', err);
-    } finally {
-      setSubmitting(false);
-      setActiveKey(null);
-    }
-  }, [onRespond, scope, submitting]);
+    },
+    [onRespond, rawScope, submitting]
+  );
 
-  // Global keyboard listeners: '1', '2', '3' and 'Escape'
+  // Global keyboard shortcuts: '1', '2', '3', and 'Escape'
   useEffect(() => {
     const handleKeyDown = (e) => {
-      // Do not trigger hotkeys if user is focused on a text input or textarea
-      if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable)) {
+      if (
+        e.target &&
+        (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable)
+      ) {
         return;
       }
       if (e.key === '1') {
@@ -86,23 +87,31 @@ export default function TerminalApprovalCard({ interruptData, onRespond, onClose
   }, [handleAction, onClose]);
 
   return (
-    <div 
+    <div
+      data-testid="terminal-approval-card"
       className={`font-mono select-none w-full max-w-[740px] mx-auto transition-all text-xs relative ${className}`}
       role="alertdialog"
       aria-label="Permission Required"
     >
-      {/* Seamless Outer TUI Box with continuous 1px border */}
-      <div className="relative border border-zinc-700/90 bg-[#0e1015]/95 shadow-2xl shadow-black/95">
+      <div
+        className={`relative border ${
+          isDestructive ? 'border-rose-500/60' : 'border-zinc-700/90'
+        } bg-[#0e1015]/95 shadow-2xl shadow-black/95 rounded-lg`}
+      >
         {/* Top TUI Title Notch */}
         <div className="absolute -top-2.5 left-4 flex items-center gap-1.5 bg-[#0c0d12] px-2 text-[11px] select-none">
-          <span className="text-zinc-600 font-bold font-mono">┌─</span>
-          <span className="text-amber-400 font-semibold lowercase tracking-wide font-mono">
-            permission required
+          <span className="text-zinc-600 font-bold font-mono" aria-hidden="true">┌─</span>
+          <span
+            className={`font-semibold lowercase tracking-wide font-mono flex items-center gap-1 ${
+              isDestructive ? 'text-rose-400' : 'text-amber-400'
+            }`}
+          >
+            {isDestructive && <AlertTriangle size={11} aria-hidden="true" />}
+            {isDestructive ? 'destructive permission required' : 'permission required'}
           </span>
-          <span className="text-zinc-600 font-bold font-mono">─┐</span>
+          <span className="text-zinc-600 font-bold font-mono" aria-hidden="true">─┐</span>
         </div>
 
-        {/* Top-Right Dismiss Hotkey */}
         {onClose && (
           <div className="absolute -top-2.5 right-4 bg-[#0c0d12] px-1.5 text-[10px] select-none">
             <button
@@ -118,7 +127,6 @@ export default function TerminalApprovalCard({ interruptData, onRespond, onClose
 
         {/* Inner Content */}
         <div className="px-4 pt-3.5 pb-2.5 space-y-2">
-          {/* TUI Body: Agent action request & scope */}
           <div className="space-y-0.5">
             <div className="text-zinc-200 leading-snug break-words text-xs">
               <span className="text-white font-bold tracking-tight">{agent}</span>{' '}
@@ -126,21 +134,24 @@ export default function TerminalApprovalCard({ interruptData, onRespond, onClose
             </div>
             <div className="text-[11px] text-zinc-400 leading-snug flex items-baseline gap-2 break-all">
               <span className="text-zinc-500 font-medium shrink-0">scope:</span>
-              <span className="text-zinc-300/90">{scope}</span>
+              <span className="text-zinc-300/90">{displayScope}</span>
             </div>
           </div>
 
-          {/* TUI Action Prompt line with keyboard shortcuts */}
           <div className="pt-2 border-t border-zinc-800/80 flex flex-wrap items-center gap-2.5 text-xs">
-            <span className="text-amber-400 font-bold select-none text-sm leading-none shrink-0">&gt;</span>
+            <span className="text-amber-400 font-bold select-none text-sm leading-none shrink-0" aria-hidden="true">
+              &gt;
+            </span>
 
-            {/* Option 1: Yes */}
             <button
               type="button"
+              data-testid="approval-yes"
               onClick={() => handleAction(1)}
               disabled={submitting}
               className={`group flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#13151d] border ${
-                activeKey === 1 ? 'border-amber-400 bg-amber-400/20 text-white' : 'border-zinc-700/80 hover:border-amber-400/80 hover:bg-amber-400/10 text-zinc-200'
+                activeKey === 1
+                  ? 'border-amber-400 bg-amber-400/20 text-white'
+                  : 'border-zinc-700/80 hover:border-amber-400/80 hover:bg-amber-400/10 text-zinc-200'
               } transition-colors cursor-pointer disabled:opacity-50`}
               title="Shortcut: Press '1'"
             >
@@ -148,27 +159,31 @@ export default function TerminalApprovalCard({ interruptData, onRespond, onClose
               <span className="font-medium">Yes</span>
             </button>
 
-            {/* Option 2: Yes, don't ask again */}
             <button
               type="button"
+              data-testid="approval-always"
               onClick={() => handleAction(2)}
               disabled={submitting}
               className={`group flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#13151d] border ${
-                activeKey === 2 ? 'border-cyan-400 bg-cyan-400/20 text-white' : 'border-zinc-700/80 hover:border-cyan-400/80 hover:bg-cyan-400/10 text-zinc-200'
+                activeKey === 2
+                  ? 'border-cyan-400 bg-cyan-400/20 text-white'
+                  : 'border-zinc-700/80 hover:border-cyan-400/80 hover:bg-cyan-400/10 text-zinc-200'
               } transition-colors cursor-pointer disabled:opacity-50`}
               title="Shortcut: Press '2'"
             >
               <span className="text-cyan-400 font-bold group-hover:text-cyan-300">[2]</span>
-              <span className="font-medium">Yes, don't ask again</span>
+              <span className="font-medium">Yes, don&apos;t ask again</span>
             </button>
 
-            {/* Option 3: No */}
             <button
               type="button"
+              data-testid="approval-no"
               onClick={() => handleAction(3)}
               disabled={submitting}
               className={`group flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#13151d] border ${
-                activeKey === 3 ? 'border-rose-400 bg-rose-400/20 text-white' : 'border-zinc-700/80 hover:border-rose-400/80 hover:bg-rose-500/10 text-zinc-200'
+                activeKey === 3
+                  ? 'border-rose-400 bg-rose-400/20 text-white'
+                  : 'border-zinc-700/80 hover:border-rose-400/80 hover:bg-rose-500/10 text-zinc-200'
               } transition-colors cursor-pointer disabled:opacity-50`}
               title="Shortcut: Press '3'"
             >
@@ -177,8 +192,8 @@ export default function TerminalApprovalCard({ interruptData, onRespond, onClose
             </button>
 
             {submitting && (
-              <span className="text-zinc-400 text-[11px] animate-pulse ml-2 flex items-center gap-1.5">
-                <Loader2 size={12} className="animate-spin text-amber-400" />
+              <span className="text-zinc-400 text-[11px] ml-2 flex items-center gap-1.5">
+                <Loader2 size={12} className="animate-spin text-amber-400" aria-hidden="true" />
                 <span>processing...</span>
               </span>
             )}

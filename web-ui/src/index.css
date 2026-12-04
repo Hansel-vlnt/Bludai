@@ -161,3 +161,24 @@ body {
 .custom-scrollbar::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.2);
 }
+
+/* Native <dialog> modal scroll containment & backdrop styling */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(4px);
+}
+
+/* Clean disclosure summaries without default list triangle */
+details.bludai-disclosure > summary {
+  list-style: none;
+}
+
+details.bludai-disclosure > summary::-webkit-details-marker {
+  display: none;
+}

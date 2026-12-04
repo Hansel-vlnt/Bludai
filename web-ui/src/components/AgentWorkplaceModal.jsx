@@ -43,11 +43,11 @@ const PRESET_TEMPLATES = [
     description: "Inspects codebase files for security vulnerabilities, logic errors, and architectural best practices without altering files.",
     system_prompt: `You are the Code Reviewer specialist. Your job is to audit code quality, verify logic, and check for security flaws.
 Guidelines:
-1. Use \`read_file\` and \`semantic_code_search\` to inspect target files.
+1. Use \`list_dir\`, \`grep_search\`, \`read_file\`, and \`semantic_code_search\` to inspect target files.
 2. Identify security vulnerabilities (OWASP, injections, leaks) or syntax traps.
 3. Provide concrete code diffs and recommendations with line numbers.
-4. Do not modify files directly; return your findings to the Supervisor.`,
-    tools: ["read_file", "semantic_code_search"],
+4. Do not modify files directly; save detailed reports with \`write_artifact\` and return findings to the Lead Agent.`,
+    tools: ["list_dir", "grep_search", "read_file", "semantic_code_search", "write_artifact"],
     icon: "ShieldCheck",
     color: "#f59e0b",
     temperature: 0.1
@@ -58,10 +58,10 @@ Guidelines:
     description: "Runs builds, executes unit and integration tests, inspects runtime environments, and compiles projects.",
     system_prompt: `You are the DevOps specialist. Your job is to run tests, inspect build outputs, and execute shell commands safely.
 Guidelines:
-1. Run terminal commands explicitly requested by the Supervisor.
+1. Run terminal commands explicitly requested by the Lead Agent.
 2. Report exit codes, stdout, and stderr accurately.
 3. Diagnose build/test failures and suggest concrete fixes.`,
-    tools: ["run_terminal_command"],
+    tools: ["list_dir", "read_file", "run_terminal_command", "write_artifact"],
     icon: "Terminal",
     color: "#10b981",
     temperature: 0.1
@@ -72,10 +72,10 @@ Guidelines:
     description: "Reads implementations and writes clean markdown documentation, API references, and architecture guides.",
     system_prompt: `You are the Documentation specialist. Your job is to inspect project files and write crystal-clear markdown documentation.
 Guidelines:
-1. Use \`read_file\` and \`semantic_code_search\` to understand code structure.
-2. Use \`create_file\` or \`replace_content\` to generate or update README.md, API docs, and guides.
+1. Use \`list_dir\`, \`grep_search\`, and \`read_file\` to understand code structure.
+2. Use \`create_file\`, \`replace_content\`, or \`write_artifact\` to generate or update README.md, API docs, and guides.
 3. Use clean markdown with code snippets and tables.`,
-    tools: ["create_file", "read_file", "replace_content", "semantic_code_search"],
+    tools: ["list_dir", "grep_search", "read_file", "create_file", "replace_content", "write_artifact"],
     icon: "Code",
     color: "#00E5FF",
     temperature: 0.3
@@ -83,13 +83,18 @@ Guidelines:
 ];
 
 const DEFAULT_AVAILABLE_TOOLS = [
-  { id: 'create_file', name: 'create_file', category: 'filesystem', description: 'Create and write content to files' },
-  { id: 'read_file', name: 'read_file', category: 'filesystem', description: 'Read file contents from workspace' },
-  { id: 'replace_content', name: 'replace_content', category: 'filesystem', description: 'Targeted string replacements' },
-  { id: 'list_directory', name: 'list_directory', category: 'filesystem', description: 'List files and subdirectories' },
-  { id: 'run_terminal_command', name: 'run_terminal_command', category: 'terminal', description: 'Execute shell commands safely' },
-  { id: 'web_search', name: 'web_search', category: 'network', description: 'Search the web for up-to-date documentation' },
-  { id: 'semantic_code_search', name: 'semantic_code_search', category: 'code', description: 'Semantic code search over the codebase' }
+  { id: 'list_dir', name: 'list_dir', category: 'filesystem', description: 'List files and subdirectories in the workspace' },
+  { id: 'grep_search', name: 'grep_search', category: 'code', description: 'Fast regex/text search across workspace files' },
+  { id: 'read_file', name: 'read_file', category: 'filesystem', description: 'Read paginated file contents with line numbers' },
+  { id: 'create_file', name: 'create_file', category: 'filesystem', description: 'Create and write content to workspace files' },
+  { id: 'replace_content', name: 'replace_content', category: 'filesystem', description: 'Targeted string replacements inside files' },
+  { id: 'run_terminal_command', name: 'run_terminal_command', category: 'terminal', description: 'Execute workspace shell commands with approval guard' },
+  { id: 'web_search', name: 'web_search', category: 'network', description: 'Search the web via Tavily, Brave, or SearXNG' },
+  { id: 'web_fetch', name: 'web_fetch', category: 'network', description: 'Fetch and extract clean text from public URLs' },
+  { id: 'write_artifact', name: 'write_artifact', category: 'artifact', description: 'Save structured research or code reports as thread artifacts' },
+  { id: 'read_artifact', name: 'read_artifact', category: 'artifact', description: 'Read saved artifacts from the current session' },
+  { id: 'list_artifacts', name: 'list_artifacts', category: 'artifact', description: 'List all artifacts created in the current session' },
+  { id: 'semantic_code_search', name: 'semantic_code_search', category: 'code', description: 'Vector semantic search over indexed workspace code' }
 ];
 
 function AgentWorkplaceModal({ onClose, models = [], initialAgent = null }) {
@@ -201,7 +206,7 @@ function AgentWorkplaceModal({ onClose, models = [], initialAgent = null }) {
       system_prompt: '',
       model: '',
       temperature: 0.2,
-      tools: ['read_file', 'semantic_code_search'],
+      tools: ['list_dir', 'grep_search', 'read_file'],
       enabled: true,
       icon: 'Bot',
       color: '#00E5FF'
