@@ -1,91 +1,95 @@
-import os
-import uuid
-import sys
 import json
+import os
+import re
+import sys
 import time
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import List, Optional, Dict, Any
-from dotenv import load_dotenv
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
 
-# Ensure workspace is in path
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langgraph.types import Command
+from pydantic import BaseModel
+from starlette.concurrency import iterate_in_threadpool
+
+# Ensure backend root is in path
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
 # Load .env variables
 load_dotenv(os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")), ".env"))
 
-from bludai.core.session_manager import session_manager
+from bludai.core.agent_manager import agent_manager
+from bludai.core.graph import recompile_graph
 from bludai.core.memory import get_checkpointer
+from bludai.core.models_manager import models_manager
+from bludai.core.path_sanitizer import InvalidPathError, PathTraversalError, safe_join_and_resolve
+from bludai.core.run_manager import approval_manager, run_manager
+from bludai.core.session_manager import session_manager
+from bludai.core.settings_manager import is_masked_secret, mask_secret, settings_manager
 from bludai.core.vector_store import vector_store
-from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, ToolMessage
+from bludai.core.workspace_manager import workspace_manager
+from bludai.nodes.supervisor import extract_think_blocks
+from bludai.nodes.worker import _content_to_text, _dedupe_list, _dedupe_sources
+from bludai.tools.artifact_tools import active_thread_id_ctx, get_thread_artifacts_dir
+from bludai.tools.file_tools import MAX_READ_FILE_BYTES, is_binary_file
+from bludai.tools.registry import list_available_tools
+
+DEFAULT_CORS_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
+MAX_ATTACHED_FILES = 4
+MAX_ATTACHED_CHARS = 8000
+_FILE_MENTION_RE = re.compile(r"(?:^|(?<=\s))@([^\s,;\"'`()\[\]{}<>]+)")
+
+
+def _get_cors_origins() -> List[str]:
+    env_val = os.environ.get("BLUDAI_CORS_ORIGINS", "").strip()
+    if env_val:
+        parsed = [o.strip() for o in env_val.split(",") if o.strip()]
+        if parsed:
+            return parsed
+    return list(DEFAULT_CORS_ORIGINS)
+
 
 app = FastAPI(title="Bludai API")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_get_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-from bludai.core.settings_manager import settings_manager
-from bludai.core.models_manager import models_manager
-from bludai.core.agent_manager import agent_manager
-from bludai.tools.registry import list_available_tools
-from bludai.core.graph import recompile_graph
-from bludai.core.workspace_manager import workspace_manager
 
 class ChatRequest(BaseModel):
     thread_id: str
     message: str
     mode: str = "role"
+    lead_model: Optional[str] = None
     basic_model: Optional[str] = None
     temperature: Optional[float] = None
     project_path: Optional[str] = None
+    verify_citations: Optional[bool] = None
 
-def extract_or_estimate_tokens(messages, start_idx=0, prompt_text="", reply_text=""):
-    input_tokens = 0
-    output_tokens = 0
-    for msg in messages[start_idx:]:
-        if isinstance(msg, AIMessage):
-            usage = getattr(msg, "usage_metadata", None)
-            if usage:
-                input_tokens += usage.get("input_tokens", 0)
-                output_tokens += usage.get("output_tokens", 0)
-            elif hasattr(msg, "response_metadata") and "token_usage" in msg.response_metadata:
-                tokens = msg.response_metadata["token_usage"]
-                input_tokens += tokens.get("prompt_tokens", 0)
-                output_tokens += tokens.get("completion_tokens", 0)
-    
-    # Fallback to character estimation (~4 chars/token) if provider omits token usage
-    if (input_tokens + output_tokens) == 0:
-        p_len = 0
-        for msg in messages[:start_idx]:
-            p_len += len(str(getattr(msg, "content", "")))
-            if getattr(msg, "tool_calls", None):
-                p_len += sum(len(str(tc)) for tc in msg.tool_calls)
-        if p_len == 0:
-            p_len = len(prompt_text)
-            
-        r_len = 0
-        for msg in messages[start_idx:]:
-            r_len += len(str(getattr(msg, "content", "")))
-            if getattr(msg, "tool_calls", None):
-                r_len += sum(len(str(tc)) for tc in msg.tool_calls)
-        if r_len == 0:
-            r_len = len(reply_text)
-            
-        input_tokens = max(1, p_len // 4)
-        output_tokens = max(1, r_len // 4)
-        
-    return {"input": input_tokens, "output": output_tokens, "total": input_tokens + output_tokens}
+
+class ResumeRequest(BaseModel):
+    thread_id: str
+    approved: bool
+    reason: Optional[str] = None
+    always_allow: bool = False
+    scope: Optional[str] = None
+
+
+class StopRequest(BaseModel):
+    thread_id: str
+
 
 class RoleAssignmentRequest(BaseModel):
     role: str
     model_name: str
+
 
 class AgentCreateRequest(BaseModel):
     name: str
@@ -99,6 +103,7 @@ class AgentCreateRequest(BaseModel):
     icon: Optional[str] = "Bot"
     color: Optional[str] = "#38bdf8"
 
+
 class AgentUpdateRequest(BaseModel):
     name: Optional[str] = None
     title: Optional[str] = None
@@ -111,10 +116,12 @@ class AgentUpdateRequest(BaseModel):
     icon: Optional[str] = None
     color: Optional[str] = None
 
+
 class SettingsRequest(BaseModel):
     nine_router_api_key: Optional[str] = None
     nine_router_base_url: Optional[str] = None
     default_model: Optional[str] = None
+    subagent_model: Optional[str] = None
     default_temperature: Optional[float] = None
     max_tokens: Optional[int] = None
     system_instructions: Optional[str] = None
@@ -122,85 +129,902 @@ class SettingsRequest(BaseModel):
     max_steps: Optional[int] = None
     show_thinking: Optional[bool] = None
     theme_accent: Optional[str] = None
+    verify_citations: Optional[bool] = None
+    max_parallel_subagents: Optional[int] = None
+    default_subagent_budget: Optional[int] = None
+    search_provider: Optional[str] = None
+    searxng_url: Optional[str] = None
+    tavily_api_key: Optional[str] = None
+    brave_api_key: Optional[str] = None
+
 
 class TestConnectionRequest(BaseModel):
     base_url: Optional[str] = None
     api_key: Optional[str] = None
 
+
+class SessionUpdateRequest(BaseModel):
+    title: Optional[str] = None
+    mode: Optional[str] = None
+
+
+class VectorIndexRequest(BaseModel):
+    root_dir: Optional[str] = None
+
+
+class WorkspaceSetRequest(BaseModel):
+    path: str
+
+
+class WorkspaceDeleteRequest(BaseModel):
+    path: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Helpers: Token Accounting, File Mentions, Settings Masking, Trace Assembly
+# ---------------------------------------------------------------------------
+
+def _get_recursion_limit() -> int:
+    raw = settings_manager.get_settings().get("max_steps", 25)
+    try:
+        steps = int(raw)
+    except (TypeError, ValueError):
+        steps = 25
+    return max(25, min(steps * 3, 150))
+
+
+def _attach_masked_secrets(settings_dict: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(settings_dict)
+    out["nine_router_api_key"] = mask_secret(settings_manager.get_api_key())
+    out["tavily_api_key"] = mask_secret(settings_manager.get_tavily_api_key())
+    out["brave_api_key"] = mask_secret(settings_manager.get_brave_api_key())
+    return out
+
+
+def expand_file_mentions(message: str, active_path: str) -> Tuple[str, List[str], List[str]]:
+    """
+    Safely resolve @relative/path mentions in a user prompt within active_path.
+    Returns (expanded_message, attached_rel_paths, warnings).
+    """
+    if not message or "@" not in message or not active_path:
+        return message, [], []
+
+    seen = set()
+    attached_blocks: List[str] = []
+    attached_paths: List[str] = []
+    warnings: List[str] = []
+
+    for match in _FILE_MENTION_RE.finditer(message):
+        raw_token = match.group(1).rstrip(".,;:!?")
+        if not raw_token or raw_token in seen:
+            continue
+        seen.add(raw_token)
+
+        looks_like_path = ("/" in raw_token or "\\" in raw_token or "." in raw_token or ":" in raw_token)
+
+        try:
+            resolved = safe_join_and_resolve(active_path, raw_token)
+        except (PathTraversalError, InvalidPathError, ValueError):
+            if looks_like_path:
+                warnings.append(f"Ignored disallowed path mention '@{raw_token}'.")
+            continue
+
+        if not resolved.exists() or resolved.is_dir():
+            if looks_like_path and not resolved.exists():
+                warnings.append(f"File not found for mention '@{raw_token}'.")
+            continue
+
+        if len(attached_paths) >= MAX_ATTACHED_FILES:
+            warnings.append(f"Skipped '@{raw_token}' (max {MAX_ATTACHED_FILES} attached files per message).")
+            continue
+
+        try:
+            size = resolved.stat().st_size
+        except OSError:
+            continue
+
+        if size > MAX_READ_FILE_BYTES:
+            warnings.append(f"Skipped oversized file '@{raw_token}' ({size:,} bytes).")
+            continue
+        if is_binary_file(str(resolved)):
+            warnings.append(f"Skipped binary file '@{raw_token}'.")
+            continue
+
+        try:
+            content = resolved.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+
+        rel_path = os.path.relpath(str(resolved), active_path).replace("\\", "/")
+        if len(content) > MAX_ATTACHED_CHARS:
+            snippet = content[:MAX_ATTACHED_CHARS] + f"\n... [Truncated at {MAX_ATTACHED_CHARS:,} chars]"
+        else:
+            snippet = content
+
+        attached_paths.append(rel_path)
+        attached_blocks.append(f"--- File: {rel_path} ---\n{snippet}")
+
+    if not attached_blocks:
+        return message, [], warnings
+
+    expanded = message + "\n\n[Attached File Context]\n" + "\n\n".join(attached_blocks)
+    return expanded, attached_paths, warnings
+
+
+def extract_or_estimate_tokens(
+    messages: List[Any],
+    start_idx: int = 0,
+    prompt_text: str = "",
+    reply_text: str = "",
+    subagent_tokens: Optional[List[Dict[str, int]]] = None,
+) -> Dict[str, int]:
+    input_tokens = 0
+    output_tokens = 0
+    for msg in messages[start_idx:]:
+        if isinstance(msg, AIMessage):
+            usage = getattr(msg, "usage_metadata", None)
+            if isinstance(usage, dict) and (usage.get("input_tokens") or usage.get("output_tokens")):
+                input_tokens += int(usage.get("input_tokens") or 0)
+                output_tokens += int(usage.get("output_tokens") or 0)
+            elif hasattr(msg, "response_metadata") and isinstance(msg.response_metadata, dict) and "token_usage" in msg.response_metadata:
+                tu = msg.response_metadata["token_usage"] or {}
+                input_tokens += int(tu.get("prompt_tokens") or 0)
+                output_tokens += int(tu.get("completion_tokens") or 0)
+
+    # Fallback to character estimation (~4 chars/token) if provider omits token usage
+    if (input_tokens + output_tokens) == 0:
+        p_len = 0
+        for msg in messages[:start_idx]:
+            p_len += len(str(getattr(msg, "content", "")))
+            if getattr(msg, "tool_calls", None):
+                p_len += sum(len(str(tc)) for tc in msg.tool_calls)
+        if p_len == 0:
+            p_len = len(prompt_text)
+
+        r_len = 0
+        for msg in messages[start_idx:]:
+            r_len += len(str(getattr(msg, "content", "")))
+            if getattr(msg, "tool_calls", None):
+                r_len += sum(len(str(tc)) for tc in msg.tool_calls)
+        if r_len == 0:
+            r_len = len(reply_text)
+
+        input_tokens = max(1, p_len // 4)
+        output_tokens = max(1, r_len // 4)
+
+    for st in subagent_tokens or []:
+        if isinstance(st, dict):
+            input_tokens += int(st.get("input") or 0)
+            output_tokens += int(st.get("output") or 0)
+
+    return {"input": input_tokens, "output": output_tokens, "total": input_tokens + output_tokens}
+
+
+class _ThinkStreamSplitter:
+    """
+    Stateful streaming splitter that routes <think>...</think> and <thinking>...</thinking>
+    deltas to 'thought' while preserving fenced code blocks (```...```) and suppressing
+    raw <tool_call> XML blocks from leaking into user-facing content.
+    """
+
+    _OPEN_TAGS = ("<think>", "<thinking>")
+    _CLOSE_TAGS = ("</think>", "</thinking>")
+
+    def __init__(self):
+        self.in_think = False
+        self.in_fence = False
+        self.in_tool_xml = False
+        self.buf = ""
+
+    def _next_token_event(self, text: str) -> Optional[Tuple[int, str, int]]:
+        low = text.lower()
+        candidates: List[Tuple[int, str, int]] = []
+        if not self.in_think and not self.in_tool_xml:
+            fence_idx = text.find("```")
+            if fence_idx != -1:
+                candidates.append((fence_idx, "fence", 3))
+        if not self.in_fence:
+            if self.in_think:
+                for tag in self._CLOSE_TAGS:
+                    idx = low.find(tag)
+                    if idx != -1:
+                        candidates.append((idx, "close_think", len(tag)))
+            elif self.in_tool_xml:
+                idx = low.find("</tool_call>")
+                if idx != -1:
+                    candidates.append((idx, "close_tool", len("</tool_call>")))
+            else:
+                for tag in self._OPEN_TAGS:
+                    idx = low.find(tag)
+                    if idx != -1:
+                        candidates.append((idx, "open_think", len(tag)))
+                t_idx = low.find("<tool_call>")
+                if t_idx != -1:
+                    candidates.append((t_idx, "open_tool", len("<tool_call>")))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        return candidates[0]
+
+    def _holdback_len(self, text: str) -> int:
+        # Hold back trailing characters that could be the prefix of a marker tag
+        markers = ["```", "<think>", "<thinking>", "</think>", "</thinking>", "<tool_call>", "</tool_call>"]
+        low = text.lower()
+        max_hold = 0
+        for m in markers:
+            limit = min(len(m) - 1, len(low))
+            for k in range(limit, 0, -1):
+                if low.endswith(m[:k]):
+                    max_hold = max(max_hold, k)
+                    break
+        return max_hold
+
+    def feed(self, chunk: str) -> List[Tuple[str, str]]:
+        if not chunk:
+            return []
+        self.buf += chunk
+        out: List[Tuple[str, str]] = []
+
+        while self.buf:
+            ev = self._next_token_event(self.buf)
+            if ev is not None:
+                idx, kind, length = ev
+                before = self.buf[:idx]
+                if before:
+                    if self.in_think:
+                        out.append(("thought", before))
+                    elif not self.in_tool_xml:
+                        out.append(("content", before))
+                marker = self.buf[idx : idx + length]
+                self.buf = self.buf[idx + length :]
+                if kind == "fence":
+                    self.in_fence = not self.in_fence
+                    out.append(("content", marker))
+                elif kind == "open_think":
+                    self.in_think = True
+                elif kind == "close_think":
+                    self.in_think = False
+                elif kind == "open_tool":
+                    self.in_tool_xml = True
+                elif kind == "close_tool":
+                    self.in_tool_xml = False
+                continue
+
+            hold = self._holdback_len(self.buf)
+            emit_part = self.buf[: len(self.buf) - hold] if hold else self.buf
+            self.buf = self.buf[len(self.buf) - hold :] if hold else ""
+            if emit_part:
+                if self.in_think:
+                    out.append(("thought", emit_part))
+                elif not self.in_tool_xml:
+                    out.append(("content", emit_part))
+            break
+
+        return out
+
+    def flush(self) -> List[Tuple[str, str]]:
+        if not self.buf:
+            return []
+        rem = self.buf
+        self.buf = ""
+        if self.in_think:
+            return [("thought", rem)]
+        if self.in_tool_xml:
+            return []
+        return [("content", rem)]
+
+
+class _TurnTraceBuilder:
+    """Assembles the canonical structured Thinking Trace for SSE done payload and SQLite persistence."""
+
+    def __init__(self):
+        self.plan: List[Dict[str, Any]] = []
+        self.lead_thoughts: List[Dict[str, Any]] = []
+        self._subagents: Dict[str, Dict[str, Any]] = {}
+        self._subagent_order: List[str] = []
+        self.verifier: Optional[Dict[str, Any]] = None
+
+    def add_lead_thought(self, content: str) -> None:
+        cleaned = (content or "").strip()
+        if not cleaned:
+            return
+        if self.lead_thoughts and self.lead_thoughts[-1]["content"].strip() == cleaned:
+            return
+        self.lead_thoughts.append(
+            {
+                "id": f"lt_{len(self.lead_thoughts) + 1}",
+                "content": cleaned,
+                "timestamp": round(time.time(), 3),
+            }
+        )
+
+    def _ensure_subagent(self, sid: str, role: str = "Specialist") -> Dict[str, Any]:
+        if sid not in self._subagents:
+            self._subagent_order.append(sid)
+            self._subagents[sid] = {
+                "subagent_id": sid,
+                "role": role,
+                "model": "",
+                "objective": "",
+                "status": "running",
+                "budget": 0,
+                "tools_used": 0,
+                "thoughts": [],
+                "tools": [],
+                "artifacts": [],
+                "sources": [],
+                "tokens": {"input": 0, "output": 0, "total": 0},
+            }
+        return self._subagents[sid]
+
+    def on_custom_event(self, payload: Dict[str, Any]) -> None:
+        if not isinstance(payload, dict):
+            return
+        ev = payload.get("event")
+        if ev == "plan_updated":
+            steps = payload.get("steps")
+            if isinstance(steps, list):
+                self.plan = list(steps)
+        elif ev == "lead_thought":
+            self.add_lead_thought(str(payload.get("content") or payload.get("delta") or ""))
+        elif ev == "subagent_start":
+            sid = str(payload.get("subagent_id") or f"sub_{len(self._subagent_order) + 1}")
+            sub = self._ensure_subagent(sid, str(payload.get("role") or "Specialist"))
+            sub["role"] = str(payload.get("role") or sub["role"])
+            sub["model"] = str(payload.get("model") or "")
+            sub["objective"] = str(payload.get("objective") or "")
+            sub["budget"] = int(payload.get("budget") or 0)
+            sub["status"] = "running"
+        elif ev == "subagent_thought":
+            sid = str(payload.get("subagent_id") or "")
+            if sid:
+                sub = self._ensure_subagent(sid, str(payload.get("role") or "Specialist"))
+                delta = str(payload.get("delta") or payload.get("content") or "").strip()
+                if delta:
+                    sub["thoughts"].append(delta)
+        elif ev == "subagent_tool":
+            sid = str(payload.get("subagent_id") or "")
+            if sid:
+                sub = self._ensure_subagent(sid, str(payload.get("role") or "Specialist"))
+                tc_id = str(payload.get("tool_call_id") or f"tool_{len(sub['tools']) + 1}")
+                tool_name = str(payload.get("tool") or "tool")
+                status = str(payload.get("status") or "running")
+                if status not in ("running", "completed", "error"):
+                    status = "completed" if status == "done" else "running"
+                preview = str(payload.get("preview") or "")
+                existing = next((t for t in sub["tools"] if t.get("id") == tc_id), None)
+                if existing is not None:
+                    existing["status"] = status
+                    if preview:
+                        existing["preview"] = preview
+                else:
+                    sub["tools"].append(
+                        {
+                            "id": tc_id,
+                            "name": tool_name,
+                            "status": status,
+                            "preview": preview,
+                        }
+                    )
+                if payload.get("tools_used") is not None:
+                    sub["tools_used"] = int(payload["tools_used"])
+                if payload.get("budget") is not None:
+                    sub["budget"] = int(payload["budget"])
+        elif ev == "subagent_done":
+            sid = str(payload.get("subagent_id") or "")
+            if sid:
+                sub = self._ensure_subagent(sid, str(payload.get("role") or "Specialist"))
+                sub["status"] = str(payload.get("status") or "completed")
+                if payload.get("tools_used") is not None:
+                    sub["tools_used"] = int(payload["tools_used"])
+                if payload.get("budget") is not None:
+                    sub["budget"] = int(payload["budget"])
+                if isinstance(payload.get("tokens"), dict):
+                    sub["tokens"] = dict(payload["tokens"])
+                if isinstance(payload.get("artifacts"), list):
+                    sub["artifacts"] = list(payload["artifacts"])
+                if isinstance(payload.get("sources"), list):
+                    sub["sources"] = list(payload["sources"])
+        elif ev == "verifier_start":
+            self.verifier = {
+                "status": "running",
+                "sources_checked": int(payload.get("sources_count") or 0),
+                "summary": "",
+            }
+        elif ev == "verifier_done":
+            self.verifier = {
+                "status": str(payload.get("status") or "completed"),
+                "sources_checked": int(payload.get("sources_checked") or 0),
+                "summary": str(payload.get("summary") or ""),
+            }
+
+    def build(self) -> Optional[Dict[str, Any]]:
+        subagents_list = [self._subagents[sid] for sid in self._subagent_order]
+        if not self.plan and not self.lead_thoughts and not subagents_list and self.verifier is None:
+            return None
+        return {
+            "plan": list(self.plan),
+            "lead_thoughts": list(self.lead_thoughts),
+            "subagents": subagents_list,
+            "verifier": dict(self.verifier) if self.verifier is not None else None,
+        }
+
+
+def trace_to_legacy_thinking(trace: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Render a clean backwards-compatible thinking string from a structured trace, or None if empty."""
+    if not trace:
+        return None
+    blocks: List[str] = []
+    for lt in trace.get("lead_thoughts") or []:
+        c = str(lt.get("content") or "").strip()
+        if c:
+            blocks.append(f"⚡ **Thinking · LeadAgent**:\n{c}")
+    for sub in trace.get("subagents") or []:
+        role = sub.get("role") or "Specialist"
+        obj = sub.get("objective") or ""
+        status = sub.get("status") or "completed"
+        header = f"⚡ **Thinking · {role}** ({status}):"
+        body_lines = [f"Objective: {obj}"] if obj else []
+        for th in sub.get("thoughts") or []:
+            body_lines.append(str(th))
+        blocks.append(header + ("\n" + "\n".join(body_lines) if body_lines else ""))
+        for tool in sub.get("tools") or []:
+            tname = tool.get("name") or "tool"
+            preview = str(tool.get("preview") or "")[:200]
+            blocks.append(f"🔧 **Tool executed ({tname})**:\n```\n{preview}\n```")
+    ver = trace.get("verifier")
+    if isinstance(ver, dict) and ver.get("summary"):
+        blocks.append(f"⚡ **Thinking · Verifier**:\n{ver['summary']}")
+    return "\n\n---\n\n".join(blocks) if blocks else None
+
+
+def _sse_line(payload: Dict[str, Any]) -> str:
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+def _prepare_chat_inputs(
+    req: ChatRequest,
+    active_path: str,
+) -> Tuple[Dict[str, Any], str, List[str]]:
+    expanded_msg, _attached, warnings = expand_file_mentions(req.message, active_path)
+    lead_model = (req.lead_model or req.basic_model or "").strip() or None
+    verify_citations = req.verify_citations
+    if verify_citations is None:
+        verify_citations = bool(settings_manager.get_settings().get("verify_citations", True))
+
+    human_msg = HumanMessage(
+        content=expanded_msg,
+        additional_kwargs={"raw_user_message": req.message},
+    )
+    inputs: Dict[str, Any] = {
+        "messages": [human_msg],
+        "temperature": req.temperature,
+        "lead_model": lead_model,
+        "verify_citations": verify_citations,
+        "project_path": active_path,
+        "project_name": os.path.basename(active_path) or active_path,
+        "project_rules": workspace_manager.scan_project_rules(active_path),
+    }
+    return inputs, expanded_msg, warnings
+
+
+def _stream_graph_events(
+    *,
+    thread_id: str,
+    graph_input: Any,
+    active_path: str,
+    user_message_for_trace: str,
+    turn_index: int,
+    initial_msg_count: int,
+    initial_subagent_token_count: int,
+    start_time: float,
+    status_banner: str,
+    mention_warnings: Optional[List[str]] = None,
+):
+    """Unified async SSE generator shared by /api/chat/stream and /api/chat/resume."""
+
+    async def generator():
+        ws_token = workspace_manager.active_workspace_ctx.set(active_path)
+        tid_token = active_thread_id_ctx.set(thread_id)
+        cancel_event = run_manager.start_run(thread_id)
+        try:
+            from bludai.core.graph import app as compiled_app
+
+            config = {
+                "configurable": {
+                    "thread_id": thread_id,
+                    "cancel_event": cancel_event,
+                },
+                "recursion_limit": _get_recursion_limit(),
+            }
+
+            yield _sse_line({"type": "status", "text": status_banner, "agent": "Supervisor"})
+            yield _sse_line({"type": "active_agent", "agent": "Supervisor", "progress": 10})
+
+            for warn in mention_warnings or []:
+                yield _sse_line({"type": "status", "text": warn, "agent": "Supervisor"})
+
+            trace_builder = _TurnTraceBuilder()
+            think_splitter = _ThinkStreamSplitter()
+            streamed_reasoning_buf: List[str] = []
+            streamed_content_by_node: Dict[str, str] = {}
+            final_reply = ""
+            was_cancelled = False
+
+            ignored_token_nodes = {"lead_tools", "prepare_dispatch", "collect_reports", "subagent_worker"}
+
+            async for mode, payload in iterate_in_threadpool(
+                compiled_app.stream(
+                    graph_input,
+                    config=config,
+                    stream_mode=["messages", "updates", "custom"],
+                )
+            ):
+                if mode == "messages":
+                    msg_chunk, metadata = payload
+                    node_name = (metadata or {}).get("langgraph_node", "")
+                    if node_name in ignored_token_nodes or node_name not in ("lead_agent", "citation_verifier"):
+                        continue
+
+                    if getattr(msg_chunk, "tool_call_chunks", None) or getattr(msg_chunk, "tool_calls", None):
+                        continue
+
+                    add_kw = getattr(msg_chunk, "additional_kwargs", None) or {}
+                    resp_meta = getattr(msg_chunk, "response_metadata", None) or {}
+                    reasoning_chunk = (
+                        add_kw.get("reasoning_content")
+                        or (resp_meta.get("message", {}).get("reasoning_content") if isinstance(resp_meta, dict) else None)
+                        or ""
+                    )
+                    if reasoning_chunk:
+                        r_str = str(reasoning_chunk)
+                        streamed_reasoning_buf.append(r_str)
+                        yield _sse_line(
+                            {
+                                "type": "lead_thought",
+                                "event": "lead_thought",
+                                "node": node_name,
+                                "delta": r_str,
+                            }
+                        )
+                        yield _sse_line({"type": "thought", "agent": "Supervisor", "delta": r_str})
+
+                    raw_content = getattr(msg_chunk, "content", None)
+                    content_chunk = raw_content if isinstance(raw_content, str) else ""
+                    if content_chunk:
+                        for kind, piece in think_splitter.feed(content_chunk):
+                            if not piece:
+                                continue
+                            if kind == "thought":
+                                streamed_reasoning_buf.append(piece)
+                                yield _sse_line(
+                                    {
+                                        "type": "lead_thought",
+                                        "event": "lead_thought",
+                                        "node": node_name,
+                                        "delta": piece,
+                                    }
+                                )
+                                yield _sse_line({"type": "thought", "agent": "Supervisor", "delta": piece})
+                            elif kind == "content":
+                                streamed_content_by_node[node_name] = streamed_content_by_node.get(node_name, "") + piece
+                                if node_name == "lead_agent":
+                                    yield _sse_line({"type": "content", "delta": piece})
+
+                elif mode == "custom":
+                    if not isinstance(payload, dict):
+                        continue
+                    ev_name = str(payload.get("event") or "")
+                    trace_builder.on_custom_event(payload)
+
+                    # Forward canonical custom event directly
+                    forwarded = dict(payload)
+                    if ev_name and ev_name != "packet_transfer":
+                        forwarded.setdefault("type", ev_name)
+                    yield _sse_line(forwarded)
+
+                    # Backwards-compatible fields for existing web-ui until Phase 4
+                    if ev_name == "plan_updated":
+                        steps = payload.get("steps") or []
+                        prog = payload.get("progress", 0)
+                        yield _sse_line({"type": "progress", "progress": prog})
+                        yield _sse_line(
+                            {
+                                "type": "status",
+                                "text": f"Plan updated ({len(steps)} step(s), {prog}% complete)",
+                                "agent": "Supervisor",
+                            }
+                        )
+                    elif ev_name == "lead_thought":
+                        content_txt = str(payload.get("content") or payload.get("delta") or "").strip()
+                        streamed_joined = "".join(streamed_reasoning_buf).strip()
+                        if content_txt and content_txt != streamed_joined:
+                            yield _sse_line({"type": "thought", "agent": "Supervisor", "content": content_txt})
+                    elif ev_name == "subagent_start":
+                        role = str(payload.get("role") or "Specialist")
+                        obj = str(payload.get("objective") or "")[:90]
+                        yield _sse_line({"type": "active_agent", "agent": role, "progress": 30})
+                        yield _sse_line({"type": "status", "text": f"Running {role}: {obj}", "agent": role})
+                    elif ev_name == "subagent_thought":
+                        role = str(payload.get("role") or "Specialist")
+                        delta = str(payload.get("delta") or "")
+                        if delta:
+                            yield _sse_line({"type": "thought", "agent": role, "delta": delta})
+                    elif ev_name == "subagent_tool":
+                        role = str(payload.get("role") or "Specialist")
+                        t_name = str(payload.get("tool") or "tool")
+                        status = str(payload.get("status") or "running")
+                        if status not in ("running", "completed", "error"):
+                            status = "completed" if status == "done" else "running"
+                        yield _sse_line(
+                            {
+                                "type": "tool",
+                                "name": t_name,
+                                "status": status,
+                                "agent": role,
+                                "tool_call_id": payload.get("tool_call_id"),
+                                "content": payload.get("preview", ""),
+                            }
+                        )
+                    elif ev_name == "verifier_start":
+                        cnt = int(payload.get("sources_count") or 0)
+                        yield _sse_line(
+                            {
+                                "type": "status",
+                                "text": f"Verifying citations against {cnt} source(s)...",
+                                "agent": "Verifier",
+                            }
+                        )
+                    elif ev_name == "cancelled":
+                        was_cancelled = True
+
+                elif mode == "updates":
+                    step = payload
+                    if not isinstance(step, dict):
+                        continue
+
+                    if "__interrupt__" in step:
+                        int_obj = step["__interrupt__"][0]
+                        interrupt_val = int_obj.value if hasattr(int_obj, "value") else int_obj
+                        yield _sse_line({"type": "interrupt", "interrupt": interrupt_val})
+                        return
+
+                    # Flush any remaining buffered characters in think splitter at node boundary
+                    for kind, piece in think_splitter.flush():
+                        if kind == "thought" and piece.strip():
+                            streamed_reasoning_buf.append(piece)
+                            yield _sse_line(
+                                {"type": "lead_thought", "event": "lead_thought", "node": "lead_agent", "delta": piece}
+                            )
+                        elif kind == "content" and piece:
+                            streamed_content_by_node["lead_agent"] = streamed_content_by_node.get("lead_agent", "") + piece
+                            yield _sse_line({"type": "content", "delta": piece})
+
+                    if streamed_reasoning_buf:
+                        trace_builder.add_lead_thought("".join(streamed_reasoning_buf))
+                        streamed_reasoning_buf.clear()
+
+                    for node_name, node_out in step.items():
+                        if not isinstance(node_out, dict):
+                            continue
+                        if node_name == "lead_agent":
+                            if node_out.get("next") == "FINISH":
+                                draft = str(node_out.get("final_draft") or "").strip()
+                                if draft:
+                                    final_reply = draft
+                                    streamed_so_far = streamed_content_by_node.get("lead_agent", "").strip()
+                                    if not streamed_so_far:
+                                        yield _sse_line({"type": "content", "delta": draft})
+                                        streamed_content_by_node["lead_agent"] = draft
+                                    elif streamed_so_far != draft:
+                                        yield _sse_line({"type": "reply", "reply": draft})
+                                        streamed_content_by_node["lead_agent"] = draft
+                            else:
+                                # Intermediate tool-calling turn: clear streamed content tracker for final turn
+                                streamed_content_by_node["lead_agent"] = ""
+                        elif node_name == "citation_verifier":
+                            verified = str(node_out.get("final_draft") or "").strip()
+                            if verified:
+                                final_reply = verified
+                                if not streamed_content_by_node.get("lead_agent", "").strip():
+                                    yield _sse_line({"type": "content", "delta": verified})
+                                    streamed_content_by_node["lead_agent"] = verified
+                                else:
+                                    yield _sse_line({"type": "reply", "reply": verified})
+
+            duration = round(time.time() - start_time, 2)
+            checkpointer_after = get_checkpointer()
+            state_after = checkpointer_after.get({"configurable": {"thread_id": thread_id}})
+            channel_values = state_after.get("channel_values", {}) if isinstance(state_after, dict) else {}
+            final_messages = channel_values.get("messages", [])
+            all_sub_tokens = channel_values.get("subagent_tokens", [])
+            new_sub_tokens = all_sub_tokens[initial_subagent_token_count:]
+
+            if not final_reply:
+                draft_from_state = str(channel_values.get("final_draft") or "").strip()
+                if draft_from_state:
+                    final_reply = draft_from_state
+                else:
+                    for m in reversed(final_messages[initial_msg_count:]):
+                        if isinstance(m, AIMessage) and not getattr(m, "tool_calls", None):
+                            txt = _content_to_text(m.content).strip()
+                            if txt:
+                                final_reply = txt
+                                break
+
+            tokens = extract_or_estimate_tokens(
+                final_messages,
+                initial_msg_count,
+                prompt_text=user_message_for_trace,
+                reply_text=final_reply,
+                subagent_tokens=new_sub_tokens,
+            )
+
+            trace = trace_builder.build()
+            legacy_thinking = trace_to_legacy_thinking(trace)
+            plan = channel_values.get("plan") or (trace["plan"] if trace else [])
+            artifacts = _dedupe_list(list(channel_values.get("artifacts") or []))
+            sources = _dedupe_sources(list(channel_values.get("collected_sources") or []))
+
+            if not was_cancelled or final_reply:
+                session_manager.save_turn_trace(
+                    thread_id=thread_id,
+                    turn_index=turn_index,
+                    user_message=user_message_for_trace,
+                    trace=trace,
+                    duration=duration,
+                    tokens=tokens,
+                )
+
+            yield _sse_line({"type": "active_agent", "agent": None, "progress": 100})
+            yield _sse_line(
+                {
+                    "type": "done",
+                    "reply": final_reply or "Task completed.",
+                    "trace": trace,
+                    "thinking": legacy_thinking,
+                    "duration": duration,
+                    "tokens": tokens,
+                    "plan": plan,
+                    "artifacts": artifacts,
+                    "sources": sources,
+                }
+            )
+        except Exception as e:
+            yield _sse_line({"type": "error", "error": str(e)})
+        finally:
+            run_manager.end_run(thread_id, cancel_event)
+            workspace_manager.active_workspace_ctx.reset(ws_token)
+            active_thread_id_ctx.reset(tid_token)
+
+    return generator()
+
+
+# ---------------------------------------------------------------------------
+# Settings, Sessions, Workspace, Vector, Models, Agents & Tools Endpoints
+# ---------------------------------------------------------------------------
+
 @app.get("/api/settings")
 def get_settings():
-    settings = settings_manager.get_settings()
-    # API key is read strictly from backend/.env
-    settings["nine_router_api_key"] = settings_manager.get_api_key()
-    return settings
+    return _attach_masked_secrets(settings_manager.get_settings())
+
 
 @app.post("/api/settings")
 def update_settings(req: SettingsRequest):
-    # If API key is provided, store it strictly and solely in backend/.env
-    if req.nine_router_api_key is not None:
+    if req.nine_router_api_key is not None and not is_masked_secret(req.nine_router_api_key):
         settings_manager.set_api_key(req.nine_router_api_key)
+    if req.tavily_api_key is not None and not is_masked_secret(req.tavily_api_key):
+        settings_manager.set_tavily_api_key(req.tavily_api_key)
+    if req.brave_api_key is not None and not is_masked_secret(req.brave_api_key):
+        settings_manager.set_brave_api_key(req.brave_api_key)
 
-    data = req.dict(exclude_unset=True)
-    # Never pass API key to settings JSON
-    data.pop("nine_router_api_key", None)
-    
+    data = req.model_dump(exclude_unset=True)
+    for secret_field in ("nine_router_api_key", "tavily_api_key", "brave_api_key"):
+        data.pop(secret_field, None)
+
     updated = settings_manager.update_settings(data)
-    updated["nine_router_api_key"] = settings_manager.get_api_key()
-    return {"status": "success", "settings": updated}
+    return {"status": "success", "settings": _attach_masked_secrets(updated)}
+
 
 @app.post("/api/settings/test")
 def test_connection_endpoint(req: TestConnectionRequest):
-    return settings_manager.test_connection(base_url=req.base_url, api_key=req.api_key)
+    api_key = None if (req.api_key is None or is_masked_secret(req.api_key)) else req.api_key
+    return settings_manager.test_connection(base_url=req.base_url, api_key=api_key)
+
 
 @app.on_event("startup")
 def on_startup():
     from bludai.core.skills_manager import skills_manager
     skills_manager.load_all_skills()
 
+
 @app.get("/api/sessions")
 def get_sessions(limit: int = 20):
     return session_manager.get_sessions(limit=limit)
 
-class SessionUpdateRequest(BaseModel):
-    title: Optional[str] = None
-    mode: Optional[str] = None
 
 @app.delete("/api/sessions/{thread_id}")
 def delete_session_endpoint(thread_id: str):
     session_manager.delete_session(thread_id)
+    approval_manager.clear_approvals(thread_id)
     return {"status": "success", "thread_id": thread_id}
+
 
 @app.patch("/api/sessions/{thread_id}")
 def update_session_endpoint(thread_id: str, req: SessionUpdateRequest):
     session_manager.update_session(thread_id, mode=req.mode, title=req.title)
     return {"status": "success", "thread_id": thread_id, "title": req.title}
 
-class VectorIndexRequest(BaseModel):
-    root_dir: Optional[str] = None
+
+@app.get("/api/sessions/{thread_id}/artifacts")
+def list_session_artifacts(thread_id: str):
+    thread_dir = get_thread_artifacts_dir(thread_id)
+    items = []
+    for path in sorted(thread_dir.rglob("*")):
+        if path.is_file():
+            rel = path.relative_to(thread_dir).as_posix()
+            items.append(
+                {
+                    "name": rel,
+                    "uri": f"artifact://{rel}",
+                    "size": path.stat().st_size,
+                }
+            )
+    return {"thread_id": thread_id, "artifacts": items}
+
+
+@app.get("/api/sessions/{thread_id}/artifacts/{filename:path}")
+def get_session_artifact(thread_id: str, filename: str):
+    thread_dir = get_thread_artifacts_dir(thread_id)
+    clean_name = (filename or "").strip()
+    if clean_name.startswith("artifact://"):
+        clean_name = clean_name[len("artifact://") :]
+
+    try:
+        target = safe_join_and_resolve(thread_dir, clean_name)
+    except (PathTraversalError, InvalidPathError, ValueError) as err:
+        raise HTTPException(status_code=400, detail=f"Invalid artifact path: {err}")
+
+    if target == thread_dir or not target.exists():
+        raise HTTPException(status_code=404, detail=f"Artifact not found: {clean_name}")
+    if target.is_dir():
+        raise HTTPException(status_code=400, detail=f"Artifact path is a directory: {clean_name}")
+
+    size = target.stat().st_size
+    if size > MAX_READ_FILE_BYTES:
+        raise HTTPException(status_code=400, detail=f"Artifact exceeds size limit ({size:,} bytes).")
+    if is_binary_file(str(target)):
+        raise HTTPException(status_code=400, detail="Artifact appears to be binary.")
+
+    rel = target.relative_to(thread_dir).as_posix()
+    return {
+        "name": rel,
+        "uri": f"artifact://{rel}",
+        "size": size,
+        "content": target.read_text(encoding="utf-8", errors="replace"),
+    }
+
 
 @app.get("/api/vector/stats")
 def get_vector_stats():
     return vector_store.get_stats()
+
 
 @app.post("/api/vector/index")
 def index_vector_codebase(req: Optional[VectorIndexRequest] = None):
     root = req.root_dir if req and req.root_dir else None
     return vector_store.index_codebase(root_dir=root)
 
+
 @app.post("/api/sessions/{thread_id}/clear")
 def clear_session(thread_id: str):
-    # Not fully deleting from sqlite here but a simple wrapper
     return {"status": "ok"}
 
-class WorkspaceSetRequest(BaseModel):
-    path: str
-
-class WorkspaceDeleteRequest(BaseModel):
-    path: Optional[str] = None
 
 @app.get("/api/workspace")
 def get_current_workspace():
     return workspace_manager.get_active_workspace()
+
 
 @app.post("/api/workspace")
 def set_current_workspace(req: WorkspaceSetRequest):
@@ -208,6 +1032,7 @@ def set_current_workspace(req: WorkspaceSetRequest):
         return workspace_manager.set_active_workspace(req.path)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
 
 @app.post("/api/workspace/browse-native")
 def browse_native_workspace():
@@ -217,13 +1042,16 @@ def browse_native_workspace():
     active = workspace_manager.get_active_workspace()
     return {"cancelled": True, **active}
 
+
 @app.get("/api/workspace/browse-dirs")
 def browse_dirs(path: Optional[str] = None):
     return workspace_manager.browse_local_directories(path)
 
+
 @app.get("/api/workspace/recent")
 def get_recent_workspaces():
     return workspace_manager.get_recent_workspaces()
+
 
 @app.delete("/api/workspace/recent")
 def delete_recent_workspace(path: Optional[str] = None, req: Optional[WorkspaceDeleteRequest] = None):
@@ -232,9 +1060,11 @@ def delete_recent_workspace(path: Optional[str] = None, req: Optional[WorkspaceD
         raise HTTPException(status_code=400, detail="Missing workspace path to remove")
     return workspace_manager.remove_recent_workspace(target)
 
+
 @app.get("/api/workspace/tree")
 def get_workspace_tree(subpath: str = ""):
     return workspace_manager.get_directory_tree(subpath=subpath)
+
 
 @app.get("/api/workspace/file")
 def get_workspace_file(path: str):
@@ -243,77 +1073,76 @@ def get_workspace_file(path: str):
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+
 @app.post("/api/shutdown")
 def shutdown():
-    import os
-    import threading
     import subprocess
-    
+    import threading
+
     def kill_server():
-        # Kill the hidden frontend (Vite/Node) processes safely without killing other unrelated Node apps
-        if os.name == 'nt':
+        if os.name == "nt":
             kill_cmd = 'powershell -Command "Get-CimInstance Win32_Process -Filter \\"CommandLine LIKE \'%vite%\'\\" | Invoke-CimMethod -MethodName Terminate"'
             subprocess.run(kill_cmd, shell=True, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-            
-        # Hard exit the backend to prevent ghost processes on port 8000
         os._exit(0)
-        
-    # Run in a separate thread so we can return the response before dying
+
     threading.Timer(1.0, kill_server).start()
     return {"status": "shutting down"}
+
 
 @app.get("/api/models")
 def get_models(refresh: bool = False):
     """Returns available models from 9Router or configured OpenAI proxy with formatted metadata."""
     model_ids = models_manager.get_available_models(force_refresh=refresh)
     active_default = models_manager.get_best_default_model()
-    
+
     if not model_ids and active_default:
         model_ids = [active_default]
-        
+
     formatted = []
     for mid in model_ids:
         parts = mid.split("/")
         display_name = parts[-1]
         provider = parts[0] if len(parts) > 1 else "local"
-        
+
         tag = "Fast"
         low_mid = mid.lower()
         if any(w in low_mid for w in ["pro", "opus", "high", "ultra", "thinking"]):
             tag = "High"
         elif any(w in low_mid for w in ["flash", "mini", "lightning", "light", "small"]):
             tag = "Fast"
-            
-        formatted.append({
-            "id": mid,
-            "name": display_name,
-            "provider": provider,
-            "tag": tag,
-            "is_default": (mid == active_default)
-        })
-        
+
+        formatted.append(
+            {
+                "id": mid,
+                "name": display_name,
+                "provider": provider,
+                "tag": tag,
+                "is_default": (mid == active_default),
+            }
+        )
+
     return {
         "data": formatted,
         "active_model": active_default,
         "roles": models_manager.get_all_roles(),
-        "total": len(formatted)
+        "total": len(formatted),
     }
+
 
 @app.get("/api/agents")
 def get_agents():
-    """Returns all workplace agents (both system defaults and custom specialists)."""
     return {"data": agent_manager.get_all_agents()}
+
 
 @app.post("/api/agents")
 def create_agent(req: AgentCreateRequest):
-    """Creates a new dynamic specialist agent in the workplace."""
     created = agent_manager.create_agent(req.model_dump())
     recompile_graph()
     return {"status": "success", "data": created}
 
+
 @app.put("/api/agents/{agent_id}")
 def update_agent(agent_id: str, req: AgentUpdateRequest):
-    """Updates an existing workplace specialist agent."""
     updates = {k: v for k, v in req.model_dump().items() if v is not None}
     updated = agent_manager.update_agent(agent_id, updates)
     if not updated:
@@ -321,34 +1150,34 @@ def update_agent(agent_id: str, req: AgentUpdateRequest):
     recompile_graph()
     return {"status": "success", "data": updated}
 
+
 @app.delete("/api/agents/{agent_id}")
 def delete_agent(agent_id: str):
-    """Deletes or disables an agent."""
     success = agent_manager.delete_agent(agent_id)
     if not success:
         raise HTTPException(status_code=404, detail="Agent not found")
     recompile_graph()
     return {"status": "success"}
 
+
 @app.post("/api/agents/reset")
 def reset_agents():
-    """Resets the workplace agent roster to factory defaults."""
     reset_list = agent_manager.reset_to_defaults()
     recompile_graph()
     return {"status": "success", "data": reset_list}
 
+
 @app.get("/api/tools")
 def get_available_tools():
-    """Returns the list of all registered tools with metadata for agent capability assignment."""
     return {"data": list_available_tools()}
+
 
 @app.get("/api/roles")
 def get_roles():
-    """Returns the current model assignments for all active workplace agents."""
     agents = agent_manager.get_all_agents()
     default_model = models_manager.get_best_default_model()
     current_saved_roles = models_manager.get_all_roles()
-    
+
     result = {}
     for a in agents:
         a_name = a.get("name")
@@ -356,15 +1185,20 @@ def get_roles():
         result[a_name] = a_model
     return result
 
+
 @app.post("/api/roles")
 def set_role_model(req: RoleAssignmentRequest):
-    """Sets a specific model for an agent role."""
     models_manager.set_model_for_role(req.role, req.model_name)
     matched = agent_manager.get_agent_by_name(req.role)
     if matched:
         agent_manager.update_agent(matched["id"], {"model": req.model_name})
     recompile_graph()
     return {"status": "success", "role": req.role, "model": req.model_name}
+
+
+# ---------------------------------------------------------------------------
+# History Reconstruction & Chat / Stream / Resume / Stop Endpoints
+# ---------------------------------------------------------------------------
 
 @app.get("/api/sessions/{thread_id}/history")
 def get_session_history(thread_id: str):
@@ -377,39 +1211,108 @@ def get_session_history(thread_id: str):
     session_project_path = session.get("project_path") if session else None
 
     if not state:
-        return {"messages": [], "mode": session_mode, "title": session_title, "project_path": session_project_path}
-        
-    messages = state["channel_values"].get("messages", [])
-    
-    formatted_msgs = []
-    for msg in messages:
+        return {
+            "messages": [],
+            "mode": session_mode,
+            "title": session_title,
+            "project_path": session_project_path,
+            "plan": [],
+            "artifacts": [],
+            "sources": [],
+        }
+
+    channel_values = state.get("channel_values", {})
+    raw_messages = channel_values.get("messages", [])
+    saved_traces = session_manager.get_turn_traces(thread_id)
+    traces_by_turn = {int(t["turn_index"]): t for t in saved_traces}
+
+    # Group messages cleanly into (user_msg, turn_subsequent_messages) turns
+    turns: List[Tuple[HumanMessage, List[Any]]] = []
+    for msg in raw_messages:
         if isinstance(msg, HumanMessage):
-            formatted_msgs.append({"role": "user", "content": msg.content})
-        elif isinstance(msg, AIMessage):
-            if msg.content:
-                thinking = (
-                    getattr(msg, "additional_kwargs", {}).get("reasoning_content") or
-                    (msg.response_metadata.get("message", {}).get("reasoning_content") if hasattr(msg, "response_metadata") and msg.response_metadata else None)
-                )
-                item = {"role": "assistant", "content": msg.content}
-                if thinking:
-                    item["thinking"] = thinking
-                formatted_msgs.append(item)
-        elif isinstance(msg, ToolMessage):
-            # Optionally include tool messages for UI transparency
-            formatted_msgs.append({"role": "system", "content": f"🔧 Tool Executed: {msg.name}\n{msg.content}"})
-            
-    return {"messages": formatted_msgs, "mode": session_mode, "title": session_title, "project_path": session_project_path}
+            # Legacy v1 threads injected "[Supervisor Instruction for ...]:" as HumanMessage — skip those
+            raw_text = _content_to_text(msg.content)
+            if raw_text.startswith("[Supervisor Instruction for "):
+                if turns:
+                    turns[-1][1].append(msg)
+                continue
+            turns.append((msg, []))
+        elif turns:
+            turns[-1][1].append(msg)
+
+    formatted_msgs: List[Dict[str, Any]] = []
+    for turn_idx, (user_msg, turn_items) in enumerate(turns):
+        user_add = getattr(user_msg, "additional_kwargs", None) or {}
+        display_user = str(user_add.get("raw_user_message") or _content_to_text(user_msg.content))
+        formatted_msgs.append({"role": "user", "content": display_user})
+
+        # Select final non-tool-call AIMessage for this turn (prefers Verifier since it's last)
+        final_ai: Optional[AIMessage] = None
+        for m in reversed(turn_items):
+            if isinstance(m, AIMessage) and not getattr(m, "tool_calls", None):
+                add_kw = getattr(m, "additional_kwargs", None) or {}
+                if add_kw.get("is_thought"):
+                    continue
+                cleaned_text, _ = extract_think_blocks(_content_to_text(m.content))
+                if cleaned_text:
+                    final_ai = m
+                    break
+
+        if final_ai is None:
+            continue
+
+        reply_text, inline_think = extract_think_blocks(_content_to_text(final_ai.content))
+        item: Dict[str, Any] = {"role": "assistant", "content": reply_text}
+
+        trace_row = traces_by_turn.get(turn_idx)
+        if trace_row is not None:
+            trace_obj = trace_row.get("trace")
+            if trace_obj is not None:
+                item["trace"] = trace_obj
+                legacy_th = trace_to_legacy_thinking(trace_obj)
+                if legacy_th:
+                    item["thinking"] = legacy_th
+            if trace_row.get("duration") is not None:
+                item["duration"] = trace_row["duration"]
+            if trace_row.get("tokens") is not None:
+                item["tokens"] = trace_row["tokens"]
+        else:
+            # Graceful fallback for pre-v2 threads with no turn_traces rows
+            legacy_thoughts: List[str] = []
+            for m in turn_items:
+                if isinstance(m, AIMessage):
+                    add_kw = getattr(m, "additional_kwargs", None) or {}
+                    resp_meta = getattr(m, "response_metadata", None) or {}
+                    rc = add_kw.get("reasoning_content") or (
+                        resp_meta.get("message", {}).get("reasoning_content") if isinstance(resp_meta, dict) else None
+                    )
+                    if rc:
+                        legacy_thoughts.append(str(rc).strip())
+                    elif add_kw.get("is_thought") and _content_to_text(m.content).strip():
+                        legacy_thoughts.append(_content_to_text(m.content).strip())
+            if inline_think and inline_think not in legacy_thoughts:
+                legacy_thoughts.append(inline_think)
+            if legacy_thoughts:
+                item["thinking"] = "\n\n---\n\n".join(legacy_thoughts)
+
+        formatted_msgs.append(item)
+
+    return {
+        "messages": formatted_msgs,
+        "mode": session_mode,
+        "title": session_title,
+        "project_path": session_project_path,
+        "plan": channel_values.get("plan") or [],
+        "artifacts": _dedupe_list(list(channel_values.get("artifacts") or [])),
+        "sources": _dedupe_sources(list(channel_values.get("collected_sources") or [])),
+    }
+
 
 @app.post("/api/chat")
 def chat(req: ChatRequest):
-    import time
     start_time = time.time()
-
     active_path = req.project_path or workspace_manager.get_active_path()
-    workspace_manager.active_workspace_ctx.set(active_path)
 
-    # Auto-save session
     existing = session_manager.get_session(req.thread_id)
     if not existing:
         title = req.message[:30] + ("..." if len(req.message) > 30 else "")
@@ -417,27 +1320,114 @@ def chat(req: ChatRequest):
     else:
         session_manager.update_session(req.thread_id, mode="role", project_path=active_path)
 
-    inputs = {
-        "messages": [HumanMessage(content=req.message)],
-        "temperature": req.temperature,
-        "project_path": active_path,
-        "project_name": os.path.basename(active_path) or active_path,
-        "project_rules": workspace_manager.scan_project_rules(active_path)
-    }
-    config = {"configurable": {"thread_id": req.thread_id}, "recursion_limit": 150}
-
     checkpointer = get_checkpointer()
-    state = checkpointer.get(config)
-    initial_msg_count = len(state["channel_values"].get("messages", [])) if state else 0
+    base_cfg = {"configurable": {"thread_id": req.thread_id}}
+    prev_state = checkpointer.get(base_cfg)
+    prev_vals = prev_state.get("channel_values", {}) if isinstance(prev_state, dict) else {}
+    prev_msgs = prev_vals.get("messages", [])
+    initial_msg_count = len(prev_msgs)
+    initial_sub_tok_count = len(prev_vals.get("subagent_tokens", []))
+    turn_index = sum(
+        1
+        for m in prev_msgs
+        if isinstance(m, HumanMessage) and not _content_to_text(m.content).startswith("[Supervisor Instruction for ")
+    )
 
-    def format_chat_error(e: Exception) -> dict:
+    ws_token = workspace_manager.active_workspace_ctx.set(active_path)
+    tid_token = active_thread_id_ctx.set(req.thread_id)
+    cancel_event = run_manager.start_run(req.thread_id)
+
+    try:
+        from bludai.core.graph import app as compiled_app
+
+        inputs, expanded_msg, _warnings = _prepare_chat_inputs(req, active_path)
+        config = {
+            "configurable": {
+                "thread_id": req.thread_id,
+                "cancel_event": cancel_event,
+            },
+            "recursion_limit": _get_recursion_limit(),
+        }
+
+        trace_builder = _TurnTraceBuilder()
+        final_reply = ""
+
+        for mode, payload in compiled_app.stream(
+            inputs,
+            config=config,
+            stream_mode=["updates", "custom"],
+        ):
+            if mode == "custom" and isinstance(payload, dict):
+                trace_builder.on_custom_event(payload)
+            elif mode == "updates" and isinstance(payload, dict):
+                if "__interrupt__" in payload:
+                    int_obj = payload["__interrupt__"][0]
+                    int_val = int_obj.value if hasattr(int_obj, "value") else int_obj
+                    return {
+                        "reply": "Paused for user approval.",
+                        "role": "assistant",
+                        "interrupted": True,
+                        "interrupt": int_val,
+                        "duration": round(time.time() - start_time, 2),
+                    }
+                for node_name, node_out in payload.items():
+                    if not isinstance(node_out, dict):
+                        continue
+                    if node_name in ("lead_agent", "citation_verifier") and node_out.get("final_draft"):
+                        final_reply = str(node_out["final_draft"]).strip()
+
+        state_after = checkpointer.get(base_cfg)
+        vals_after = state_after.get("channel_values", {}) if isinstance(state_after, dict) else {}
+        final_messages = vals_after.get("messages", [])
+        new_sub_tokens = vals_after.get("subagent_tokens", [])[initial_sub_tok_count:]
+
+        if not final_reply:
+            for m in reversed(final_messages[initial_msg_count:]):
+                if isinstance(m, AIMessage) and not getattr(m, "tool_calls", None):
+                    txt, _ = extract_think_blocks(_content_to_text(m.content))
+                    if txt:
+                        final_reply = txt
+                        break
+
+        tokens = extract_or_estimate_tokens(
+            final_messages,
+            initial_msg_count,
+            prompt_text=expanded_msg,
+            reply_text=final_reply,
+            subagent_tokens=new_sub_tokens,
+        )
+        duration = round(time.time() - start_time, 2)
+        trace = trace_builder.build()
+        legacy_thinking = trace_to_legacy_thinking(trace)
+
+        session_manager.save_turn_trace(
+            thread_id=req.thread_id,
+            turn_index=turn_index,
+            user_message=req.message,
+            trace=trace,
+            duration=duration,
+            tokens=tokens,
+        )
+
+        return {
+            "reply": final_reply or "Task completed.",
+            "role": "assistant",
+            "trace": trace,
+            "thinking": legacy_thinking,
+            "duration": duration,
+            "tokens": tokens,
+            "plan": vals_after.get("plan") or [],
+            "artifacts": _dedupe_list(list(vals_after.get("artifacts") or [])),
+            "sources": _dedupe_sources(list(vals_after.get("collected_sources") or [])),
+        }
+    except Exception as e:
         err_msg = str(e)
         print(f"[Bludai Chat Error]: {err_msg}")
         if "401" in err_msg or "invalid_api_key" in err_msg.lower():
             reply = (
                 "❌ **Authentication Error (401 - Invalid API Key)**\n\n"
                 "The configured API key was rejected by the provider.\n\n"
-                "👉 Please click **Settings** (in the sidebar), verify your 9Router / OpenAI API key, and click **Save & Apply**."
+                "👉 Please open **Settings**, verify your 9Router / OpenAI API key, and click **Save & Apply**."
             )
         elif "10061" in err_msg or "actively refused" in err_msg.lower() or "connecterror" in err_msg.lower():
             reply = (
@@ -449,77 +1439,22 @@ def chat(req: ChatRequest):
             reply = (
                 "⚠️ **Model Not Found (404)**\n\n"
                 "The requested model is either unavailable or has no active provider credentials in 9Router.\n\n"
-                "👉 Please choose one of the available models from the dropdown or update your Default Model in **Settings**."
+                "👉 Please choose an available model or update your Default Model in **Settings**."
             )
         else:
             reply = f"⚠️ **Model Execution Error**:\n\n```\n{err_msg}\n```"
         return {"reply": reply, "role": "assistant", "tokens": {"input": 0, "output": 0, "total": 0}}
+    finally:
+        run_manager.end_run(req.thread_id, cancel_event)
+        workspace_manager.active_workspace_ctx.reset(ws_token)
+        active_thread_id_ctx.reset(tid_token)
 
-    # Role mode
-    from bludai.core.graph import app as compiled_app
-    
-    checklist = ""
-    if state and "channel_values" in state:
-        checklist = state["channel_values"].get("checklist", "")
-        
-    inputs["checklist"] = checklist
-    inputs["next"] = "Supervisor"
-    
-    try:
-        result = compiled_app.invoke(inputs, config=config)
-        final_messages = result.get("messages", [])
-        tokens = extract_or_estimate_tokens(final_messages, initial_msg_count, prompt_text=req.message)
-        duration = round(time.time() - start_time, 2)
-
-        # Build intermediate thought trace from multi-agent turns
-        intermediate_trace = []
-        turn_messages = final_messages[initial_msg_count:]
-        for msg in turn_messages[:-1]:
-            if isinstance(msg, ToolMessage):
-                tool_content = str(msg.content)[:250] + ("..." if len(str(msg.content)) > 250 else "")
-                intermediate_trace.append(f"🔧 **Tool executed ({msg.name})**:\n```\n{tool_content}\n```")
-            elif isinstance(msg, AIMessage) and msg.content:
-                content_str = str(msg.content).strip()
-                agent = msg.additional_kwargs.get("agent")
-                is_thought = msg.additional_kwargs.get("is_thought", False)
-                if is_thought:
-                    if agent:
-                        intermediate_trace.append(f"🧠 **Thinking — {agent}**:\n{content_str}")
-                    else:
-                        intermediate_trace.append(f"🧠 **Thinking — Agent**:\n{content_str}")
-                else:
-                    intermediate_trace.append(f"🧠 **Thinking — Agent**:\n{content_str}")
-
-        thinking_trace = "\n\n---\n\n".join(intermediate_trace) if intermediate_trace else None
-        
-        # In role mode, return the last AI message as reply
-        for msg in reversed(final_messages):
-            if isinstance(msg, AIMessage) and msg.content and not msg.additional_kwargs.get("is_thought", False):
-                return {
-                    "reply": msg.content, 
-                    "role": "assistant", 
-                    "thinking": thinking_trace,
-                    "duration": duration,
-                    "tokens": tokens
-                }
-        return {
-            "reply": "Task completed.", 
-            "role": "assistant", 
-            "thinking": thinking_trace,
-            "duration": duration,
-            "tokens": tokens
-        }
-    except Exception as e:
-        return format_chat_error(e)
 
 @app.post("/api/chat/stream")
 async def chat_stream(req: ChatRequest):
     start_time = time.time()
-
     active_path = req.project_path or workspace_manager.get_active_path()
-    workspace_manager.active_workspace_ctx.set(active_path)
 
-    # Auto-save session
     existing = session_manager.get_session(req.thread_id)
     if not existing:
         title = req.message[:30] + ("..." if len(req.message) > 30 else "")
@@ -527,293 +1462,96 @@ async def chat_stream(req: ChatRequest):
     else:
         session_manager.update_session(req.thread_id, mode="role", project_path=active_path)
 
-    inputs = {
-        "messages": [HumanMessage(content=req.message)],
-        "temperature": req.temperature,
-        "project_path": active_path,
-        "project_name": os.path.basename(active_path) or active_path,
-        "project_rules": workspace_manager.scan_project_rules(active_path)
-    }
-    config = {"configurable": {"thread_id": req.thread_id}, "recursion_limit": 150}
-
     checkpointer = get_checkpointer()
-    state = checkpointer.get(config)
-    initial_msg_count = len(state["channel_values"].get("messages", [])) if state else 0
+    state = checkpointer.get({"configurable": {"thread_id": req.thread_id}})
+    prev_vals = state.get("channel_values", {}) if isinstance(state, dict) else {}
+    prev_msgs = prev_vals.get("messages", [])
+    initial_msg_count = len(prev_msgs)
+    initial_sub_tok_count = len(prev_vals.get("subagent_tokens", []))
+    turn_index = sum(
+        1
+        for m in prev_msgs
+        if isinstance(m, HumanMessage) and not _content_to_text(m.content).startswith("[Supervisor Instruction for ")
+    )
 
-    async def event_generator():
-        try:
-            from bludai.core.graph import app as compiled_app
-            checklist = ""
-            if state and "channel_values" in state:
-                checklist = state["channel_values"].get("checklist", "")
-                    
-            inputs["checklist"] = checklist
-            inputs["next"] = "Supervisor"
-                
-            yield f"data: {json.dumps({'type': 'status', 'text': 'Supervisor analyzing request...', 'agent': 'Supervisor'})}\n\n"
-            yield f"data: {json.dumps({'type': 'active_agent', 'agent': 'Supervisor', 'progress': 15})}\n\n"
-                
-            collected_thoughts = []
-            final_reply = ""
-            last_worker_agent = None
-                
-            from starlette.concurrency import iterate_in_threadpool
-                
-            in_thought_tag = False
-            buffer = ""
+    inputs, _expanded_msg, mention_warnings = _prepare_chat_inputs(req, active_path)
 
-            async for mode, payload in iterate_in_threadpool(compiled_app.stream(inputs, config=config, stream_mode=["messages", "updates"])):
-                if mode == "messages":
-                    msg_chunk, metadata = payload
-                    node_name = metadata.get("langgraph_node", "Model")
-                        
-                    if node_name == "Supervisor":
-                        pass # Supervisor returns JSON, streaming it token-by-token is tricky, better to just emit at the end.
-                    elif node_name == "tools":
-                        pass # Central tools node does not stream worker thoughts
-                    else:
-                        last_worker_agent = node_name
-                        # Stream tokens for worker agents as 'thought'
-                        content_chunk = msg_chunk.content if isinstance(msg_chunk.content, str) else ""
-                        reasoning_chunk = (
-                            getattr(msg_chunk, "additional_kwargs", {}).get("reasoning_content") or
-                            (msg_chunk.response_metadata.get("message", {}).get("reasoning_content") if hasattr(msg_chunk, "response_metadata") else None)
-                        ) or ""
-                            
-                        if reasoning_chunk:
-                            yield f"data: {json.dumps({'type': 'thought', 'agent': node_name, 'delta': reasoning_chunk})}\n\n"
-                                
-                        if content_chunk:
-                            yield f"data: {json.dumps({'type': 'thought', 'agent': node_name, 'delta': content_chunk})}\n\n"
+    return StreamingResponse(
+        _stream_graph_events(
+            thread_id=req.thread_id,
+            graph_input=inputs,
+            active_path=active_path,
+            user_message_for_trace=req.message,
+            turn_index=turn_index,
+            initial_msg_count=initial_msg_count,
+            initial_subagent_token_count=initial_sub_tok_count,
+            start_time=start_time,
+            status_banner="Lead Agent analyzing request...",
+            mention_warnings=mention_warnings,
+        ),
+        media_type="text/event-stream",
+    )
 
-                elif mode == "updates":
-                    step = payload
-                    if "__interrupt__" in step:
-                        int_obj = step["__interrupt__"][0]
-                        interrupt_val = int_obj.value if hasattr(int_obj, "value") else int_obj
-                        yield f"data: {json.dumps({'type': 'interrupt', 'interrupt': interrupt_val})}\n\n"
-                        return
-
-                    node_name = list(step.keys())[0]
-                    if node_name not in ("Supervisor", "tools"):
-                        last_worker_agent = node_name
-                    node_out = step[node_name]
-                        
-                    next_target = node_out.get("next")
-                    messages = node_out.get("messages", [])
-                    
-                    if "progress" in node_out:
-                        yield f"data: {json.dumps({'type': 'progress', 'progress': node_out['progress']})}\n\n"
-                        
-                    for m in messages:
-                        if isinstance(m, AIMessage):
-                            r_content = (
-                                getattr(m, "additional_kwargs", {}).get("reasoning_content") or
-                                (m.response_metadata.get("message", {}).get("reasoning_content") if hasattr(m, "response_metadata") else None)
-                            )
-                            if r_content:
-                                collected_thoughts.append(f"⚡ **Thinking · {node_name}**:\n{r_content.strip()}")
-
-                            content_str = str(m.content).strip() if m.content else ""
-                            is_thought = m.additional_kwargs.get("is_thought", False)
-                            if is_thought:
-                                if not r_content or content_str.strip() != r_content.strip():
-                                    collected_thoughts.append(f"⚡ **Thinking · {node_name}**:\n{content_str}")
-                            elif getattr(m, "tool_calls", None):
-                                for tc in m.tool_calls:
-                                    t_name = tc.get("name", "tool")
-                                    worker_id = last_worker_agent or node_name
-                                    yield f"data: {json.dumps({'type': 'tool', 'name': t_name, 'status': 'running...', 'agent': worker_id})}\n\n"
-                                    yield f"data: {json.dumps({'type': 'active_agent', 'agent': worker_id})}\n\n"
-                                    yield f"data: {json.dumps({'event': 'packet_transfer', 'from': worker_id, 'to': 'tools', 'type': 'tool_call', 'tool_name': t_name})}\n\n"
-                            elif next_target == "FINISH" and content_str:
-                                final_reply = content_str
-                                yield f"data: {json.dumps({'type': 'content', 'delta': content_str})}\n\n"
-
-                        elif isinstance(m, ToolMessage):
-                            tool_name = getattr(m, "name", "tool")
-                            tool_output = str(m.content)[:250] + ("..." if len(str(m.content)) > 250 else "")
-                            worker_id = last_worker_agent or "Executor"
-                            yield f"data: {json.dumps({'type': 'tool', 'name': tool_name, 'status': 'done', 'content': tool_output, 'agent': worker_id})}\n\n"
-                            collected_thoughts.append(f"🔧 **Tool executed ({tool_name})**:\n```\n{tool_output}\n```")
-                        
-                    if next_target and next_target not in ("FINISH", "tools"):
-                        yield f"data: {json.dumps({'type': 'status', 'text': f'⚡ Delegating to {next_target}...', 'agent': node_name})}\n\n"
-                        from_agent = "orchestrator" if node_name == "Supervisor" else (last_worker_agent if (last_worker_agent and last_worker_agent != next_target) else node_name)
-                        yield f"data: {json.dumps({'type': 'delegation', 'from': from_agent, 'to': next_target})}\n\n"
-                        
-                        summary = "Delegating task"
-                        if messages and hasattr(messages[-1], "content") and messages[-1].content:
-                            summary = str(messages[-1].content)[:100] + "..."
-                        yield f"data: {json.dumps({'event': 'packet_transfer', 'from': from_agent, 'to': next_target, 'type': 'delegation', 'payload_summary': summary})}\n\n"
-                        
-                        yield f"data: {json.dumps({'type': 'active_agent', 'agent': next_target, 'progress': 30})}\n\n"
-                        last_worker_agent = next_target
-
-                    if node_name not in ("Supervisor", "tools") and next_target != "tools":
-                        yield f"data: {json.dumps({'event': 'node_status', 'node': node_name, 'status': 'done', 'percentage': 100})}\n\n"
-                
-            duration = round(time.time() - start_time, 2)
-            thinking_trace = "\n\n---\n\n".join(collected_thoughts) if collected_thoughts else (
-                f"⚡ **Thinking · Supervisor**:\n"
-                f"• Analyzed incoming request and evaluated agent requirements.\n"
-                f"• Verified workflow completion and synthesized deliverable."
-            )
-                
-            # Compute tokens
-            try:
-                checkpointer_after = get_checkpointer()
-                state_after = checkpointer_after.get(config)
-                final_messages = state_after["channel_values"].get("messages", []) if state_after else []
-            except Exception:
-                final_messages = []
-            tokens = extract_or_estimate_tokens(final_messages, initial_msg_count, prompt_text=req.message, reply_text=final_reply)
-                
-            yield f"data: {json.dumps({'type': 'active_agent', 'agent': None, 'progress': 100})}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'reply': final_reply or 'Task completed.', 'thinking': thinking_trace, 'duration': duration, 'tokens': tokens})}\n\n"
-                
-        except Exception as e:
-            yield f"data: {json.dumps({'type': 'error', 'error': str(e)})}\n\n"
-
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
-
-class ResumeRequest(BaseModel):
-    thread_id: str
-    approved: bool
-    reason: Optional[str] = None
 
 @app.post("/api/chat/resume")
 async def chat_resume(req: ResumeRequest):
-    import time
     start_time = time.time()
-    config = {"configurable": {"thread_id": req.thread_id}}
-
     checkpointer = get_checkpointer()
-    state = checkpointer.get(config)
+    state = checkpointer.get({"configurable": {"thread_id": req.thread_id}})
     if not state:
         raise HTTPException(status_code=404, detail="Thread not found or expired.")
 
-    initial_msg_count = len(state["channel_values"].get("messages", []))
+    session = session_manager.get_session(req.thread_id)
+    prev_vals = state.get("channel_values", {}) if isinstance(state, dict) else {}
+    active_path = (
+        (session.get("project_path") if session else None)
+        or prev_vals.get("project_path")
+        or workspace_manager.get_active_path()
+    )
 
-    async def resume_event_generator():
-        try:
-            from bludai.core.graph import app as compiled_app
-            from langgraph.types import Command
+    if req.approved and req.always_allow and req.scope:
+        approval_manager.allow_scope(req.thread_id, req.scope)
 
-            yield f"data: {json.dumps({'type': 'status', 'text': 'Resuming execution...'})}\n\n"
+    prev_msgs = prev_vals.get("messages", [])
+    human_msgs = [
+        m
+        for m in prev_msgs
+        if isinstance(m, HumanMessage) and not _content_to_text(m.content).startswith("[Supervisor Instruction for ")
+    ]
+    turn_index = max(0, len(human_msgs) - 1)
+    last_user_text = ""
+    if human_msgs:
+        add_kw = getattr(human_msgs[-1], "additional_kwargs", None) or {}
+        last_user_text = str(add_kw.get("raw_user_message") or _content_to_text(human_msgs[-1].content))
 
-            collected_thoughts = []
-            final_reply = ""
+    initial_msg_count = len(prev_msgs)
+    initial_sub_tok_count = len(prev_vals.get("subagent_tokens", []))
 
-            resume_payload = {
-                "approved": req.approved,
-                "action": "approve" if req.approved else "reject",
-                "reason": req.reason or ""
-            }
+    resume_payload = {
+        "approved": req.approved,
+        "action": "always_allow" if (req.approved and req.always_allow) else ("approve" if req.approved else "reject"),
+        "always_allow": req.always_allow,
+        "scope": req.scope,
+        "reason": req.reason or "",
+    }
 
-            from starlette.concurrency import iterate_in_threadpool
+    return StreamingResponse(
+        _stream_graph_events(
+            thread_id=req.thread_id,
+            graph_input=Command(resume=resume_payload),
+            active_path=active_path,
+            user_message_for_trace=last_user_text or "Resumed execution",
+            turn_index=turn_index,
+            initial_msg_count=initial_msg_count,
+            initial_subagent_token_count=initial_sub_tok_count,
+            start_time=start_time,
+            status_banner="Resuming execution...",
+        ),
+        media_type="text/event-stream",
+    )
 
-            last_worker_agent = None
-            async for mode, payload in iterate_in_threadpool(compiled_app.stream(Command(resume=resume_payload), config=config, stream_mode=["messages", "updates"])):
-                if mode == "messages":
-                    msg_chunk, metadata = payload
-                    node_name = metadata.get("langgraph_node", "Model")
-                    if node_name == "Supervisor" or node_name == "tools":
-                        pass
-                    else:
-                        last_worker_agent = node_name
-                        content_chunk = msg_chunk.content if isinstance(msg_chunk.content, str) else ""
-                        reasoning_chunk = (
-                            getattr(msg_chunk, "additional_kwargs", {}).get("reasoning_content") or
-                            (msg_chunk.response_metadata.get("message", {}).get("reasoning_content") if hasattr(msg_chunk, "response_metadata") else None)
-                        ) or ""
-                        if reasoning_chunk:
-                            yield f"data: {json.dumps({'type': 'thought', 'agent': node_name, 'delta': reasoning_chunk})}\n\n"
-                        if content_chunk:
-                            yield f"data: {json.dumps({'type': 'thought', 'agent': node_name, 'delta': content_chunk})}\n\n"
 
-                elif mode == "updates":
-                    step = payload
-                    if "__interrupt__" in step:
-                        int_obj = step["__interrupt__"][0]
-                        interrupt_val = int_obj.value if hasattr(int_obj, "value") else int_obj
-                        yield f"data: {json.dumps({'type': 'interrupt', 'interrupt': interrupt_val})}\n\n"
-                        return
-
-                    node_name = list(step.keys())[0]
-                    if node_name not in ("Supervisor", "tools"):
-                        last_worker_agent = node_name
-                    node_out = step[node_name]
-
-                    next_target = node_out.get("next")
-                    messages = node_out.get("messages", [])
-                    
-                    if "progress" in node_out:
-                        yield f"data: {json.dumps({'type': 'progress', 'progress': node_out['progress']})}\n\n"
-
-                    for m in messages:
-                        if isinstance(m, AIMessage):
-                            r_content = (
-                                getattr(m, "additional_kwargs", {}).get("reasoning_content") or
-                                (m.response_metadata.get("message", {}).get("reasoning_content") if hasattr(m, "response_metadata") else None)
-                            )
-                            if r_content:
-                                collected_thoughts.append(f"⚡ **Thinking · {node_name}**:\n{r_content.strip()}")
-
-                            content_str = str(m.content).strip() if m.content else ""
-                            is_thought = m.additional_kwargs.get("is_thought", False)
-                            if is_thought:
-                                if not r_content or content_str.strip() != r_content.strip():
-                                    collected_thoughts.append(f"⚡ **Thinking · {node_name}**:\n{content_str}")
-                            elif getattr(m, "tool_calls", None):
-                                for tc in m.tool_calls:
-                                    t_name = tc.get("name", "tool")
-                                    worker_id = last_worker_agent or node_name
-                                    yield f"data: {json.dumps({'type': 'tool', 'name': t_name, 'status': 'running...', 'agent': worker_id})}\n\n"
-                                    yield f"data: {json.dumps({'type': 'active_agent', 'agent': worker_id})}\n\n"
-                                    yield f"data: {json.dumps({'event': 'packet_transfer', 'from': worker_id, 'to': 'tools', 'type': 'tool_call', 'tool_name': t_name})}\n\n"
-                            elif next_target == "FINISH" and content_str:
-                                final_reply = content_str
-                                yield f"data: {json.dumps({'type': 'content', 'delta': content_str})}\n\n"
-
-                        elif isinstance(m, ToolMessage):
-                            tool_name = getattr(m, "name", "tool")
-                            tool_output = str(m.content)[:250] + ("..." if len(str(m.content)) > 250 else "")
-                            worker_id = last_worker_agent or "Executor"
-                            yield f"data: {json.dumps({'type': 'tool', 'name': tool_name, 'status': 'done', 'content': tool_output, 'agent': worker_id})}\n\n"
-                            collected_thoughts.append(f"🔧 **Tool executed ({tool_name})**:\n```\n{tool_output}\n```")
-
-                    if next_target and next_target not in ("FINISH", "tools"):
-                        yield f"data: {json.dumps({'type': 'status', 'text': f'⚡ Delegating to {next_target}...', 'agent': node_name})}\n\n"
-                        from_agent = "orchestrator" if node_name == "Supervisor" else (last_worker_agent if (last_worker_agent and last_worker_agent != next_target) else node_name)
-                        yield f"data: {json.dumps({'type': 'delegation', 'from': from_agent, 'to': next_target})}\n\n"
-                        
-                        summary = "Delegating task"
-                        if messages and hasattr(messages[-1], "content") and messages[-1].content:
-                            summary = str(messages[-1].content)[:100] + "..."
-                        yield f"data: {json.dumps({'event': 'packet_transfer', 'from': from_agent, 'to': next_target, 'type': 'delegation', 'payload_summary': summary})}\n\n"
-                        
-                        yield f"data: {json.dumps({'type': 'active_agent', 'agent': next_target, 'progress': 30})}\n\n"
-                        last_worker_agent = next_target
-
-                    if node_name not in ("Supervisor", "tools") and next_target != "tools":
-                        yield f"data: {json.dumps({'event': 'node_status', 'node': node_name, 'status': 'done', 'percentage': 100})}\n\n"
-
-            duration = round(time.time() - start_time, 2)
-            thinking_trace = "\n\n---\n\n".join(collected_thoughts) if collected_thoughts else None
-
-            try:
-                checkpointer_after = get_checkpointer()
-                state_after = checkpointer_after.get(config)
-                final_messages = state_after["channel_values"].get("messages", []) if state_after else []
-            except Exception:
-                final_messages = []
-            tokens = extract_or_estimate_tokens(final_messages, initial_msg_count, prompt_text="Resumed execution", reply_text=final_reply)
-
-            yield f"data: {json.dumps({'type': 'active_agent', 'agent': None, 'progress': 100})}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'reply': final_reply or 'Task completed.', 'thinking': thinking_trace, 'duration': duration, 'tokens': tokens})}\n\n"
-
-        except Exception as e:
-            yield f"data: {json.dumps({'type': 'error', 'error': str(e)})}\n\n"
-
-    return StreamingResponse(resume_event_generator(), media_type="text/event-stream")
+@app.post("/api/chat/stop")
+def chat_stop(req: StopRequest):
+    cancelled = run_manager.cancel_run(req.thread_id)
+    return {"status": "cancelled" if cancelled else "idle", "thread_id": req.thread_id}

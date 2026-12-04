@@ -1,6 +1,7 @@
 import os
+import re
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables.config import RunnableConfig
@@ -19,6 +20,51 @@ from bludai.nodes.worker import _content_to_text, _emit_stream, _get_stream_writ
 from bludai.tools.lead_tools import format_plan_markdown, lead_tools
 
 LEAD_TOOL_NAMES = {t.name for t in lead_tools}
+_FENCE_SPLIT_RE = re.compile(r"(```[\s\S]*?```)")
+_THINK_TAG_RE = re.compile(r"<(?:think|thinking)>([\s\S]*?)</(?:think|thinking)>", re.IGNORECASE)
+
+
+def extract_think_blocks(text: str) -> Tuple[str, str]:
+    """
+    Strip top-level <think>...</think> and <thinking>...</thinking> blocks outside
+    fenced markdown code blocks, returning (cleaned_text, extracted_reasoning).
+    """
+    if not text or "<think" not in text.lower():
+        return (text or "").strip(), ""
+
+    thoughts: List[str] = []
+    out_parts: List[str] = []
+    segments = _FENCE_SPLIT_RE.split(text)
+
+    for idx, seg in enumerate(segments):
+        if idx % 2 == 1:
+            # Inside ```...``` fenced code block: preserve verbatim
+            out_parts.append(seg)
+            continue
+
+        def _capture(match: re.Match) -> str:
+            inner = match.group(1).strip()
+            if inner:
+                thoughts.append(inner)
+            return ""
+
+        out_parts.append(_THINK_TAG_RE.sub(_capture, seg))
+
+    cleaned = "".join(out_parts).strip()
+    reasoning = "\n\n".join(thoughts).strip()
+    return cleaned, reasoning
+
+
+def _extract_native_reasoning(response: Any) -> str:
+    add_kw = getattr(response, "additional_kwargs", None) or {}
+    if isinstance(add_kw, dict) and add_kw.get("reasoning_content"):
+        return str(add_kw["reasoning_content"]).strip()
+    resp_meta = getattr(response, "response_metadata", None) or {}
+    if isinstance(resp_meta, dict):
+        msg_meta = resp_meta.get("message")
+        if isinstance(msg_meta, dict) and msg_meta.get("reasoning_content"):
+            return str(msg_meta["reasoning_content"]).strip()
+    return ""
 
 
 def _resolve_lead_model(state: AgentState) -> str:
@@ -222,23 +268,48 @@ def supervisor_node(state: AgentState, config: Optional[RunnableConfig] = None) 
             "needs_verification": False,
         }
 
-    content_str = _content_to_text(getattr(response, "content", "")).strip()
+    raw_content_str = _content_to_text(getattr(response, "content", "")).strip()
+    content_str, inline_think = extract_think_blocks(raw_content_str)
+    native_reasoning = _extract_native_reasoning(response)
+
+    reasoning_parts: List[str] = []
+    if native_reasoning:
+        reasoning_parts.append(native_reasoning)
+    if inline_think and inline_think != native_reasoning:
+        reasoning_parts.append(inline_think)
+    reasoning_text = "\n\n".join(reasoning_parts).strip()
+
     tool_calls = list(getattr(response, "tool_calls", None) or [])
 
     if not tool_calls and ("<tool_call>" in content_str or '"arguments"' in content_str):
         extracted = extract_fallback_tool_calls(content_str, allowed_names=LEAD_TOOL_NAMES)
         if extracted:
             tool_calls = extracted
-            response = AIMessage(
-                content=content_str,
-                tool_calls=extracted,
-                additional_kwargs=dict(getattr(response, "additional_kwargs", {}) or {}),
-                response_metadata=dict(getattr(response, "response_metadata", {}) or {}),
-                usage_metadata=getattr(response, "usage_metadata", None),
-            )
 
-    if hasattr(response, "additional_kwargs") and isinstance(response.additional_kwargs, dict):
-        response.additional_kwargs["agent"] = "Supervisor"
+    add_kwargs = dict(getattr(response, "additional_kwargs", {}) or {})
+    add_kwargs["agent"] = "Supervisor"
+    if reasoning_text:
+        add_kwargs["reasoning_content"] = reasoning_text
+        _emit_stream(
+            writer,
+            {
+                "event": "lead_thought",
+                "node": "lead_agent",
+                "content": reasoning_text,
+            },
+        )
+
+    # Rebuild clean AIMessage if tags were stripped or fallback tool calls were extracted
+    if content_str != raw_content_str or (tool_calls and not getattr(response, "tool_calls", None)):
+        response = AIMessage(
+            content=content_str,
+            tool_calls=tool_calls,
+            additional_kwargs=add_kwargs,
+            response_metadata=dict(getattr(response, "response_metadata", {}) or {}),
+            usage_metadata=getattr(response, "usage_metadata", None),
+        )
+    elif hasattr(response, "additional_kwargs") and isinstance(response.additional_kwargs, dict):
+        response.additional_kwargs.update(add_kwargs)
 
     emit_semantic_event(
         thread_id=thread_id,
@@ -266,6 +337,7 @@ def supervisor_node(state: AgentState, config: Optional[RunnableConfig] = None) 
         "messages": [response],
         "next": "FINISH",
         "final_draft": content_str,
+        "verify_citations": bool(verify_setting),
         "needs_verification": needs_verification,
     }
 

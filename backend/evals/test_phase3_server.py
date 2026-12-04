@@ -1,0 +1,604 @@
+"""
+Bludai v2 Phase 3 Verification Suite (Offline, Deterministic)
+Uses FastAPI TestClient + scripted LLMs + isolated temporary SQLite DB, Checkpointer,
+Artifacts dir, and Settings/Env files so host state is never mutated.
+"""
+
+import json
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.store.memory import InMemoryStore
+
+BACKEND_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(BACKEND_ROOT))
+
+
+class _ScriptedLLM:
+    def __init__(self, responses, delay: float = 0.0):
+        self._responses = list(responses)
+        self._delay = delay
+        self.calls = 0
+
+    def bind_tools(self, _tools):
+        return self
+
+    def invoke(self, messages):
+        if self._delay:
+            time.sleep(self._delay)
+        self.calls += 1
+        if not self._responses:
+            return AIMessage(content="Done.")
+        nxt = self._responses.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt(messages) if callable(nxt) else nxt
+
+
+def _parse_sse_events(body_text: str):
+    events = []
+    for block in body_text.split("\n\n"):
+        for line in block.splitlines():
+            s = line.strip()
+            if s.startswith("data: "):
+                events.append(json.loads(s[6:]))
+    return events
+
+
+class TestPhase3ServerAndVerifier(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="bludai_p3_"))
+        self.ws = self.tmp / "workspace"
+        self.art_dir = self.tmp / "artifacts"
+        self.ws.mkdir()
+        self.art_dir.mkdir()
+        (self.ws / "notes.py").write_text("SECRET_WORK_TOKEN = 'alpha_42'\ndef greet():\n    return 'hi'\n", encoding="utf-8")
+        (self.ws / "other.py").write_text("BETA_VAL = 99\n", encoding="utf-8")
+        (self.ws / "raw.bin").write_bytes(b"\x00\x01\x02BINARY")
+
+        from bludai.core.session_manager import SessionManager
+        self.session_mgr = SessionManager(db_path=str(self.tmp / "sessions.db"))
+        self.checkpointer = MemorySaver()
+        self.store = InMemoryStore()
+
+        from bludai.api.server import app
+        self.client = TestClient(app)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _compile_graph(self):
+        from bludai.core.graph import build_graph
+        return build_graph(checkpointer=self.checkpointer, store=self.store)
+
+    def test_01_cors_allows_localhost_and_rejects_evil_origin(self):
+        ok_resp = self.client.options(
+            "/api/settings",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        self.assertEqual(ok_resp.headers.get("access-control-allow-origin"), "http://localhost:5173")
+
+        bad_resp = self.client.options(
+            "/api/settings",
+            headers={
+                "Origin": "https://evil.example",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        self.assertNotIn("access-control-allow-origin", bad_resp.headers)
+
+        bad_get = self.client.get("/api/settings", headers={"Origin": "https://evil.example"})
+        self.assertNotIn("access-control-allow-origin", bad_get.headers)
+
+    def test_02_settings_masks_secrets_and_preserves_env_on_masked_echo(self):
+        from bludai.core import settings_manager as sm_mod
+
+        fake_env = self.tmp / ".env"
+        fake_json = self.tmp / ".bludai_settings.json"
+        fake_env.write_text(
+            'NINE_ROUTER_API_KEY="sk-real-9router-secret-1234"\n'
+            'OPENAI_API_KEY="sk-real-9router-secret-1234"\n'
+            'TAVILY_API_KEY="tvly-real-tavily-secret-5678"\n'
+            'BRAVE_API_KEY="BSA-real-brave-secret-9012"\n',
+            encoding="utf-8",
+        )
+
+        with (
+            mock.patch.object(sm_mod, "ENV_FILE", str(fake_env)),
+            mock.patch.object(sm_mod, "SETTINGS_FILE", str(fake_json)),
+            mock.patch.dict("os.environ", {}, clear=False),
+        ):
+            iso_sm = sm_mod.SettingsManager()
+            with mock.patch("bludai.api.server.settings_manager", iso_sm):
+                r_get = self.client.get("/api/settings")
+                self.assertEqual(r_get.status_code, 200)
+                data = r_get.json()
+                self.assertEqual(data["nine_router_api_key"], "sk-...1234")
+                self.assertEqual(data["tavily_api_key"], "tvl...5678")
+                self.assertEqual(data["brave_api_key"], "BSA...9012")
+                self.assertNotIn("secret", data["nine_router_api_key"])
+
+                # Echo masked secrets back while updating v2 settings -> real keys must remain intact!
+                r_post = self.client.post(
+                    "/api/settings",
+                    json={
+                        "nine_router_api_key": data["nine_router_api_key"],
+                        "tavily_api_key": data["tavily_api_key"],
+                        "brave_api_key": data["brave_api_key"],
+                        "subagent_model": "fast/mini-v2",
+                        "verify_citations": False,
+                        "max_parallel_subagents": 4,
+                        "default_subagent_budget": 6,
+                        "search_provider": "tavily",
+                        "searxng_url": "http://searx.local",
+                    },
+                )
+                self.assertEqual(r_post.status_code, 200)
+                updated = r_post.json()["settings"]
+                self.assertEqual(updated["subagent_model"], "fast/mini-v2")
+                self.assertEqual(updated["verify_citations"], False)
+                self.assertEqual(updated["max_parallel_subagents"], 4)
+                self.assertEqual(updated["nine_router_api_key"], "sk-...1234")
+
+                # Underlying .env secrets untouched
+                self.assertEqual(iso_sm.get_api_key(), "sk-real-9router-secret-1234")
+                self.assertEqual(iso_sm.get_tavily_api_key(), "tvly-real-tavily-secret-5678")
+                self.assertEqual(iso_sm.get_brave_api_key(), "BSA-real-brave-secret-9012")
+
+                # Settings JSON must never contain any API key
+                saved_json = json.loads(fake_json.read_text(encoding="utf-8"))
+                self.assertNotIn("nine_router_api_key", saved_json)
+                self.assertNotIn("tavily_api_key", saved_json)
+                self.assertNotIn("brave_api_key", saved_json)
+
+    def test_03_file_mention_expansion_and_traversal_blocking(self):
+        from bludai.api.server import expand_file_mentions
+
+        expanded, attached, warnings = expand_file_mentions(
+            "Check @notes.py and ignore @../../etc/passwd and @raw.bin and email user@example.com",
+            str(self.ws),
+        )
+        self.assertEqual(attached, ["notes.py"])
+        self.assertIn("[Attached File Context]", expanded)
+        self.assertIn("SECRET_WORK_TOKEN = 'alpha_42'", expanded)
+        self.assertNotIn("BINARY", expanded)
+        self.assertTrue(any("../../etc/passwd" in w for w in warnings))
+        self.assertTrue(any("raw.bin" in w for w in warnings))
+
+    def test_04_think_stream_splitter_handles_split_tags_and_code_fences(self):
+        from bludai.api.server import _ThinkStreamSplitter
+
+        splitter = _ThinkStreamSplitter()
+        chunks = [
+            "<thi",
+            "nk>Step 1 reasoning",
+            "</thi",
+            "nk>Answer with ```xml\n<think>keep inside fence</think>\n``` end",
+            "<tool_call>hidden_xml</tool_call>!",
+        ]
+        thoughts, content = [], []
+        for ch in chunks:
+            for kind, piece in splitter.feed(ch):
+                if kind == "thought":
+                    thoughts.append(piece)
+                else:
+                    content.append(piece)
+        for kind, piece in splitter.flush():
+            if kind == "thought":
+                thoughts.append(piece)
+            else:
+                content.append(piece)
+
+        self.assertEqual("".join(thoughts), "Step 1 reasoning")
+        final_c = "".join(content)
+        self.assertIn("```xml\n<think>keep inside fence</think>\n```", final_c)
+        self.assertNotIn("hidden_xml", final_c)
+        self.assertTrue(final_c.endswith("!"))
+
+    def test_05_stream_direct_fast_path_emits_no_fake_thinking(self):
+        compiled = self._compile_graph()
+        lead_llm = _ScriptedLLM(
+            [AIMessage(content="2 + 2 = 4.", usage_metadata={"input_tokens": 20, "output_tokens": 8, "total_tokens": 28})]
+        )
+
+        with (
+            mock.patch("bludai.core.graph.app", compiled),
+            mock.patch("bludai.api.server.get_checkpointer", return_value=self.checkpointer),
+            mock.patch("bludai.api.server.session_manager", self.session_mgr),
+            mock.patch("bludai.nodes.supervisor.get_llm_client", return_value=lead_llm),
+            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
+        ):
+            resp = self.client.post(
+                "/api/chat/stream",
+                json={
+                    "thread_id": "p3_direct",
+                    "message": "What is 2+2?",
+                    "project_path": str(self.ws),
+                    "verify_citations": True,
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            events = _parse_sse_events(resp.text)
+
+            done_ev = next(e for e in events if e.get("type") == "done")
+            self.assertEqual(done_ev["reply"], "2 + 2 = 4.")
+            self.assertIsNone(done_ev["trace"])
+            self.assertIsNone(done_ev["thinking"])
+            self.assertEqual(done_ev["tokens"]["total"], 28)
+
+            # History reload also has clean turn with no fake thinking
+            hist = self.client.get("/api/sessions/p3_direct/history").json()
+            self.assertEqual(len(hist["messages"]), 2)
+            self.assertEqual(hist["messages"][0], {"role": "user", "content": "What is 2+2?"})
+            self.assertEqual(hist["messages"][1]["content"], "2 + 2 = 4.")
+            self.assertNotIn("thinking", hist["messages"][1])
+            self.assertNotIn("trace", hist["messages"][1])
+            self.assertEqual(hist["messages"][1]["tokens"]["total"], 28)
+
+    def test_06_stream_parallel_subagents_verifier_tokens_and_history_reload(self):
+        from bludai.tools import artifact_tools
+
+        compiled = self._compile_graph()
+        lead_llm = _ScriptedLLM(
+            [
+                AIMessage(
+                    content="<think>Decomposing into two parallel reads after saving a plan.</think>",
+                    tool_calls=[
+                        {
+                            "name": "save_plan",
+                            "id": "call_plan",
+                            "args": {
+                                "steps": [
+                                    {"id": "s1", "title": "Inspect notes.py and other.py", "status": "in_progress", "assigned_role": "CodebaseExplorer"},
+                                    {"id": "s2", "title": "Synthesize findings", "status": "pending"},
+                                ]
+                            },
+                        },
+                        {
+                            "name": "spawn_subagents",
+                            "id": "call_spawn",
+                            "args": {
+                                "tasks": [
+                                    {"role": "CodebaseExplorer", "objective": "Read notes.py twice and save artifact", "max_tool_calls": 5},
+                                    {"role": "CodebaseExplorer", "objective": "Read other.py", "max_tool_calls": 4},
+                                ]
+                            },
+                        },
+                    ],
+                    usage_metadata={"input_tokens": 100, "output_tokens": 40, "total_tokens": 140},
+                ),
+                AIMessage(
+                    content="<think>Both subagents returned clean results.</think>Draft answer: alpha_42 and BETA_VAL=99.",
+                    usage_metadata={"input_tokens": 200, "output_tokens": 50, "total_tokens": 250},
+                ),
+            ]
+        )
+
+        def make_worker_llm(role=None, model_id=None, temperature=None):
+            def turn(messages):
+                obj = messages[1].content
+                tool_count = sum(1 for m in messages if isinstance(m, ToolMessage))
+                if "notes.py" in obj:
+                    if tool_count == 0:
+                        return AIMessage(
+                            content="Reading lines 1-2 of notes.py",
+                            tool_calls=[{"name": "read_file", "id": "rf_1", "args": {"filepath": "notes.py", "start_line": 1, "end_line": 2}}],
+                            usage_metadata={"input_tokens": 50, "output_tokens": 20, "total_tokens": 70},
+                        )
+                    if tool_count == 1:
+                        return AIMessage(
+                            content="Reading line 3 of notes.py",
+                            tool_calls=[{"name": "read_file", "id": "rf_2", "args": {"filepath": "notes.py", "start_line": 3, "end_line": 3}}],
+                            usage_metadata={"input_tokens": 60, "output_tokens": 20, "total_tokens": 80},
+                        )
+                    if tool_count == 2:
+                        return AIMessage(
+                            content="",
+                            tool_calls=[{"name": "write_artifact", "id": "wa_1", "args": {"filename": "audit.md", "content": "Notes summary"}}],
+                            usage_metadata={"input_tokens": 70, "output_tokens": 20, "total_tokens": 90},
+                        )
+                    return AIMessage(
+                        content="notes.py defines SECRET_WORK_TOKEN='alpha_42' and greet().",
+                        usage_metadata={"input_tokens": 80, "output_tokens": 30, "total_tokens": 110},
+                    )
+                else:
+                    if tool_count == 0:
+                        return AIMessage(
+                            content="",
+                            tool_calls=[{"name": "read_file", "id": "rf_other", "args": {"filepath": "other.py"}}],
+                            usage_metadata={"input_tokens": 40, "output_tokens": 15, "total_tokens": 55},
+                        )
+                    return AIMessage(
+                        content="other.py defines BETA_VAL = 99.",
+                        usage_metadata={"input_tokens": 50, "output_tokens": 20, "total_tokens": 70},
+                    )
+
+            return _ScriptedLLM([turn, turn, turn, turn])
+
+        verifier_llm = _ScriptedLLM(
+            [
+                AIMessage(
+                    content="Verified answer: `notes.py:L1-L2` has `alpha_42` and `other.py:L1-L1` has `BETA_VAL=99`.\n\n### Sources & Artifacts\n- `notes.py:L1-L2`\n- `other.py:L1-L1`\n- `artifact://audit.md`",
+                    usage_metadata={"input_tokens": 120, "output_tokens": 60, "total_tokens": 180},
+                )
+            ]
+        )
+
+        with (
+            mock.patch.object(artifact_tools, "ARTIFACTS_ROOT", str(self.art_dir)),
+            mock.patch("bludai.core.graph.app", compiled),
+            mock.patch("bludai.core.graph.get_store", return_value=self.store),
+            mock.patch("bludai.nodes.supervisor.get_store", return_value=self.store),
+            mock.patch("bludai.api.server.get_checkpointer", return_value=self.checkpointer),
+            mock.patch("bludai.api.server.session_manager", self.session_mgr),
+            mock.patch("bludai.nodes.supervisor.get_llm_client", return_value=lead_llm),
+            mock.patch("bludai.nodes.worker.get_llm_client", side_effect=make_worker_llm),
+            mock.patch("bludai.nodes.verifier.get_llm_client", return_value=verifier_llm),
+            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
+            mock.patch("bludai.nodes.worker.emit_semantic_event"),
+            mock.patch("bludai.nodes.verifier.emit_semantic_event"),
+        ):
+            resp = self.client.post(
+                "/api/chat/stream",
+                json={
+                    "thread_id": "p3_parallel",
+                    "message": "Audit @notes.py and other.py",
+                    "project_path": str(self.ws),
+                    "verify_citations": True,
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            events = _parse_sse_events(resp.text)
+
+            ev_names = [e.get("event") or e.get("type") for e in events]
+            self.assertIn("plan_updated", ev_names)
+            self.assertIn("lead_thought", ev_names)
+            self.assertEqual(ev_names.count("subagent_start"), 2)
+            self.assertEqual(ev_names.count("subagent_done"), 2)
+            self.assertIn("verifier_start", ev_names)
+            self.assertIn("verifier_done", ev_names)
+            self.assertIn("content", ev_names)
+
+            # Verify repeated read_file calls emitted distinct tool_call_ids and standardized statuses
+            sub_tool_evs = [e for e in events if e.get("event") == "subagent_tool"]
+            read_ids = {e.get("tool_call_id") for e in sub_tool_evs if e.get("tool") == "read_file"}
+            self.assertGreaterEqual(len(read_ids), 3)
+            for e in sub_tool_evs:
+                self.assertIn(e.get("status"), ("running", "completed", "error"))
+
+            done_ev = next(e for e in events if e.get("type") == "done")
+            self.assertIn("notes.py:L1-L2", done_ev["reply"])
+            self.assertNotIn("<think>", done_ev["reply"])
+            self.assertIn("artifact://audit.md", done_ev["artifacts"])
+
+            trace = done_ev["trace"]
+            self.assertIsNotNone(trace)
+            self.assertEqual(len(trace["plan"]), 2)
+            self.assertGreaterEqual(len(trace["lead_thoughts"]), 1)
+            self.assertEqual(len(trace["subagents"]), 2)
+            self.assertEqual(trace["verifier"]["status"], "completed")
+            # Subagent with 2 read_file + 1 write_artifact kept all 3 distinct tool entries!
+            notes_sub = next(s for s in trace["subagents"] if "notes.py" in s["objective"])
+            self.assertEqual(len(notes_sub["tools"]), 3)
+            self.assertEqual({t["id"] for t in notes_sub["tools"]}, {"rf_1", "rf_2", "wa_1"})
+
+            # Combined Lead (140+250) + Verifier (180) + Subagents (70+80+90+110 + 55+70 = 475) = 1045 total tokens
+            self.assertEqual(done_ev["tokens"]["total"], 1045)
+
+            # History reload restores trace/duration/tokens, omits ToolMessages, shows raw user text
+            hist = self.client.get("/api/sessions/p3_parallel/history").json()
+            self.assertEqual(len(hist["messages"]), 2)
+            self.assertEqual(hist["messages"][0]["content"], "Audit @notes.py and other.py")
+            self.assertNotIn("[Attached File Context]", hist["messages"][0]["content"])
+            self.assertEqual(hist["messages"][1]["role"], "assistant")
+            self.assertEqual(hist["messages"][1]["content"], done_ev["reply"])
+            self.assertEqual(hist["messages"][1]["tokens"]["total"], 1045)
+            self.assertIsNotNone(hist["messages"][1]["duration"])
+            self.assertEqual(len(hist["messages"][1]["trace"]["subagents"]), 2)
+
+            # Artifacts listing, reading, and traversal protection
+            art_list = self.client.get("/api/sessions/p3_parallel/artifacts").json()
+            self.assertEqual([a["name"] for a in art_list["artifacts"]], ["audit.md"])
+            art_read = self.client.get("/api/sessions/p3_parallel/artifacts/audit.md").json()
+            self.assertEqual(art_read["content"], "Notes summary")
+            art_bad = self.client.get("/api/sessions/p3_parallel/artifacts/%2e%2e%2fescape.txt")
+            self.assertEqual(art_bad.status_code, 400)
+
+            # Deleting session cascades turn_traces cleanup
+            self.client.delete("/api/sessions/p3_parallel")
+            self.assertEqual(self.session_mgr.get_turn_traces("p3_parallel"), [])
+
+    def test_07_citation_verifier_fails_open_on_llm_error(self):
+        from bludai.nodes.verifier import citation_verifier_node
+
+        failing_llm = _ScriptedLLM([RuntimeError("Gateway timeout")])
+        with (
+            mock.patch("bludai.nodes.verifier.get_llm_client", return_value=failing_llm),
+            mock.patch("bludai.nodes.verifier.emit_semantic_event"),
+        ):
+            res = citation_verifier_node(
+                {
+                    "verify_citations": True,
+                    "final_draft": "Original important answer.",
+                    "collected_sources": [{"type": "file", "ref": "notes.py:L1-L3", "title": "notes.py"}],
+                    "artifacts": [],
+                },
+                config={"configurable": {"thread_id": "t_failopen"}},
+            )
+        # Fail open: no replacement message overwriting original draft, needs_verification cleared
+        self.assertEqual(res, {"needs_verification": False})
+
+    def test_08_chat_stop_cancels_active_run_and_resume_persists_always_allow(self):
+        from bludai.core.run_manager import approval_manager, run_manager
+
+        # Part A: POST /api/chat/stop cancels an active run in flight
+        ev = run_manager.start_run("p3_stop_thread")
+        try:
+            self.assertFalse(ev.is_set())
+            r_stop = self.client.post("/api/chat/stop", json={"thread_id": "p3_stop_thread"})
+            self.assertEqual(r_stop.status_code, 200)
+            self.assertEqual(r_stop.json()["status"], "cancelled")
+            self.assertTrue(ev.is_set())
+        finally:
+            run_manager.end_run("p3_stop_thread", ev)
+
+        r_idle = self.client.post("/api/chat/stop", json={"thread_id": "p3_never_started"})
+        self.assertEqual(r_idle.json()["status"], "idle")
+
+        # Part B: /api/chat/resume persists always_allow so subsequent command executes without interrupting
+        compiled = self._compile_graph()
+        approval_manager.clear_approvals("p3_resume_thread")
+
+        lead_llm = _ScriptedLLM(
+            [
+                # Turn 1
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "spawn_subagents",
+                            "id": "sp_cmd_1",
+                            "args": {"tasks": [{"role": "Coder", "objective": "Run echo one", "max_tool_calls": 3}]},
+                        }
+                    ],
+                ),
+                AIMessage(content="Ran first command."),
+                # Turn 2
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "spawn_subagents",
+                            "id": "sp_cmd_2",
+                            "args": {"tasks": [{"role": "Coder", "objective": "Run echo two", "max_tool_calls": 3}]},
+                        }
+                    ],
+                ),
+                AIMessage(content="Ran second command without re-prompting."),
+            ]
+        )
+
+        executed_commands = []
+
+        def make_coder_llm(role=None, model_id=None, temperature=None):
+            def turn(messages):
+                has_tool = any(isinstance(m, ToolMessage) for m in messages)
+                obj = messages[1].content
+                word = "first_cmd_ok" if "echo one" in obj.lower() else "second_cmd_ok"
+                if not has_tool:
+                    executed_commands.append(word)
+                    return AIMessage(
+                        content="",
+                        tool_calls=[{"name": "run_terminal_command", "id": f"sh_{word}", "args": {"command": f"echo {word}"}}],
+                    )
+                return AIMessage(content=f"Executed echo {word}.")
+
+            return _ScriptedLLM([turn, turn])
+
+        base_settings = {
+            "execution_mode": "supervised",
+            "subagent_model": "fast/test",
+            "max_parallel_subagents": 5,
+            "default_subagent_budget": 8,
+            "verify_citations": False,
+            "max_steps": 25,
+        }
+        coder_agent = {
+            "id": "coder",
+            "name": "Coder",
+            "tools": ["run_terminal_command"],
+            "model": "",
+            "temperature": 0.1,
+            "enabled": True,
+        }
+
+        with (
+            mock.patch("bludai.core.graph.app", compiled),
+            mock.patch("bludai.api.server.get_checkpointer", return_value=self.checkpointer),
+            mock.patch("bludai.api.server.session_manager", self.session_mgr),
+            mock.patch("bludai.nodes.supervisor.get_llm_client", return_value=lead_llm),
+            mock.patch("bludai.nodes.worker.get_llm_client", side_effect=make_coder_llm),
+            mock.patch("bludai.nodes.worker.agent_manager.resolve_agent", return_value=coder_agent),
+            mock.patch("bludai.tools.shell_tools.settings_manager.get_settings", return_value=base_settings),
+            mock.patch("bludai.nodes.worker.settings_manager.get_settings", return_value=base_settings),
+            mock.patch("bludai.nodes.supervisor.settings_manager.get_settings", return_value=base_settings),
+            mock.patch("bludai.core.graph.settings_manager.get_settings", return_value=base_settings),
+            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
+            mock.patch("bludai.nodes.worker.emit_semantic_event"),
+        ):
+            # Turn 1 pauses on supervised terminal interrupt
+            r1 = self.client.post(
+                "/api/chat/stream",
+                json={"thread_id": "p3_resume_thread", "message": "Echo one", "project_path": str(self.ws), "verify_citations": False},
+            )
+            evs1 = _parse_sse_events(r1.text)
+            int_ev = next((e for e in evs1 if e.get("type") == "interrupt"), None)
+            self.assertIsNotNone(int_ev)
+            self.assertEqual(int_ev["interrupt"]["scope"], "terminal")
+
+            # Resume with always_allow=True
+            r_res = self.client.post(
+                "/api/chat/resume",
+                json={"thread_id": "p3_resume_thread", "approved": True, "always_allow": True, "scope": "terminal"},
+            )
+            evs_res = _parse_sse_events(r_res.text)
+            done_res = next(e for e in evs_res if e.get("type") == "done")
+            self.assertEqual(done_res["reply"], "Ran first command.")
+            self.assertTrue(approval_manager.is_allowed("p3_resume_thread", "terminal"))
+
+            # Turn 2 executes terminal command WITHOUT interrupting again!
+            r2 = self.client.post(
+                "/api/chat/stream",
+                json={"thread_id": "p3_resume_thread", "message": "Echo two", "project_path": str(self.ws), "verify_citations": False},
+            )
+            evs2 = _parse_sse_events(r2.text)
+            self.assertFalse(any(e.get("type") == "interrupt" for e in evs2))
+            done2 = next(e for e in evs2 if e.get("type") == "done")
+            self.assertEqual(done2["reply"], "Ran second command without re-prompting.")
+            self.assertEqual(executed_commands, ["first_cmd_ok", "second_cmd_ok"])
+
+        approval_manager.clear_approvals("p3_resume_thread")
+
+    def test_09_sync_chat_endpoint_v2_and_trace_persistence(self):
+        compiled = self._compile_graph()
+        lead_llm = _ScriptedLLM(
+            [AIMessage(content="<think>Quick check</think>Sync reply ok.", usage_metadata={"input_tokens": 12, "output_tokens": 6, "total_tokens": 18})]
+        )
+
+        with (
+            mock.patch("bludai.core.graph.app", compiled),
+            mock.patch("bludai.api.server.get_checkpointer", return_value=self.checkpointer),
+            mock.patch("bludai.api.server.session_manager", self.session_mgr),
+            mock.patch("bludai.nodes.supervisor.get_llm_client", return_value=lead_llm),
+            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
+        ):
+            r = self.client.post(
+                "/api/chat",
+                json={"thread_id": "p3_sync", "message": "Hello sync", "project_path": str(self.ws), "verify_citations": False},
+            )
+            self.assertEqual(r.status_code, 200)
+            body = r.json()
+            self.assertEqual(body["reply"], "Sync reply ok.")
+            self.assertIsNotNone(body["trace"])
+            self.assertEqual(body["trace"]["lead_thoughts"][0]["content"], "Quick check")
+            self.assertEqual(body["tokens"]["total"], 18)
+
+            saved = self.session_mgr.get_turn_traces("p3_sync")
+            self.assertEqual(len(saved), 1)
+            self.assertEqual(saved[0]["trace"]["lead_thoughts"][0]["content"], "Quick check")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

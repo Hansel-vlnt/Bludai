@@ -13,7 +13,9 @@ class ModelsManager:
         self.roles: Dict[str, str] = self._load_roles()
         self._cached_models: List[str] = []
         self._cache_timestamp: float = 0.0
+        self._failure_timestamp: float = 0.0
         self.cache_ttl: float = 30.0  # Cache for 30 seconds
+        self.failure_ttl: float = 10.0  # Brief negative cache when gateway is offline
 
     def _load_roles(self) -> Dict[str, str]:
         if os.path.exists(ROLES_FILE):
@@ -50,8 +52,11 @@ class ModelsManager:
     def get_available_models(self, force_refresh: bool = False) -> List[str]:
         """Queries 9Router / configured proxy for available models with caching and auth headers."""
         now = time.time()
-        if not force_refresh and self._cached_models and (now - self._cache_timestamp < self.cache_ttl):
-            return list(self._cached_models)
+        if not force_refresh:
+            if self._cached_models and (now - self._cache_timestamp < self.cache_ttl):
+                return list(self._cached_models)
+            if self._failure_timestamp and (now - self._failure_timestamp < self.failure_ttl):
+                return list(self._cached_models)
 
         from bludai.core.settings_manager import settings_manager
 
@@ -100,8 +105,10 @@ class ModelsManager:
                     if models:
                         self._cached_models = models
                         self._cache_timestamp = now
+                        self._failure_timestamp = 0.0
                         return list(models)
         except Exception as e:
+            self._failure_timestamp = now
             # If network error occurs but we have prior cache, use it
             if self._cached_models:
                 return list(self._cached_models)

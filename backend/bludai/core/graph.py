@@ -13,6 +13,7 @@ from bludai.core.settings_manager import settings_manager
 from bludai.core.state import AgentState, SubagentReport
 from bludai.core.workspace_manager import workspace_manager
 from bludai.nodes.supervisor import supervisor_node
+from bludai.nodes.verifier import citation_verifier_node
 from bludai.nodes.worker import _emit_stream, _get_stream_writer_safe, subagent_worker_node
 from bludai.tools.artifact_tools import active_thread_id_ctx, list_artifacts, read_artifact
 from bludai.tools.lead_tools import (
@@ -345,6 +346,8 @@ def route_lead_agent(state: AgentState) -> str:
         if any(tc.get("name") == "spawn_subagents" for tc in last.tool_calls if isinstance(tc, dict)):
             return "prepare_dispatch"
         return "lead_tools"
+    if state.get("needs_verification"):
+        return "citation_verifier"
     return END
 
 
@@ -357,8 +360,8 @@ def route_dispatch(state: AgentState) -> Union[List[Send], str]:
 
 def build_graph(checkpointer: Any = None, store: Any = None):
     """
-    Compiles the Bludai v2 5-node parallel Orchestrator-Subagent StateGraph:
-      lead_agent -> (lead_tools | prepare_dispatch -> Send(subagent_worker)* -> collect_reports | END)
+    Compiles the Bludai v2 6-node parallel Orchestrator-Subagent StateGraph:
+      lead_agent -> (lead_tools | prepare_dispatch -> Send(subagent_worker)* -> collect_reports | citation_verifier -> END | END)
     Active specialists are resolved live from `agent_manager` at runtime without needing recompilation.
     """
     workflow = StateGraph(AgentState)
@@ -367,6 +370,7 @@ def build_graph(checkpointer: Any = None, store: Any = None):
     workflow.add_node("prepare_dispatch", prepare_dispatch_node)
     workflow.add_node("subagent_worker", subagent_worker_node)
     workflow.add_node("collect_reports", collect_reports_node)
+    workflow.add_node("citation_verifier", citation_verifier_node)
 
     workflow.set_entry_point("lead_agent")
 
@@ -376,6 +380,7 @@ def build_graph(checkpointer: Any = None, store: Any = None):
         {
             "lead_tools": "lead_tools",
             "prepare_dispatch": "prepare_dispatch",
+            "citation_verifier": "citation_verifier",
             END: END,
         },
     )
@@ -388,6 +393,7 @@ def build_graph(checkpointer: Any = None, store: Any = None):
     )
     workflow.add_edge("subagent_worker", "collect_reports")
     workflow.add_edge("collect_reports", "lead_agent")
+    workflow.add_edge("citation_verifier", END)
 
     return workflow.compile(
         checkpointer=checkpointer if checkpointer is not None else get_checkpointer(),

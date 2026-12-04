@@ -145,12 +145,16 @@ class TestPhase2Orchestrator(unittest.TestCase):
 
             return _ScriptedLLM([turn_fn, turn_fn], delay=0.12)
 
+        verifier_llm = _ScriptedLLM([AIMessage(content="Verified findings across `mod_1.py:L1-L3`, `mod_2.py:L1-L3`, and `mod_3.py:L1-L3`.")])
         custom_events = []
         with (
             mock.patch("bludai.nodes.supervisor.get_llm_client", return_value=lead_llm),
             mock.patch("bludai.nodes.worker.get_llm_client", side_effect=make_worker_llm),
+            mock.patch("bludai.nodes.verifier.get_llm_client", return_value=verifier_llm),
+            mock.patch("bludai.core.models_manager.models_manager.get_best_default_model", return_value="test/default"),
             mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
             mock.patch("bludai.nodes.worker.emit_semantic_event"),
+            mock.patch("bludai.nodes.verifier.emit_semantic_event"),
         ):
             t0 = time.monotonic()
             for mode, payload in app.stream(
@@ -184,12 +188,13 @@ class TestPhase2Orchestrator(unittest.TestCase):
         self.assertEqual(len(tool_msgs), 1)
         self.assertEqual(tool_msgs[0].tool_call_id, "call_spawn_1")
 
-        # Grounded sources collected from all 3 read_file calls
+        # Grounded sources collected from all 3 read_file calls and verified by citation_verifier
         source_refs = {s["ref"] for s in state.get("collected_sources", [])}
         self.assertTrue(any("mod_1.py:L1-L3" in r for r in source_refs))
         self.assertTrue(any("mod_2.py:L1-L3" in r for r in source_refs))
         self.assertTrue(any("mod_3.py:L1-L3" in r for r in source_refs))
-        self.assertTrue(state.get("needs_verification"))
+        self.assertFalse(state.get("needs_verification"))
+        self.assertIn("mod_1.py:L1-L3", state.get("final_draft", ""))
 
         # Custom streaming telemetry emitted
         ev_names = [e.get("event") for e in custom_events]
@@ -197,6 +202,8 @@ class TestPhase2Orchestrator(unittest.TestCase):
         self.assertEqual(ev_names.count("subagent_done"), 3)
         self.assertIn("subagent_tool", ev_names)
         self.assertEqual(ev_names.count("packet_transfer"), 3)
+        self.assertIn("verifier_start", ev_names)
+        self.assertIn("verifier_done", ev_names)
 
     def test_03_multi_file_reads_not_stripped_and_budget_wrap_up(self):
         """A single subagent can read >3 files cleanly, and hitting max_tool_calls triggers no-tool wrap-up."""
