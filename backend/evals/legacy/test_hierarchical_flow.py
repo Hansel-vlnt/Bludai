@@ -3,7 +3,7 @@ import sys
 import json
 from pprint import pprint
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
 from langchain_core.messages import HumanMessage, AIMessage
 from bludai.core.graph import app as compiled_app

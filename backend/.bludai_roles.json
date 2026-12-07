@@ -1,7 +1,0 @@
-{
-    "Supervisor": "ag/gemini-3.8-flash",
-    "Developer": "ag/gemini-3.8-flash",
-    "CodeReviewer": "ag/gemini-3.8-flash",
-    "Researcher": "ag/gemini-3.8-flash",
-    "Executor": "ag/gemini-3.8-flash"
-}

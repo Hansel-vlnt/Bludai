@@ -1,16 +1,24 @@
-# React + Vite
+# Bludai Web UI
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+React + Vite frontend for Bludai v2 multi-agent streaming, live Fleet Graph inspection, Telemetry drawer, and human-in-the-loop terminal approval controls.
 
-Currently, two official plugins are available:
+## Structure
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+```text
+web-ui/
+├── public/          # Static public assets
+├── src/
+│   ├── components/  # UI views, modals, trace visualizers, and Radix/React Aria primitives
+│   └── utils/       # Trace parser and DOM helpers
+└── tests/           # Offline unit and Playwright E2E suites
+```
 
-## React Compiler
+## Commands
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and Oxlint's TypeScript related rules in your project.
+```powershell
+npm run dev
+npm run lint
+npm run build
+node tests/thinkingParser.test.mjs
+node tests/e2e_phase4.mjs
+```

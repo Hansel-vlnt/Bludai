@@ -52,7 +52,10 @@ export default function WorkspaceTreeDrawer({
   onInsertFile 
 }) {
   const [rootNodes, setRootNodes] = useState([]);
-  const [isLoading, setIsLoading] = useState(false);
+  const [loadedTreeKey, setLoadedTreeKey] = useState('');
+  const [refreshNonce, setRefreshNonce] = useState(0);
+  const currentTreeKey = `${currentWorkspace?.path || ''}:${refreshNonce}`;
+  const isLoading = isOpen && loadedTreeKey !== currentTreeKey;
   const [expandedFolders, setExpandedFolders] = useState(new Set());
   const [childrenCache, setChildrenCache] = useState({});
   const [loadingFolders, setLoadingFolders] = useState(new Set());
@@ -64,29 +67,34 @@ export default function WorkspaceTreeDrawer({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [copiedPreview, setCopiedPreview] = useState(false);
 
-  // Fetch root tree
-  const fetchTree = useCallback(async () => {
-    setIsLoading(true);
-    try {
-      const res = await fetch(`${API_BASE}/workspace/tree`);
-      if (res.ok) {
-        const data = await res.json();
-        setRootNodes(data.children || []);
-        setChildrenCache({});
-        setExpandedFolders(new Set());
-      }
-    } catch (err) {
-      console.error('Failed to load workspace tree', err);
-    } finally {
-      setIsLoading(false);
-    }
+  // Refresh root tree (invoked by reload button)
+  const fetchTree = useCallback(() => {
+    setRefreshNonce((n) => n + 1);
   }, []);
 
   useEffect(() => {
-    if (isOpen) {
-      fetchTree();
-    }
-  }, [isOpen, currentWorkspace?.path, fetchTree]);
+    if (!isOpen) return undefined;
+    let cancelled = false;
+    const keyForFetch = currentTreeKey;
+    fetch(`${API_BASE}/workspace/tree`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data) {
+          setRootNodes(data.children || []);
+          setChildrenCache({});
+          setExpandedFolders(new Set());
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to load workspace tree', err);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadedTreeKey(keyForFetch);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, currentTreeKey]);
 
   // Expand or collapse a folder, lazy-loading if needed
   const toggleFolder = async (node) => {

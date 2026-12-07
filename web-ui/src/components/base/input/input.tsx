@@ -1,7 +1,6 @@
 "use client";
 
 import {
-  createContext,
   useContext,
   type ComponentType,
   type ReactNode,
@@ -18,6 +17,11 @@ import type {
 } from "react-aria-components";
 import { Label } from "./label";
 import { HintText } from "./hint-text";
+import {
+  TextFieldContext,
+  type InputSize,
+  type TextFieldContextValue,
+} from "./text-field-context";
 import { cx, sortCx } from "@/utils/cx";
 
 /**
@@ -45,28 +49,12 @@ import { cx, sortCx } from "@/utils/cx";
  * Visuals stay 1:1 with Figma — see `styles/theme.css` for the tokens.
  */
 
-export type InputSize = "medium" | "small";
+export type { InputSize, TextFieldContextValue };
 
 type IconComponent = ComponentType<{
   className?: string;
   "aria-hidden"?: boolean | "true" | "false";
 }>;
-
-/* -------------------------------------------------------------------------- */
-/*  TextFieldContext                                                           */
-/* -------------------------------------------------------------------------- */
-
-export interface TextFieldContextValue {
-  size?: InputSize;
-  fieldClassName?: string;
-  inputClassName?: string;
-}
-
-/**
- * Shared by every field that wants Input's shell — `Textarea` reads the same
- * size and class overrides out of it, so a composed form stays consistent.
- */
-export const TextFieldContext = createContext<TextFieldContextValue>({});
 
 /* -------------------------------------------------------------------------- */
 /*  TextField                                                                  */

@@ -19,6 +19,18 @@
 .bludai_settings.json
 .bludai_roles.json
 .bludai_history
+eval_results.json
+**/eval_results.json
+backend/logs/
+*.sqlite
+*.sqlite3
+*.db
+*.db-shm
+*.db-wal
+chroma_db/
+**/chroma_db/
+playwright-report/
+test-results/
 
 # --- Python & Virtual Environments ---
 __pycache__/
@@ -80,13 +92,14 @@ openclaw/
 belajar/
 referensi/
 
-# --- Temporary Notes & Brainstorming Docs ---
+# --- Temporary Notes, References & Brainstorming Docs ---
 9router.md
 Hermes.md
 plan.md
 task.md
 .ua/
-docs/
+docs/notes/
+docs/references/
 
 # --- Antigravity Environment & Knowledge Graphs ---
 .antigravity/
@@ -98,7 +111,8 @@ graphify-out/
 docs/screenshots/
 screenshots/
 
-# --- Test Workspaces & Generation Folders ---
+# --- Demo Workspaces & Scratch Folders ---
 test-*/
+examples/
 
 

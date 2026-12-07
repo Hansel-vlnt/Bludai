@@ -1,42 +1,74 @@
-# Bludai AI Ecosystem ⚡
+# Bludai AI Ecosystem
 
-A premium, hierarchical multi-agent workflow system orchestrated via **LangGraph**, connecting locally through the **9Router** API gateway. Bludai features both an interactive Terminal UI and a beautiful React-based Web Interface.
+Hierarchical, parallel multi-agent workspace built on **LangGraph**, **FastAPI**, and **React + Vite**, connecting to LLMs via a local **9Router** gateway.
 
-## Project Architecture (Monorepo)
+## Repository Structure
+
 ```text
 Bludai/
-├── backend/          # FastAPI Server & Python LangGraph Agents (managed via pyproject.toml)
-├── frontend/         # React + Vite Web UI (Component-Driven Architecture)
-├── docs/             # Documentation and Research Notes
-├── skills/           # Drop your custom SKILL.md playbooks here!
-└── bludai.bat        # Main entrypoint script
+├── backend/
+│   ├── bludai/             # Core Python package (api, core, nodes, tools, cli, launcher)
+│   ├── tests/              # Offline unit & integration test suites
+│   ├── evals/              # Benchmark eval runner (run_research_evals.py) & legacy scripts
+│   ├── pyproject.toml      # Package metadata and dependencies
+│   ├── requirements.txt    # Pinned runtime requirements
+│   └── start.bat           # Backend CLI quick-start script
+├── web-ui/
+│   ├── src/                # React + Vite application (components, utils)
+│   ├── public/             # Static assets (favicon.svg)
+│   └── tests/              # Parser unit tests & Playwright E2E suite
+├── docs/
+│   ├── adr/                # Architecture Decision Records (ADR-001)
+│   └── testing/            # End-to-end testing scenario playbook (TESTING_SCENARIOS.md)
+├── skills/                 # Custom SKILL.md agent playbooks
+├── bludai.bat              # Windows Command Prompt launcher
+├── bludai.ps1              # PowerShell launcher
+└── README.md
 ```
 
-## Core Features
-- **Dual Interfaces:** Choose between a highly interactive Terminal CLI or a premium dark-mode Web UI.
-- **Hierarchical Agents (LangGraph):** Coordinate Developer and Executor worker agents via a supervisor orchestrator node.
-- **Dynamic Skills Playbooks:** Add custom behaviors effortlessly by dropping `SKILL.md` files into the root `skills/` directory.
-- **9Router Integration:** Automatically fetches and filters available local and remote LLMs directly from your 9Router gateway.
-- **Silent Background Launcher:** Launch the entire ecosystem without cluttering your taskbar.
+*Local/untracked workspace folders (ignored by Git):*
+- `docs/notes/`, `docs/references/`, `docs/screenshots/` — working notes, external references, and UI captures
+- `examples/` — generated demo sites and scratch outputs
+- `9router/` — local 9Router repository clone (if present)
 
-## Setup & Running
+## Running Bludai
 
-1. **Start 9Router:**
-   Make sure your local 9Router gateway is running (usually on port 20128).
+1. **Start 9Router** on port `20128`:
    ```bash
    9router start
    ```
-
-2. **Launch Bludai:**
-   Use the interactive launcher script from the root directory:
+2. **Launch Web UI & API** (or interactive launcher):
    ```powershell
-   .\bludai start
+   .\bludai.ps1 start
    ```
-   *You will be presented with an interactive menu to launch the Web UI, Terminal CLI, or both!*
+   Or launch the Terminal CLI directly:
+   ```powershell
+   .\bludai.ps1 cli
+   ```
 
-## Administrative Commands (CLI)
-When using the Terminal UI, you can use these shortcuts:
-- `/exit` - Close the CLI
-- `/reset` - Clear the current agent memory
-- `/skills` - List available loaded skills
-- `/save_skill <name>` - Save the current conversation workflow as a new reusable skill playbook.
+## Testing & Verification
+
+### Backend (`backend/`)
+```powershell
+python -m unittest discover -s tests -v
+python evals/run_research_evals.py --dry-run
+```
+
+### Frontend (`web-ui/`)
+```powershell
+npm run lint
+npm run build
+node tests/thinkingParser.test.mjs
+node tests/e2e_phase4.mjs
+```
+
+## CLI Slash Commands
+
+Run inside `.\bludai.ps1 cli`:
+- `/help` — Show available commands
+- `/models [refresh | set <Role|default> <ModelName>]` — Inspect or assign models
+- `/ask <Role> <Message>` — Query a role directly
+- `/skills` / `/save_skill <name>` — Manage reusable skill playbooks
+- `/index [path]` — Index codebase into ChromaDB
+- `/history` / `/reset` — Resume or clear session state
+- `/web` (`/ui`) / `/exit` (`/quit`) — Open Web UI or exit CLI

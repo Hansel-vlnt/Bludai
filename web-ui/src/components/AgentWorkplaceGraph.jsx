@@ -98,7 +98,7 @@ export default function AgentWorkplaceGraph({
   const [isDragging, setIsDragging] = useState(false);
   const dragStartRef = useRef({ x: 0, y: 0 });
   const [inspectedSubagentId, setInspectedSubagentId] = useState(null);
-  const [preferRosterView, setPreferRosterView] = useState(false);
+  const [rosterDismissedTrace, setRosterDismissedTrace] = useState(null);
 
   const liveSubagents = useMemo(() => {
     const order = Array.isArray(liveTrace?.subagentOrder) ? liveTrace.subagentOrder : [];
@@ -107,31 +107,18 @@ export default function AgentWorkplaceGraph({
   }, [liveTrace]);
 
   const hasLiveSubagents = liveSubagents.length > 0;
+  const preferRosterView = !isExecuting && rosterDismissedTrace === liveTrace;
   // During execution with active subagents, always display live parallel subagents.
   // After execution finishes, stay on live subagents until user toggles back to Roster or starts a new chat.
   const showLiveSubagentMode = hasLiveSubagents && (isExecuting || !preferRosterView);
-
-  // Reset roster preference whenever a fresh execution launches live subagents
-  useEffect(() => {
-    if (isExecuting && hasLiveSubagents) {
-      setPreferRosterView(false);
-    }
-  }, [isExecuting, hasLiveSubagents]);
-
-  // Clear inspector if inspected subagent no longer exists or mode changes
-  useEffect(() => {
-    if (!showLiveSubagentMode) {
-      setInspectedSubagentId(null);
-      return;
-    }
-    if (inspectedSubagentId && !liveTrace?.subagents?.[inspectedSubagentId]) {
-      setInspectedSubagentId(null);
-    }
-  }, [showLiveSubagentMode, inspectedSubagentId, liveTrace]);
+  const activeInspectedSubagentId =
+    showLiveSubagentMode && inspectedSubagentId && liveTrace?.subagents?.[inspectedSubagentId]
+      ? inspectedSubagentId
+      : null;
 
   // Close inspector popover on Escape
   useEffect(() => {
-    if (!inspectedSubagentId) return;
+    if (!activeInspectedSubagentId) return;
     const onKeyDown = (e) => {
       if (e.key === 'Escape') {
         setInspectedSubagentId(null);
@@ -139,7 +126,7 @@ export default function AgentWorkplaceGraph({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [inspectedSubagentId]);
+  }, [activeInspectedSubagentId]);
 
   // ResizeObserver for responsive graph sizing
   useEffect(() => {
@@ -303,7 +290,7 @@ export default function AgentWorkplaceGraph({
   }, [showLiveSubagentMode, orbitalNodes, isExecuting, peerDelegation, center]);
 
   const runningSubagentCount = liveSubagents.filter((s) => s.status === 'running').length;
-  const inspectedSubagent = inspectedSubagentId ? liveTrace?.subagents?.[inspectedSubagentId] || null : null;
+  const inspectedSubagent = activeInspectedSubagentId ? liveTrace?.subagents?.[activeInspectedSubagentId] || null : null;
 
   const tickerMessage = useMemo(() => {
     if (isExecuting) {
@@ -417,7 +404,7 @@ export default function AgentWorkplaceGraph({
             <div className="flex items-center bg-[#14161d]/90 border border-white/10 rounded-lg p-0.5 text-[10px]">
               <button
                 type="button"
-                onClick={() => setPreferRosterView(false)}
+                onClick={() => setRosterDismissedTrace(null)}
                 className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
                   !preferRosterView ? 'bg-white/10 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
                 }`}
@@ -426,7 +413,7 @@ export default function AgentWorkplaceGraph({
               </button>
               <button
                 type="button"
-                onClick={() => setPreferRosterView(true)}
+                onClick={() => setRosterDismissedTrace(liveTrace)}
                 className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
                   preferRosterView ? 'bg-white/10 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
                 }`}
@@ -616,7 +603,7 @@ export default function AgentWorkplaceGraph({
           if (node.kind === 'subagent') {
             const sub = node.subagent;
             const colors = getSubagentColors(sub.status);
-            const isSelected = inspectedSubagentId === sub.subagent_id;
+            const isSelected = activeInspectedSubagentId === sub.subagent_id;
             const latestToolDisplay = node.latestTool ? getToolDisplay(node.latestTool.name) : null;
 
             return (

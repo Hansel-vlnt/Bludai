@@ -16,8 +16,9 @@ const ModelSelector = ({
 }) => {
   const [showModelMenu, setShowModelMenu] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [menuPlacement, setMenuPlacement] = useState(dropUp ? 'top' : 'bottom');
+  const [computedPlacement, setComputedPlacement] = useState('bottom');
   const dropdownRef = useRef(null);
+  const menuPlacement = dropUp ? 'top' : computedPlacement;
 
   useEffect(() => {
     const handleClickOutside = (e) => {
@@ -33,23 +34,16 @@ const ModelSelector = ({
     };
   }, [showModelMenu]);
 
-  useEffect(() => {
-    if (showModelMenu && dropdownRef.current) {
-      if (dropUp) {
-        setMenuPlacement('top');
-        return;
-      }
+  const handleToggleMenu = () => {
+    const nextOpen = !showModelMenu;
+    if (nextOpen && !dropUp && dropdownRef.current) {
       const rect = dropdownRef.current.getBoundingClientRect();
       const spaceBelow = window.innerHeight - rect.bottom;
       const spaceAbove = rect.top;
-      // If space below is less than 380px and space above is larger, drop upwards
-      if (spaceBelow < 380 && spaceAbove > spaceBelow) {
-        setMenuPlacement('top');
-      } else {
-        setMenuPlacement('bottom');
-      }
+      setComputedPlacement(spaceBelow < 380 && spaceAbove > spaceBelow ? 'top' : 'bottom');
     }
-  }, [showModelMenu, dropUp]);
+    setShowModelMenu(nextOpen);
+  };
 
   let safeSelected = selectedModel;
   if (!safeSelected && !allowDefault) {
@@ -79,7 +73,7 @@ const ModelSelector = ({
       <button 
         type="button"
         className={`flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-zinc-300 bg-[#14161d] border border-white/[0.08] rounded-lg hover:bg-white/[0.04] hover:border-white/20 transition-colors cursor-pointer select-none ${isFullWidth ? 'w-full justify-between h-[38px]' : ''}`} 
-        onClick={() => setShowModelMenu(!showModelMenu)}
+        onClick={handleToggleMenu}
         title={`Active Model: ${safeSelected}`}
       >
         <div className="flex items-center gap-2 min-w-0">

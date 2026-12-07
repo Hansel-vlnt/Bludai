@@ -140,7 +140,7 @@ EVAL_PROMPTS: List[Dict[str, Any]] = [
     {
         "id": "coder_02",
         "category": "coder_edit_verify",
-        "prompt": "Run Bludai's offline backend hardening test suite (evals/test_backend_hardening.py) and summarize which checks passed and what each validates.",
+        "prompt": "Run Bludai's offline backend hardening test suite (tests/test_backend_hardening.py) and summarize which checks passed and what each validates.",
         "expected_min_subagents": 1,
         "expected_max_subagents": 2,
         "verify_citations": True,

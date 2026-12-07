@@ -105,31 +105,24 @@ function AgentWorkplaceModal({ onClose, models = [], initialAgent = null }) {
   const [statusMessage, setStatusMessage] = useState('');
 
   useEffect(() => {
-    if (initialAgent) {
-      setEditingAgent(initialAgent);
-    }
-  }, [initialAgent]);
-
-  const loadData = async () => {
-    setIsLoading(true);
-    try {
-      const [agentsRes, toolsRes] = await Promise.all([
-        fetch(`${API_BASE}/agents`),
-        fetch(`${API_BASE}/tools`)
-      ]);
-      const agentsJson = await agentsRes.json();
-      const toolsJson = await toolsRes.json();
-      if (agentsJson && agentsJson.data) setAgents(agentsJson.data);
-      if (toolsJson && toolsJson.data) setAvailableTools(toolsJson.data);
-    } catch (err) {
-      console.error("Failed to load workplace data", err);
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    loadData();
+    let cancelled = false;
+    Promise.all([fetch(`${API_BASE}/agents`), fetch(`${API_BASE}/tools`)])
+      .then(async ([agentsRes, toolsRes]) => {
+        const [agentsJson, toolsJson] = await Promise.all([agentsRes.json(), toolsRes.json()]);
+        if (!cancelled) {
+          if (agentsJson && agentsJson.data) setAgents(agentsJson.data);
+          if (toolsJson && toolsJson.data) setAvailableTools(toolsJson.data);
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to load workplace data', err);
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleToggleEnabled = async (agent) => {

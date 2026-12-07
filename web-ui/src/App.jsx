@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback, lazy, Suspense } from 'react';
 import ReactMarkdown from 'react-markdown';
 import {
   Send,
@@ -19,15 +19,11 @@ import {
 } from 'lucide-react';
 import Sidebar from './components/Sidebar';
 import ProjectSelector from './components/ProjectSelector';
-import WorkspaceTreeDrawer from './components/WorkspaceTreeDrawer';
 import ModelSelector from './components/ModelSelector';
-import SettingsModal from './components/SettingsModal';
-import AgentWorkplaceModal from './components/AgentWorkplaceModal';
 import ThinkingBlock from './components/ThinkingBlock';
 import ThinkingIndicator from './components/ThinkingIndicator';
 import TerminalApprovalCard from './components/TerminalApprovalCard';
 import TelemetryPanel from './components/TelemetryPanel';
-import AgentWorkplaceGraph from './components/AgentWorkplaceGraph';
 import {
   extractThinking,
   createEmptyLiveTrace,
@@ -35,6 +31,11 @@ import {
   stripArtifactPrefix,
 } from './utils/thinkingParser';
 import './index.css';
+
+const WorkspaceTreeDrawer = lazy(() => import('./components/WorkspaceTreeDrawer'));
+const SettingsModal = lazy(() => import('./components/SettingsModal'));
+const AgentWorkplaceModal = lazy(() => import('./components/AgentWorkplaceModal'));
+const AgentWorkplaceGraph = lazy(() => import('./components/AgentWorkplaceGraph'));
 
 const API_BASE = 'http://localhost:8000/api';
 
@@ -137,12 +138,17 @@ function App() {
   const cleanupTimerRef = useRef(null);
   const abortControllerRef = useRef(null);
   const activeThreadRef = useRef(currentThread);
+  const currentWorkspaceRef = useRef(currentWorkspace);
   const activeRunTraceRef = useRef(createEmptyLiveTrace());
   const activeRunReplyRef = useRef('');
 
   useEffect(() => {
     activeThreadRef.current = currentThread;
   }, [currentThread]);
+
+  useEffect(() => {
+    currentWorkspaceRef.current = currentWorkspace;
+  }, [currentWorkspace]);
 
   useEffect(() => {
     const handleGlobalKeyDown = (e) => {
@@ -159,23 +165,17 @@ function App() {
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
   }, []);
 
-  useEffect(() => {
-    const init = async () => {
-      await fetchCurrentWorkspace();
-      await fetchSettings();
-      await fetchModels();
-      await fetchAgents();
-      await fetchSessions();
-      const initialThread =
-        typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('thread') : null;
-      if (initialThread) {
-        loadSession(initialThread);
-      }
-    };
-    init();
+  const fetchSessions = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/sessions`);
+      const data = await res.json();
+      if (Array.isArray(data)) setSessions(data);
+    } catch (err) {
+      console.error('Failed to fetch sessions', err);
+    }
   }, []);
 
-  const fetchCurrentWorkspace = async () => {
+  const fetchCurrentWorkspace = useCallback(async () => {
     try {
       const res = await fetch(`${API_BASE}/workspace`);
       if (res.ok) {
@@ -185,9 +185,9 @@ function App() {
     } catch (err) {
       console.error('Failed to load workspace', err);
     }
-  };
+  }, []);
 
-  const handleWorkspaceChange = async (workspaceDataOrPath) => {
+  const handleWorkspaceChange = useCallback(async (workspaceDataOrPath) => {
     if (
       typeof workspaceDataOrPath === 'string' ||
       (workspaceDataOrPath && !workspaceDataOrPath.name && workspaceDataOrPath.path)
@@ -212,9 +212,9 @@ function App() {
       setCurrentWorkspace(workspaceDataOrPath);
       fetchSessions();
     }
-  };
+  }, [fetchSessions]);
 
-  const fetchAgents = async () => {
+  const fetchAgents = useCallback(async () => {
     try {
       const res = await fetch(`${API_BASE}/agents`);
       const data = await res.json();
@@ -222,9 +222,9 @@ function App() {
     } catch (err) {
       console.error('Failed to load agents', err);
     }
-  };
+  }, []);
 
-  const fetchSettings = async () => {
+  const fetchSettings = useCallback(async () => {
     try {
       const res = await fetch(`${API_BASE}/settings`);
       const data = await res.json();
@@ -243,15 +243,9 @@ function App() {
     } catch (err) {
       console.error('Failed to load settings in App', err);
     }
-  };
+  }, []);
 
-  useEffect(() => {
-    if (chatRef.current) {
-      chatRef.current.scrollTop = chatRef.current.scrollHeight;
-    }
-  }, [messages, isTyping, liveReply]);
-
-  const fetchModels = async (force = false) => {
+  const fetchModels = useCallback(async (force = false) => {
     setIsRefreshingModels(true);
     try {
       const res = await fetch(`${API_BASE}/models${force ? '?refresh=true' : ''}`);
@@ -270,43 +264,9 @@ function App() {
     } finally {
       setIsRefreshingModels(false);
     }
-  };
+  }, []);
 
-  const fetchSessions = async () => {
-    try {
-      const res = await fetch(`${API_BASE}/sessions`);
-      const data = await res.json();
-      if (Array.isArray(data)) setSessions(data);
-    } catch (err) {
-      console.error('Failed to fetch sessions', err);
-    }
-  };
-
-  const handleToggleEnabled = async (agent) => {
-    try {
-      const updated = { ...agent, enabled: !agent.enabled };
-      await fetch(`${API_BASE}/agents/${agent.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: updated.enabled }),
-      });
-      setAgents((prev) => prev.map((a) => (a.id === agent.id ? updated : a)));
-    } catch (err) {
-      console.error('Toggle agent failed', err);
-    }
-  };
-
-  const handleEditAgent = (agent) => {
-    setSelectedAgent(agent);
-    setShowWorkplace(true);
-  };
-
-  const handleOpenArtifactFromTrace = (cleanName) => {
-    setShowTelemetry(true);
-    setArtifactToPreview(cleanName);
-  };
-
-  const loadSession = async (threadId, autoSwitchWorkspace = true) => {
+  const loadSession = useCallback(async (threadId, autoSwitchWorkspace = true) => {
     if (cleanupTimerRef.current) {
       clearTimeout(cleanupTimerRef.current);
       cleanupTimerRef.current = null;
@@ -338,9 +298,10 @@ function App() {
       setSessionArtifacts(Array.isArray(data.artifacts) ? data.artifacts : []);
       setSessionSources(Array.isArray(data.sources) ? data.sources : []);
 
-      if (autoSwitchWorkspace && data.project_path && currentWorkspace?.path) {
+      const activeWorkspacePath = currentWorkspaceRef.current?.path;
+      if (autoSwitchWorkspace && data.project_path && activeWorkspacePath) {
         const normData = (data.project_path || '').replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
-        const normCurrent = (currentWorkspace.path || '').replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
+        const normCurrent = (activeWorkspacePath || '').replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
         if (normData !== normCurrent) {
           handleWorkspaceChange({ path: data.project_path });
         }
@@ -362,6 +323,52 @@ function App() {
     } catch (err) {
       console.error('Failed to fetch session history', err);
     }
+  }, [handleWorkspaceChange]);
+
+  useEffect(() => {
+    const init = async () => {
+      await fetchCurrentWorkspace();
+      await fetchSettings();
+      await fetchModels();
+      await fetchAgents();
+      await fetchSessions();
+      const initialThread =
+        typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('thread') : null;
+      if (initialThread) {
+        await loadSession(initialThread);
+      }
+    };
+    init();
+  }, [fetchCurrentWorkspace, fetchSettings, fetchModels, fetchAgents, fetchSessions, loadSession]);
+
+  useEffect(() => {
+    if (chatRef.current) {
+      chatRef.current.scrollTop = chatRef.current.scrollHeight;
+    }
+  }, [messages, isTyping, liveReply]);
+
+  const handleToggleEnabled = async (agent) => {
+    try {
+      const updated = { ...agent, enabled: !agent.enabled };
+      await fetch(`${API_BASE}/agents/${agent.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: updated.enabled }),
+      });
+      setAgents((prev) => prev.map((a) => (a.id === agent.id ? updated : a)));
+    } catch (err) {
+      console.error('Toggle agent failed', err);
+    }
+  };
+
+  const handleEditAgent = (agent) => {
+    setSelectedAgent(agent);
+    setShowWorkplace(true);
+  };
+
+  const handleOpenArtifactFromTrace = (cleanName) => {
+    setShowTelemetry(true);
+    setArtifactToPreview(cleanName);
   };
 
   const handleNewChat = () => {
@@ -1080,36 +1087,41 @@ function App() {
   return (
     <div className="flex w-full h-full bg-[#0d0e12] text-zinc-200 font-sans overflow-hidden">
       {showSettings && (
-        <SettingsModal
-          onClose={() => setShowSettings(false)}
-          onSettingsUpdated={(updated) => {
-            if (updated.theme_accent) {
-              document.documentElement.setAttribute('data-theme', updated.theme_accent);
-            }
-            if (updated.default_temperature !== undefined) {
-              setTemperature(updated.default_temperature);
-            }
-            if (updated.default_model) {
-              setSelectedModel(updated.default_model);
-            }
-            if (updated.show_thinking !== undefined) {
-              setShowThinking(Boolean(updated.show_thinking));
-            }
-            fetchModels();
-          }}
-        />
+        <Suspense fallback={null}>
+          <SettingsModal
+            onClose={() => setShowSettings(false)}
+            onSettingsUpdated={(updated) => {
+              if (updated.theme_accent) {
+                document.documentElement.setAttribute('data-theme', updated.theme_accent);
+              }
+              if (updated.default_temperature !== undefined) {
+                setTemperature(updated.default_temperature);
+              }
+              if (updated.default_model) {
+                setSelectedModel(updated.default_model);
+              }
+              if (updated.show_thinking !== undefined) {
+                setShowThinking(Boolean(updated.show_thinking));
+              }
+              fetchModels();
+            }}
+          />
+        </Suspense>
       )}
 
       {showWorkplace && (
-        <AgentWorkplaceModal
-          models={availableModels}
-          initialAgent={selectedAgent}
-          onClose={() => {
-            setShowWorkplace(false);
-            setSelectedAgent(null);
-            fetchAgents();
-          }}
-        />
+        <Suspense fallback={null}>
+          <AgentWorkplaceModal
+            key={selectedAgent?.id || 'roster'}
+            models={availableModels}
+            initialAgent={selectedAgent}
+            onClose={() => {
+              setShowWorkplace(false);
+              setSelectedAgent(null);
+              fetchAgents();
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Panel 1: Mobile Sidebar Slide-over Drawer (<lg) */}
@@ -1171,15 +1183,19 @@ function App() {
       </div>
 
       {/* Panel 1.5: Collapsible Workspace Tree Drawer */}
-      <WorkspaceTreeDrawer
-        isOpen={showExplorer}
-        onClose={() => setShowExplorer(false)}
-        currentWorkspace={currentWorkspace}
-        onInsertFile={(filePath) => {
-          setInputText((prev) => (prev ? `${prev} @${filePath}` : `@${filePath}`));
-          inputRef.current?.focus();
-        }}
-      />
+      {showExplorer && (
+        <Suspense fallback={null}>
+          <WorkspaceTreeDrawer
+            isOpen={showExplorer}
+            onClose={() => setShowExplorer(false)}
+            currentWorkspace={currentWorkspace}
+            onInsertFile={(filePath) => {
+              setInputText((prev) => (prev ? `${prev} @${filePath}` : `@${filePath}`));
+              inputRef.current?.focus();
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Main Workspace: Top Bar + Viewport + Ambient Status Bar */}
       <div className="flex-1 flex flex-col h-full relative bg-[#0d0e12] overflow-hidden min-w-0">
@@ -1323,21 +1339,23 @@ function App() {
                   </span>
                 </div>
                 <div className="flex-1 overflow-hidden relative">
-                  <AgentWorkplaceGraph
-                    agents={agents}
-                    handleToggleEnabled={handleToggleEnabled}
-                    handleEditAgent={handleEditAgent}
-                    onSelectAgent={handleEditAgent}
-                    isExecuting={isTyping}
-                    activeAgentId={activeAgentId}
-                    activeAgentProgress={activeAgentProgress}
-                    peerDelegation={peerDelegation}
-                    liveStatus={liveStatus}
-                    liveTrace={liveTrace}
-                    pendingInterrupt={pendingInterrupt}
-                    onRespondInterrupt={handleResumeAction}
-                    onSelectArtifact={handleOpenArtifactFromTrace}
-                  />
+                  <Suspense fallback={<div className="w-full h-full flex items-center justify-center text-xs text-zinc-500">Loading topology...</div>}>
+                    <AgentWorkplaceGraph
+                      agents={agents}
+                      handleToggleEnabled={handleToggleEnabled}
+                      handleEditAgent={handleEditAgent}
+                      onSelectAgent={handleEditAgent}
+                      isExecuting={isTyping}
+                      activeAgentId={activeAgentId}
+                      activeAgentProgress={activeAgentProgress}
+                      peerDelegation={peerDelegation}
+                      liveStatus={liveStatus}
+                      liveTrace={liveTrace}
+                      pendingInterrupt={pendingInterrupt}
+                      onRespondInterrupt={handleResumeAction}
+                      onSelectArtifact={handleOpenArtifactFromTrace}
+                    />
+                  </Suspense>
                 </div>
               </div>
             ) : (

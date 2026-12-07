@@ -36,7 +36,7 @@ import { cx, sortCx } from "@/utils/cx";
 export type SwitchSize = "sm" | "md" | "lg";
 export type SwitchShape = "pill" | "rectangle";
 
-export const switchSizes = sortCx({
+const switchSizes = sortCx({
   sm: {
     track: "h-4 w-7",
     trackRadius: { pill: "rounded-full", rectangle: "rounded-[3px]" },

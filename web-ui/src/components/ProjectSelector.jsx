@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { 
   FolderGit2, 
   FolderOpen, 
@@ -14,7 +14,6 @@ import {
   Edit3,
   FileText
 } from 'lucide-react';
-import { useDismissOnOutsidePress } from '../utils/use-dismiss-on-outside-press';
 
 const API_BASE = 'http://localhost:8000/api';
 
@@ -30,7 +29,9 @@ export default function ProjectSelector({
   const setIsOpen = propSetIsOpen || setInternalIsOpen;
 
   const [recentProjects, setRecentProjects] = useState([]);
-  const [isLoadingRecent, setIsLoadingRecent] = useState(false);
+  const [recentFetchKey, setRecentFetchKey] = useState(0);
+  const [loadedRecentKey, setLoadedRecentKey] = useState(0);
+  const isLoadingRecent = isOpen && loadedRecentKey < recentFetchKey;
   const [isBrowsingNative, setIsBrowsingNative] = useState(false);
   const [isIndexing, setIsIndexing] = useState(false);
   const [indexStatus, setIndexStatus] = useState(null);
@@ -46,44 +47,49 @@ export default function ProjectSelector({
   const triggerRef = useRef(null);
   const dropdownRef = useRef(null);
 
-  // Dismiss on outside press helper with memoized refs
-  const refsToIgnore = useMemo(() => {
-    const list = [triggerRef, dropdownRef];
-    if (externalTriggerRef) list.push(externalTriggerRef);
-    return list;
-  }, [externalTriggerRef]);
-
   const handleDismiss = useCallback(() => {
     setIsOpen(false);
     setShowManualInput(false);
     setManualError('');
   }, [setIsOpen]);
 
-  useDismissOnOutsidePress(isOpen, handleDismiss, refsToIgnore);
-
-  const fetchRecent = useCallback(async () => {
-    setIsLoadingRecent(true);
-    try {
-      const res = await fetch(`${API_BASE}/workspace/recent`);
-      if (res.ok) {
-        const data = await res.json();
-        setRecentProjects(Array.isArray(data) ? data : []);
+  // Dismiss on outside press without accessing refs during render
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const handlePointerDown = (event) => {
+      const target = event.target;
+      if (
+        triggerRef.current?.contains(target) ||
+        dropdownRef.current?.contains(target) ||
+        externalTriggerRef?.current?.contains(target)
+      ) {
+        return;
       }
-    } catch (err) {
-      console.error('Failed to load recent workspaces', err);
-    } finally {
-      setIsLoadingRecent(false);
-    }
-  }, []);
+      handleDismiss();
+    };
+    document.addEventListener('pointerdown', handlePointerDown, true);
+    return () => document.removeEventListener('pointerdown', handlePointerDown, true);
+  }, [isOpen, handleDismiss, externalTriggerRef]);
 
   useEffect(() => {
-    if (isOpen) {
-      fetchRecent();
-      setManualPath(currentWorkspace?.path || '');
-      setIndexStatus(null);
-      setManualError('');
-    }
-  }, [isOpen, fetchRecent, currentWorkspace]);
+    if (!isOpen) return undefined;
+    let cancelled = false;
+    const targetKey = recentFetchKey;
+    fetch(`${API_BASE}/workspace/recent`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && Array.isArray(data)) {
+          setRecentProjects(data);
+        }
+      })
+      .catch((err) => console.error('Failed to load recent workspaces', err))
+      .finally(() => {
+        if (!cancelled) setLoadedRecentKey(targetKey);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, recentFetchKey]);
 
   const handleCopyPath = (e) => {
     e.stopPropagation();
@@ -207,7 +213,16 @@ export default function ProjectSelector({
       {/* Top Bar Pill (Trigger) */}
       <button
         ref={triggerRef}
-        onClick={() => setIsOpen(!isOpen)}
+        onClick={() => {
+          const next = !isOpen;
+          if (next) {
+            setRecentFetchKey((k) => k + 1);
+            setManualPath(currentWorkspace?.path || '');
+            setIndexStatus(null);
+            setManualError('');
+          }
+          setIsOpen(next);
+        }}
         className={`group flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs transition-all cursor-pointer select-none shrink-0 ${
           isOpen
             ? 'bg-white/[0.08] border-white/20 text-zinc-100 shadow-sm'

@@ -111,9 +111,12 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
   };
 
   useEffect(() => {
+    let cancelled = false;
+
     fetch(`${API_BASE}/settings`)
       .then((res) => res.json())
       .then((data) => {
+        if (cancelled) return;
         if (data.nine_router_api_key) {
           setApiKeyPreview(data.nine_router_api_key);
           setApiKey('');
@@ -147,7 +150,22 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
       })
       .catch((err) => console.error('Failed to fetch settings', err));
 
-    fetchModelsAndRoles();
+    Promise.all([fetch(`${API_BASE}/models`), fetch(`${API_BASE}/roles`)])
+      .then(async ([modelsRes, rolesRes]) => {
+        const [modelsData, rolesData] = await Promise.all([modelsRes.json(), rolesRes.json()]);
+        if (cancelled) return;
+        if (modelsData && modelsData.data) {
+          setModelsList(modelsData.data);
+        }
+        if (rolesData) {
+          setRoleAssignments(rolesData);
+        }
+      })
+      .catch((err) => console.error('Failed to fetch models/roles in settings', err));
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleTestConnection = async () => {

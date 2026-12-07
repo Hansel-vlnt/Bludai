@@ -23,7 +23,9 @@ const Sidebar = ({
   currentWorkspace,
   onWorkspaceChange
 }) => {
-  const [agents, setAgents] = useState(propAgents || []);
+  const [fetchedAgents, setFetchedAgents] = useState([]);
+  const hasPropAgents = Boolean(propAgents && propAgents.length > 0);
+  const agents = hasPropAgents ? propAgents : fetchedAgents;
   const [editingId, setEditingId] = useState(null);
   const [editTitle, setEditTitle] = useState('');
   const [deletingId, setDeletingId] = useState(null);
@@ -39,17 +41,18 @@ const Sidebar = ({
   }, [sessions, sessionScope, currentWorkspace?.path]);
 
   useEffect(() => {
-    if (propAgents && propAgents.length > 0) {
-      setAgents(propAgents);
-    } else {
-      fetch('http://localhost:8000/api/agents')
-        .then(res => res.json())
-        .then(json => {
-          if (json && json.data) setAgents(json.data);
-        })
-        .catch(err => console.error("Sidebar agents fetch error", err));
-    }
-  }, [propAgents]);
+    if (hasPropAgents) return undefined;
+    let cancelled = false;
+    fetch('http://localhost:8000/api/agents')
+      .then(res => res.json())
+      .then(json => {
+        if (!cancelled && json && json.data) setFetchedAgents(json.data);
+      })
+      .catch(err => console.error("Sidebar agents fetch error", err));
+    return () => {
+      cancelled = true;
+    };
+  }, [hasPropAgents]);
 
   const activeAgents = agents.filter(a => a.enabled);
 

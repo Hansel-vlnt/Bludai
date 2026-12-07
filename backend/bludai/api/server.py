@@ -4,6 +4,7 @@ import re
 import sys
 import time
 import uuid
+from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
@@ -52,7 +53,14 @@ def _get_cors_origins() -> List[str]:
     return list(DEFAULT_CORS_ORIGINS)
 
 
-app = FastAPI(title="Bludai API")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    from bludai.core.skills_manager import skills_manager
+    skills_manager.load_all_skills()
+    yield
+
+
+app = FastAPI(title="Bludai API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -930,12 +938,6 @@ def update_settings(req: SettingsRequest):
 def test_connection_endpoint(req: TestConnectionRequest):
     api_key = None if (req.api_key is None or is_masked_secret(req.api_key)) else req.api_key
     return settings_manager.test_connection(base_url=req.base_url, api_key=api_key)
-
-
-@app.on_event("startup")
-def on_startup():
-    from bludai.core.skills_manager import skills_manager
-    skills_manager.load_all_skills()
 
 
 @app.get("/api/sessions")

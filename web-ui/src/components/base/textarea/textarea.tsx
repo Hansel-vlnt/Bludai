@@ -14,10 +14,10 @@ import { HintText } from "@/components/base/input/hint-text";
 import { Label } from "@/components/base/input/label";
 import {
   TextField,
-  TextFieldContext,
   type InputSize,
   type TextFieldProps,
 } from "@/components/base/input/input";
+import { TextFieldContext } from "@/components/base/input/text-field-context";
 import { cx, sortCx } from "@/utils/cx";
 
 /**

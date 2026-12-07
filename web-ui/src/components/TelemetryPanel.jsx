@@ -49,9 +49,50 @@ const TelemetryPanel = ({
   externalArtifactToPreview = null,
   onClearExternalArtifact = null,
 }) => {
-  const [previewArtifact, setPreviewArtifact] = useState(null); // { name, loading, error, content, size, uri }
+  const [localSelectedArtifact, setLocalSelectedArtifact] = useState(null);
+  const [loadedArtifact, setLoadedArtifact] = useState(null); // { key, name, error, content, size, uri }
   const [copiedArtifact, setCopiedArtifact] = useState(false);
   const dialogRef = useRef(null);
+
+  const selectedArtifactName = useMemo(() => {
+    if (!isOpen) return null;
+    const raw = externalArtifactToPreview || localSelectedArtifact;
+    return raw ? stripArtifactPrefix(raw) : null;
+  }, [isOpen, externalArtifactToPreview, localSelectedArtifact]);
+
+  const artifactRequestKey = selectedArtifactName ? `${currentThread || ''}::${selectedArtifactName}` : null;
+
+  const previewArtifact = useMemo(() => {
+    if (!selectedArtifactName) return null;
+    if (!currentThread) {
+      return {
+        name: selectedArtifactName,
+        loading: false,
+        error: 'No active session thread selected.',
+        content: '',
+        size: 0,
+        uri: `artifact://${selectedArtifactName}`,
+      };
+    }
+    if (loadedArtifact && loadedArtifact.key === artifactRequestKey) {
+      return {
+        name: loadedArtifact.name,
+        loading: false,
+        error: loadedArtifact.error,
+        content: loadedArtifact.content,
+        size: loadedArtifact.size,
+        uri: loadedArtifact.uri,
+      };
+    }
+    return {
+      name: selectedArtifactName,
+      loading: true,
+      error: null,
+      content: '',
+      size: 0,
+      uri: `artifact://${selectedArtifactName}`,
+    };
+  }, [selectedArtifactName, currentThread, loadedArtifact, artifactRequestKey]);
 
   const plan = useMemo(() => {
     if (Array.isArray(liveTrace?.plan) && liveTrace.plan.length > 0) return liveTrace.plan;
@@ -94,81 +135,64 @@ const TelemetryPanel = ({
     return merged;
   }, [sessionArtifacts, subagents]);
 
-  const openArtifactPreview = async (rawName) => {
+  const openArtifactPreview = (rawName) => {
     const cleanName = stripArtifactPrefix(rawName);
     if (!cleanName) return;
-
     setCopiedArtifact(false);
-    setPreviewArtifact({
-      name: cleanName,
-      loading: true,
-      error: null,
-      content: '',
-      size: 0,
-      uri: `artifact://${cleanName}`,
-    });
-
-    if (!currentThread) {
-      setPreviewArtifact({
-        name: cleanName,
-        loading: false,
-        error: 'No active session thread selected.',
-        content: '',
-        size: 0,
-        uri: `artifact://${cleanName}`,
-      });
-      return;
-    }
-
-    try {
-      const url = `${API_BASE}/sessions/${encodeURIComponent(currentThread)}/artifacts/${encodeArtifactPath(cleanName)}`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        let detail = `HTTP ${res.status}`;
-        try {
-          const errJson = await res.json();
-          if (errJson?.detail) detail = errJson.detail;
-        } catch {
-          // Ignore non-JSON error body
-        }
-        throw new Error(detail);
-      }
-      const data = await res.json();
-      setPreviewArtifact({
-        name: data.name || cleanName,
-        loading: false,
-        error: null,
-        content: data.content ?? '',
-        size: data.size ?? (data.content ? data.content.length : 0),
-        uri: data.uri || `artifact://${cleanName}`,
-      });
-    } catch (err) {
-      setPreviewArtifact({
-        name: cleanName,
-        loading: false,
-        error: err.message || 'Failed to load artifact.',
-        content: '',
-        size: 0,
-        uri: `artifact://${cleanName}`,
-      });
-    }
+    setLocalSelectedArtifact(cleanName);
   };
 
-  // Trigger preview when user clicks an artifact chip from ThinkingBlock or Graph
+  // Fetch selected artifact asynchronously without synchronous setState inside useEffect
   useEffect(() => {
-    if (externalArtifactToPreview) {
-      openArtifactPreview(externalArtifactToPreview);
-      onClearExternalArtifact?.();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [externalArtifactToPreview]);
+    if (!selectedArtifactName || !currentThread) return undefined;
+    let cancelled = false;
+    const reqKey = artifactRequestKey;
+    const url = `${API_BASE}/sessions/${encodeURIComponent(currentThread)}/artifacts/${encodeArtifactPath(selectedArtifactName)}`;
 
-  // Synchronize native <dialog> modal state using showModal()
+    fetch(url)
+      .then(async (res) => {
+        if (!res.ok) {
+          let detail = `HTTP ${res.status}`;
+          try {
+            const errJson = await res.json();
+            if (errJson?.detail) detail = errJson.detail;
+          } catch {
+            // Ignore non-JSON error body
+          }
+          throw new Error(detail);
+        }
+        return res.json();
+      })
+      .then((data) => {
+        if (cancelled) return;
+        setLoadedArtifact({
+          key: reqKey,
+          name: data.name || selectedArtifactName,
+          error: null,
+          content: data.content ?? '',
+          size: data.size ?? (data.content ? data.content.length : 0),
+          uri: data.uri || `artifact://${selectedArtifactName}`,
+        });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setLoadedArtifact({
+          key: reqKey,
+          name: selectedArtifactName,
+          error: err.message || 'Failed to load artifact.',
+          content: '',
+          size: 0,
+          uri: `artifact://${selectedArtifactName}`,
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedArtifactName, currentThread, artifactRequestKey]);
+
+  // Synchronize native <dialog> modal state using showModal() (DOM-only side effect)
   useEffect(() => {
-    if (!isOpen) {
-      setPreviewArtifact(null);
-      return;
-    }
     const dialog = dialogRef.current;
     if (!dialog) return;
 
@@ -179,7 +203,7 @@ const TelemetryPanel = ({
     } else if (dialog.open) {
       dialog.close();
     }
-  }, [previewArtifact, isOpen]);
+  }, [previewArtifact]);
 
   // Light-dismiss fallback for browsers without native <dialog closedby="any">
   useEffect(() => {
@@ -214,7 +238,16 @@ const TelemetryPanel = ({
         dialogRef.current.close();
       }
     }
-    setPreviewArtifact(null);
+    setLocalSelectedArtifact(null);
+    setCopiedArtifact(false);
+    onClearExternalArtifact?.();
+  };
+
+  const handleClosePanel = () => {
+    setLocalSelectedArtifact(null);
+    setCopiedArtifact(false);
+    onClearExternalArtifact?.();
+    onClose?.();
   };
 
   const handleCopyArtifact = () => {
@@ -235,7 +268,7 @@ const TelemetryPanel = ({
       {/* Mobile/Tablet Backdrop when in overlay mode (<xl) */}
       <div
         className="absolute inset-0 bg-black/50 backdrop-blur-xs z-30 xl:hidden animate-in fade-in duration-150"
-        onClick={onClose}
+        onClick={handleClosePanel}
       />
 
       <aside
@@ -266,7 +299,7 @@ const TelemetryPanel = ({
             {onClose && (
               <button
                 type="button"
-                onClick={onClose}
+                onClick={handleClosePanel}
                 aria-label="Close telemetry panel"
                 className="p-1 text-zinc-400 hover:text-zinc-200 hover:bg-white/5 rounded-md transition-colors cursor-pointer"
                 title="Close telemetry panel"
@@ -567,7 +600,9 @@ const TelemetryPanel = ({
         data-testid="artifact-preview-modal"
         onClose={() => {
           if (dialogRef.current) dialogRef.current.returnValue = '';
-          setPreviewArtifact(null);
+          setLocalSelectedArtifact(null);
+          setCopiedArtifact(false);
+          onClearExternalArtifact?.();
         }}
         className="m-auto w-[min(780px,92vw)] max-h-[82vh] p-0 bg-[#14161d] text-zinc-200 border border-white/[0.12] rounded-2xl shadow-2xl shadow-black/90 overflow-hidden open:flex flex-col"
       >
