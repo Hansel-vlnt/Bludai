@@ -599,6 +599,113 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
             self.assertEqual(len(saved), 1)
             self.assertEqual(saved[0]["trace"]["lead_thoughts"][0]["content"], "Quick check")
 
+    def test_10_models_filtering_v2_role_migration_and_default_healing(self):
+        """Step 2: Filter non-chat models, migrate v1 roles, and self-heal retired ag/gemini-3.8-flash."""
+        from bludai.core import agent_manager as am_mod
+        from bludai.core import models_manager as mm_mod
+        from bludai.core import settings_manager as sm_mod
+
+        # 1. Non-chat filter rejects embedding/ASR/STT/TTS/translation/guard models without false positives
+        self.assertFalse(mm_mod.is_chat_model("nvidia/nvclip"))
+        self.assertFalse(mm_mod.is_chat_model("nvidia/parakeet-ctc-1.1b-asr"))
+        self.assertFalse(mm_mod.is_chat_model("nvidia/riva-translate-4b-instruct-v2"))
+        self.assertFalse(mm_mod.is_chat_model("nvidia/meta/llama-guard-4-12b"))
+        self.assertFalse(mm_mod.is_chat_model("openai/text-embedding-3-large"))
+        self.assertFalse(mm_mod.is_chat_model("nvidia/fastpitch-hifigan"))
+        self.assertFalse(mm_mod.is_chat_model("nvidia/tacotron2"))
+        self.assertTrue(mm_mod.is_chat_model("ag/gemini-4-hydrogen"))
+        self.assertTrue(mm_mod.is_chat_model("ag/gemini-4-hydrogen-high"))
+        self.assertTrue(mm_mod.is_chat_model("ag/claude-sonnet-5-5"))
+        self.assertTrue(mm_mod.is_chat_model("oc/mimo-v2.6-flash-free"))
+        self.assertTrue(mm_mod.is_chat_model("openrouter/eclipse-chat-7b"))
+
+        # 2. v1 role migration prunes Supervisor/Developer/Executor & dead ag/gemini-3.8-flash entries
+        roles_file = self.tmp / ".bludai_roles.json"
+        roles_file.write_text(
+            json.dumps(
+                {
+                    "Supervisor": "ag/gemini-4-hydrogen-high",
+                    "Developer": "ag/gemini-3.8-flash",
+                    "Executor": "ag/gemini-3.8-flash",
+                    "Researcher": "ag/gemini-3.8-flash",
+                    "CodeReviewer": "ag/claude-sonnet-5-5",
+                }
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch.object(mm_mod, "ROLES_FILE", str(roles_file)):
+            mm = mm_mod.ModelsManager()
+            roles = mm.get_all_roles()
+            self.assertNotIn("Supervisor", roles)
+            self.assertNotIn("Developer", roles)
+            self.assertNotIn("Executor", roles)
+            self.assertEqual(roles.get("LeadAgent"), "ag/gemini-4-hydrogen-high")
+            self.assertEqual(roles.get("CodeReviewer"), "ag/claude-sonnet-5-5")
+            self.assertNotIn("Researcher", roles)  # Retired ag/gemini-3.8-flash pruned
+            self.assertEqual(mm.get_model_for_role("Supervisor"), "ag/gemini-4-hydrogen-high")
+
+            # Live /v1/models fetch filters non-chat models and selects active preferred default
+            fake_payload = {
+                "data": [
+                    {"id": "nvidia/nvclip"},
+                    {"id": "nvidia/parakeet-ctc-1.1b-asr"},
+                    {"id": "nvidia/riva-translate-4b-instruct-v2"},
+                    {"id": "nvidia/meta/llama-guard-4-12b"},
+                    {"id": "ag/gemini-4-hydrogen"},
+                    {"id": "ag/gemini-4-hydrogen-high"},
+                    {"id": "ag/claude-sonnet-5-5"},
+                ]
+            }
+
+            class _FakeResp:
+                status = 200
+
+                def read(self):
+                    return json.dumps(fake_payload).encode("utf-8")
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            with mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
+                live_models = mm.get_available_models(force_refresh=True)
+                self.assertEqual(
+                    live_models,
+                    ["ag/gemini-4-hydrogen", "ag/gemini-4-hydrogen-high", "ag/claude-sonnet-5-5"],
+                )
+
+        # 3. SettingsManager self-heals retired default_model / subagent_model on load
+        settings_file = self.tmp / ".bludai_settings.json"
+        settings_file.write_text(
+            json.dumps({"default_model": "ag/gemini-3.8-flash", "subagent_model": "ag/gemini-3.8-flash"}),
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.object(sm_mod, "SETTINGS_FILE", str(settings_file)),
+            mock.patch.object(sm_mod, "ENV_FILE", str(self.tmp / ".env")),
+        ):
+            sm = sm_mod.SettingsManager()
+            self.assertEqual(sm.get_settings()["default_model"], mm_mod.DEFAULT_CHAT_MODEL)
+            self.assertEqual(sm.get_settings()["subagent_model"], "")
+
+        # 4. AgentManager clears retired ag/gemini-3.8-flash overrides while preserving valid custom models
+        agents_file = self.tmp / ".bludai_agents.json"
+        agents_file.write_text(
+            json.dumps(
+                [
+                    {"id": "researcher", "name": "Researcher", "model": "ag/gemini-3.8-flash", "tools": ["web_search"], "enabled": True},
+                    {"id": "coder", "name": "Coder", "model": "ag/claude-sonnet-5-5", "tools": ["read_file"], "enabled": True},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch.object(am_mod, "AGENTS_FILE", str(agents_file)):
+            am = am_mod.AgentManager()
+            self.assertEqual(am.get_agent("researcher")["model"], "")
+            self.assertEqual(am.get_agent("coder")["model"], "ag/claude-sonnet-5-5")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

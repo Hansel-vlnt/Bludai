@@ -140,7 +140,7 @@ def cmd_models(args, state_ctx):
             
         console.print("\n[bold cyan]=== Current Role Assignments ===[/]")
         roles = models_manager.get_all_roles()
-        core_roles = ["Supervisor", "Developer", "Executor", "Extractor"]
+        core_roles = ["LeadAgent", "Researcher", "CodebaseExplorer", "Coder", "CodeReviewer", "Verifier"]
         all_roles_to_display = set(core_roles + list(roles.keys()))
         
         for r in sorted(all_roles_to_display):

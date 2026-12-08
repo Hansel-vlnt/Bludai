@@ -48,3 +48,46 @@ Tracks applied fixes and verification results step by step based on [result.md](
 | Frontend Playwright E2E | `cd d:\Bludai\web-ui; node tests/e2e_phase4.mjs` | **PASS** — `6/6` scenarios passed, `0` page/console errors |
 | Backend unit/integration tests | `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v` | **PASS** — `Ran 41 tests in 6.740s — OK`, `0` FastAPI `DeprecationWarning`s |
 | Eval harness dry-run | `cd d:\Bludai\backend; .\.venv\Scripts\python.exe evals\run_research_evals.py --dry-run` | **PASS** — `15` prompts validated across `5` categories |
+
+---
+
+## Step 2 — Active Default Model, Non-Chat Filter, v2 Role Migration & Local Config Fixes
+
+**Date:** 2026-12-08
+**Status:** Complete, Verified & Pushed (`fix Live Service Startup`)
+
+### Fixes Applied
+
+1. **Replaced Retired Default Model (`ag/gemini-3.8-flash` -> `ag/gemini-4-hydrogen`) + Auto Self-Healing:**
+   - `backend/bludai/core/models_manager.py`: Added `DEFAULT_CHAT_MODEL = "ag/gemini-4-hydrogen"`, updated `PREFERRED_CHAT_MODELS` (`ag/gemini-4-hydrogen`, `ag/gemini-4-hydrogen-high`, `ag/gemini-4-hydrogen-low`, `ag/claude-sonnet-5-5`, `oc/mimo-v2.6-flash-free`, `ag/claude-sonnet-4-6`), added `is_deprecated_model()` (`ag/gemini-3.*`), and added live-model self-healing (`_heal_roles_against_live_models()`, `invalidate_cache()`, base-URL change invalidation).
+   - `backend/bludai/core/settings_manager.py`: Updated `DEFAULT_SETTINGS["default_model"]` to `"ag/gemini-4-hydrogen"` and self-healed retired `default_model` / `subagent_model` entries on load.
+   - `backend/bludai/core/llm_client.py`: Updated `DEFAULT_MODEL` fallback to `"ag/gemini-4-hydrogen"`.
+   - `backend/bludai/core/agent_manager.py`: Added `_heal_deprecated_models()` on load and v1->v2 migration so retired `ag/gemini-3.*` per-agent pins clear to `""` (inheriting active `subagent_model`/`default_model`) while preserving valid custom model overrides.
+   - `web-ui/src/components/SettingsModal.jsx` & `web-ui/tests/e2e_phase4.mjs`: Updated fallback/mock model identifiers to `ag/gemini-4-hydrogen` / `ag/gemini-4-hydrogen-low`.
+
+2. **Filtered Non-Chat Models from `GET /api/models` & `ModelsManager`:**
+   - `backend/bludai/core/models_manager.py`: Added `is_chat_model(model_id, item_meta)` filtering embeddings, ASR/STT, TTS, translation-only, guard/moderation, and image-gen models (`nvidia/nvclip`, `nvidia/parakeet-ctc-1.1b-asr`, `nvidia/riva-translate-4b-instruct-v2`, `nvidia/meta/llama-guard-4-12b`, `embed`, `fastpitch`, `tacotron2`, etc.) without false positives on chat models.
+   - `backend/bludai/api/server.py`: Added `-low` recognition to `/api/models` Fast/High tag classification.
+
+3. **Migrated & Pruned Stale v1 Role Keys (`Supervisor`, `Developer`, `Executor`):**
+   - `backend/bludai/core/models_manager.py`: Added `CANONICAL_V2_ROLES`, `LEGACY_V1_ROLE_MAP`, `normalize_role_name()`, and `_migrate_roles()` so legacy v1 role keys and dead `ag/gemini-3.*` entries are automatically migrated/pruned from `.bludai_roles.json` while legacy lookups (`Supervisor` -> `LeadAgent`, `Developer`/`Executor` -> `Coder`) remain compatible.
+   - `backend/bludai/commands.py`: Updated `/models` role display list to canonical v2 roles (`LeadAgent`, `Researcher`, `CodebaseExplorer`, `Coder`, `CodeReviewer`, `Verifier`).
+
+4. **Restored Local Config `execution_mode: "supervised"` & Hardened Test Determinism:**
+   - Updated local gitignored `backend/.bludai_settings.json` from `"execution_mode": "auto"` to `"supervised"`, and verified self-healing cleared stale local `.bludai_roles.json` (`{}`) and `.bludai_agents.json` (`ag/gemini-3.8-flash` -> `""`).
+   - `backend/tests/test_backend_hardening.py`: Explicitly mocked `execution_mode="auto"` in `test_01_tool_output_truncation` so the test passes deterministically under default `"supervised"` settings.
+   - `backend/tests/test_phase3_server.py`: Added `test_10_models_filtering_v2_role_migration_and_default_healing` covering non-chat filtering, v1 role migration, live `/v1/models` filtering, and stale-model self-healing across `SettingsManager`, `ModelsManager`, and `AgentManager`.
+
+5. **`.gitignore` Check:**
+   - Confirmed modified local runtime files (`backend/.bludai_settings.json`, `backend/.bludai_roles.json`, `backend/.bludai_agents.json`, `backend/.env`) remain ignored and absent from `git status`.
+
+### Verification Results
+
+| Check | Command | Result |
+| :--- | :--- | :--- |
+| Backend unit/integration tests | `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v` | **PASS** — `Ran 42 tests in 10.713s — OK` |
+| Local config self-heal check | Verified `settings_manager`, `models_manager`, `agent_manager` load | **PASS** — `execution_mode: supervised`, `roles: {}`, all stale `ag/gemini-3.8-flash` agent pins cleared to `""` |
+| Frontend lint | `cd d:\Bludai\web-ui; npm run lint` | **PASS** — `Found 0 warnings and 0 errors.` (`31` files) |
+| Frontend build | `cd d:\Bludai\web-ui; npm run build` | **PASS** — `vite v8.4.1`, `0` warnings, built in `1.06s` |
+| Frontend unit tests | `cd d:\Bludai\web-ui; node --test tests/thinkingParser.test.mjs` | **PASS** — `9/9` passed |
+| Frontend Playwright E2E | `cd d:\Bludai\web-ui; node tests/e2e_phase4.mjs` | **PASS** — `6/6` scenarios passed, `0` page/console errors |

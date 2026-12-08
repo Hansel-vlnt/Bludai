@@ -15,11 +15,16 @@ class TestBackendHardening(unittest.TestCase):
 
     def test_01_tool_output_truncation(self):
         """Verify that shell and file tools truncate massive payloads."""
+        from unittest import mock
         from bludai.tools.shell_tools import run_terminal_command
         
-        # Test command generating massive text
+        # Test command generating massive text (independent of local execution_mode setting)
         cmd = "python -c \"print('A' * 20000)\""
-        result = run_terminal_command.invoke({"command": cmd})
+        with mock.patch(
+            "bludai.core.settings_manager.settings_manager.get_settings",
+            return_value={"execution_mode": "auto"},
+        ):
+            result = run_terminal_command.invoke({"command": cmd})
         
         self.assertLess(len(result), 4000, "Shell output was not truncated below safe bounds!")
         self.assertIn("truncated", result.lower(), "Missing truncation notice in output!")

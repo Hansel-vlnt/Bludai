@@ -9,7 +9,7 @@ ENV_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "nine_router_base_url": "http://localhost:20128/v1",
-    "default_model": "ag/gemini-3.8-flash",
+    "default_model": "ag/gemini-4-hydrogen",
     "subagent_model": "",
     "default_temperature": 0.5,
     "max_tokens": 4096,
@@ -58,6 +58,7 @@ class SettingsManager:
         settings = dict(DEFAULT_SETTINGS)
 
         # Load from .bludai_settings.json if available (UI & model preferences only)
+        healed = False
         if os.path.exists(SETTINGS_FILE):
             try:
                 with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
@@ -70,6 +71,19 @@ class SettingsManager:
                     settings.update(saved)
             except Exception as e:
                 print(f"[SettingsManager] Failed to load settings from {SETTINGS_FILE}: {e}")
+
+            from bludai.core.models_manager import DEFAULT_CHAT_MODEL, is_deprecated_model
+
+            if is_deprecated_model(settings.get("default_model")):
+                settings["default_model"] = DEFAULT_CHAT_MODEL
+                healed = True
+            if is_deprecated_model(settings.get("subagent_model")):
+                settings["subagent_model"] = ""
+                healed = True
+
+        if healed:
+            self.settings = settings
+            self.save_settings()
 
         return settings
 

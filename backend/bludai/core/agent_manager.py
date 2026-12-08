@@ -136,7 +136,7 @@ class AgentManager:
         }
         for agent in migrated_defaults:
             inherited_model = legacy_model_map.get(agent["id"], "")
-            if inherited_model:
+            if inherited_model and not self._is_stale_default_model(inherited_model):
                 agent["model"] = inherited_model
 
         custom_agents = [
@@ -144,6 +144,20 @@ class AgentManager:
             if isinstance(a, dict) and a.get("id") not in LEGACY_V1_DEFAULT_IDS
         ]
         return migrated_defaults + custom_agents
+
+    @staticmethod
+    def _is_stale_default_model(model_id: Any) -> bool:
+        from bludai.core.models_manager import is_deprecated_model
+        return is_deprecated_model(model_id)
+
+    def _heal_deprecated_models(self, agents_list: List[Dict[str, Any]]) -> bool:
+        """Clear retired shipped default models (e.g. ag/gemini-3.8-flash) so agents inherit active defaults."""
+        changed = False
+        for agent in agents_list:
+            if isinstance(agent, dict) and self._is_stale_default_model(agent.get("model")):
+                agent["model"] = ""
+                changed = True
+        return changed
 
     def _load_agents(self) -> List[Dict[str, Any]]:
         if os.path.exists(AGENTS_FILE):
@@ -153,8 +167,11 @@ class AgentManager:
                     if isinstance(saved, list) and len(saved) > 0:
                         migrated = self._migrate_v1_agents(saved)
                         if migrated is not None:
+                            self._heal_deprecated_models(migrated)
                             self._save_agents(migrated)
                             return migrated
+                        if self._heal_deprecated_models(saved):
+                            self._save_agents(saved)
                         return saved
             except Exception as e:
                 print(f"[AgentManager] Failed to load {AGENTS_FILE}: {e}")

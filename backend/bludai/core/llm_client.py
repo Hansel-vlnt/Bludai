@@ -15,7 +15,7 @@ from bludai.core.settings_manager import settings_manager
 from bludai.core.models_manager import models_manager
 
 DEFAULT_9ROUTER_URL = "http://localhost:20128/v1"
-DEFAULT_MODEL = os.environ.get("BLUDAI_MODEL", "ag/gemini-3.8-flash")
+DEFAULT_MODEL = os.environ.get("BLUDAI_MODEL", "ag/gemini-4-hydrogen")
 
 def check_9router_status(url: str = None) -> bool:
     """Checks if the 9Router proxy is up and responding, using dynamic settings and auth if available."""

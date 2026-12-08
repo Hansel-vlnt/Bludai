@@ -23,8 +23,8 @@ let currentSettings = {
   nine_router_api_key: 'sk-...9999',
   tavily_api_key: 'tvl...1234',
   brave_api_key: '',
-  default_model: 'ag/gemini-3.8-flash',
-  subagent_model: 'ag/gemini-3.8-flash',
+  default_model: 'ag/gemini-4-hydrogen',
+  subagent_model: 'ag/gemini-4-hydrogen-low',
   default_temperature: 0.5,
   max_tokens: 4096,
   system_instructions: 'Be concise.',
@@ -51,7 +51,7 @@ const sampleTrace = {
     {
       subagent_id: 'sub_1',
       role: 'CodebaseExplorer',
-      model: 'ag/gemini-3.8-flash',
+      model: 'ag/gemini-4-hydrogen-low',
       objective: 'Locate auth middleware and route guards',
       status: 'completed',
       budget: 8,
@@ -68,7 +68,7 @@ const sampleTrace = {
     {
       subagent_id: 'sub_2',
       role: 'Researcher',
-      model: 'ag/gemini-3.8-flash',
+      model: 'ag/gemini-4-hydrogen-low',
       objective: 'Verify RFC 9700 security recommendations',
       status: 'completed',
       budget: 6,
@@ -141,17 +141,18 @@ function createMockBackend() {
     if (url.pathname === '/api/models') {
       return json({
         data: [
-          { id: 'ag/gemini-3.8-flash', name: 'gemini-3.8-flash', provider: 'ag', tag: 'Fast', is_default: true },
-          { id: 'ag/gemini-3.8-pro', name: 'gemini-3.8-pro', provider: 'ag', tag: 'High', is_default: false },
+          { id: 'ag/gemini-4-hydrogen', name: 'gemini-4-hydrogen', provider: 'ag', tag: 'Fast', is_default: true },
+          { id: 'ag/gemini-4-hydrogen-high', name: 'gemini-4-hydrogen-high', provider: 'ag', tag: 'High', is_default: false },
+          { id: 'ag/gemini-4-hydrogen-low', name: 'gemini-4-hydrogen-low', provider: 'ag', tag: 'Fast', is_default: false },
         ],
-        active_model: 'ag/gemini-3.8-flash',
+        active_model: 'ag/gemini-4-hydrogen',
         roles: {},
-        total: 2,
+        total: 3,
       });
     }
     if (url.pathname === '/api/roles') {
       if (req.method === 'POST') return json({ status: 'success' });
-      return json({ Researcher: 'ag/gemini-3.8-flash', CodebaseExplorer: 'ag/gemini-3.8-flash' });
+      return json({ Researcher: 'ag/gemini-4-hydrogen-low', CodebaseExplorer: 'ag/gemini-4-hydrogen-low' });
     }
     if (url.pathname === '/api/agents' && req.method === 'GET') {
       return json({
@@ -292,7 +293,7 @@ function createMockBackend() {
             role: 'CodebaseExplorer',
             objective: 'Locate auth middleware and route guards',
             budget: 8,
-            model: 'ag/gemini-3.8-flash',
+            model: 'ag/gemini-4-hydrogen-low',
           })
         );
         res.write(
@@ -303,7 +304,7 @@ function createMockBackend() {
             role: 'Researcher',
             objective: 'Verify RFC 9700 security recommendations',
             budget: 6,
-            model: 'ag/gemini-3.8-flash',
+            model: 'ag/gemini-4-hydrogen-low',
           })
         );
         res.write(sse({ type: 'subagent_thought', event: 'subagent_thought', subagent_id: 'sub_1', role: 'CodebaseExplorer', delta: 'Scanning server.py...' }));
@@ -544,7 +545,7 @@ async function main() {
     await page.click('[data-testid="send-button"]');
     await page.waitForSelector('text=Hello from direct fast-path!');
     assert.equal(await page.locator('[data-testid="thinking-block"]').count(), 0, 'Direct fast-path must NOT render ThinkingBlock');
-    assert.equal(recorded.streamRequests[0].lead_model, 'ag/gemini-3.8-flash', 'Stream request must send lead_model');
+    assert.equal(recorded.streamRequests[0].lead_model, 'ag/gemini-4-hydrogen', 'Stream request must send lead_model');
     console.log('PASS [1/6]: Direct fast-path renders without fake ThinkingBlock and sends lead_model');
 
     // --- Scenario 2: Parallel multi-subagent stream + Constellation Graph + Telemetry + Artifact Preview ---

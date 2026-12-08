@@ -1110,7 +1110,7 @@ def get_models(refresh: bool = False):
         low_mid = mid.lower()
         if any(w in low_mid for w in ["pro", "opus", "high", "ultra", "thinking"]):
             tag = "High"
-        elif any(w in low_mid for w in ["flash", "mini", "lightning", "light", "small"]):
+        elif any(w in low_mid for w in ["flash", "mini", "lightning", "light", "small", "-low"]):
             tag = "Fast"
 
         formatted.append(

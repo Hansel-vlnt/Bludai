@@ -58,7 +58,7 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
   const [showBraveKey, setShowBraveKey] = useState(false);
 
   const [baseUrl, setBaseUrl] = useState('http://localhost:20128/v1');
-  const [defaultModel, setDefaultModel] = useState('ag/gemini-3.8-flash');
+  const [defaultModel, setDefaultModel] = useState('ag/gemini-4-hydrogen');
   const [subagentModel, setSubagentModel] = useState('');
   const [defaultTemperature, setDefaultTemperature] = useState(0.5);
   const [maxTokens, setMaxTokens] = useState(4096);
@@ -789,7 +789,7 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
                       type="text"
                       value={defaultModel}
                       onChange={(e) => setDefaultModel(e.target.value)}
-                      placeholder="e.g. ag/gemini-3.8-flash"
+                      placeholder="e.g. ag/gemini-4-hydrogen"
                       className="w-full bg-[#14161d] border border-white/[0.08] text-zinc-200 px-3 py-2 rounded-lg outline-none focus:border-white/30 text-xs font-mono"
                     />
                   )}
