@@ -18,12 +18,15 @@ const recorded = {
 // Controllable gates for pausing chunked SSE streams mid-flight
 let releaseParallelStream = null;
 let parallelStreamStarted = null;
+let routerOnline = true;
+let errorStreamAttempts = 0;
 let currentSettings = {
   nine_router_base_url: 'http://localhost:20128/v1',
   nine_router_api_key: 'sk-...9999',
   tavily_api_key: 'tvl...1234',
   brave_api_key: '',
-  default_model: 'ag/gemini-4-hydrogen',
+  // Intentionally differs from SettingsModal initial useState('ag/gemini-4-hydrogen') to guard TS-11
+  default_model: 'ag/gemini-4-hydrogen-high',
   subagent_model: 'ag/gemini-4-hydrogen-low',
   default_temperature: 0.5,
   max_tokens: 4096,
@@ -136,18 +139,25 @@ function createMockBackend() {
       const body = await readJsonBody(req);
       recorded.settingsSaves.push(body);
       currentSettings = { ...currentSettings, ...body };
+      if (body.nine_router_base_url !== undefined) {
+        routerOnline = !String(body.nine_router_base_url).includes('29999');
+      }
       return json({ status: 'success', settings: currentSettings });
     }
     if (url.pathname === '/api/models') {
+      const models = routerOnline
+        ? [
+            { id: 'ag/gemini-4-hydrogen', name: 'gemini-4-hydrogen', provider: 'ag', tag: 'Fast', is_default: currentSettings.default_model === 'ag/gemini-4-hydrogen' },
+            { id: 'ag/gemini-4-hydrogen-high', name: 'gemini-4-hydrogen-high', provider: 'ag', tag: 'High', is_default: currentSettings.default_model === 'ag/gemini-4-hydrogen-high' },
+            { id: 'ag/gemini-4-hydrogen-low', name: 'gemini-4-hydrogen-low', provider: 'ag', tag: 'Fast', is_default: currentSettings.default_model === 'ag/gemini-4-hydrogen-low' },
+          ]
+        : [];
       return json({
-        data: [
-          { id: 'ag/gemini-4-hydrogen', name: 'gemini-4-hydrogen', provider: 'ag', tag: 'Fast', is_default: true },
-          { id: 'ag/gemini-4-hydrogen-high', name: 'gemini-4-hydrogen-high', provider: 'ag', tag: 'High', is_default: false },
-          { id: 'ag/gemini-4-hydrogen-low', name: 'gemini-4-hydrogen-low', provider: 'ag', tag: 'Fast', is_default: false },
-        ],
-        active_model: 'ag/gemini-4-hydrogen',
+        data: models,
+        active_model: currentSettings.default_model,
         roles: {},
-        total: 3,
+        total: models.length,
+        router_online: routerOnline,
       });
     }
     if (url.pathname === '/api/roles') {
@@ -167,11 +177,11 @@ function createMockBackend() {
     if (url.pathname === '/api/tools') {
       return json({
         data: [
-          { id: 'list_dir', name: 'list_dir', category: 'filesystem', description: 'List directory' },
-          { id: 'grep_search', name: 'grep_search', category: 'code', description: 'Grep search' },
-          { id: 'read_file', name: 'read_file', category: 'filesystem', description: 'Read file' },
-          { id: 'web_fetch', name: 'web_fetch', category: 'network', description: 'Fetch web page' },
-          { id: 'write_artifact', name: 'write_artifact', category: 'artifact', description: 'Write artifact' },
+          { id: 'list_dir', name: 'List Directory', category: 'filesystem', description: 'List directory' },
+          { id: 'grep_search', name: 'Grep Code Search', category: 'code', description: 'Grep search' },
+          { id: 'read_file', name: 'Read File', category: 'filesystem', description: 'Read file' },
+          { id: 'web_fetch', name: 'Web Fetch', category: 'network', description: 'Fetch web page' },
+          { id: 'write_artifact', name: 'Write Artifact', category: 'artifact', description: 'Write artifact' },
         ],
       });
     }
@@ -492,6 +502,32 @@ function createMockBackend() {
         return;
       }
 
+      // Scenario 7: Offline / upstream SSE error + Retry recovery
+      if (msg.includes('trigger router error')) {
+        errorStreamAttempts += 1;
+        if (errorStreamAttempts === 1) {
+          res.write(sse({ type: 'error', error: 'Connection refused (offline gateway)', retryable: true }));
+          res.end();
+          return;
+        }
+        res.write(sse({ type: 'content', delta: 'Recovered after retry!' }));
+        res.write(
+          sse({
+            type: 'done',
+            reply: 'Recovered after retry!',
+            trace: null,
+            thinking: '',
+            duration: 0.3,
+            tokens: { input: 10, output: 6, total: 16 },
+            plan: [],
+            artifacts: [],
+            sources: [],
+          })
+        );
+        res.end();
+        return;
+      }
+
       res.write(sse({ type: 'done', reply: 'OK', trace: null, thinking: '', duration: 0.1, tokens: { input: 5, output: 2, total: 7 } }));
       res.end();
       return;
@@ -527,6 +563,7 @@ async function main() {
   let browser;
   const pageErrors = [];
   const consoleErrors = [];
+  let allowExpectedStreamErrorLog = false;
 
   try {
     await waitForHttp(`http://127.0.0.1:${WEB_PORT}/`);
@@ -535,7 +572,11 @@ async function main() {
 
     page.on('pageerror', (err) => pageErrors.push(err.message));
     page.on('console', (msg) => {
-      if (msg.type() === 'error') consoleErrors.push(msg.text());
+      if (msg.type() === 'error') {
+        const txt = msg.text();
+        if (allowExpectedStreamErrorLog && txt.includes('Streaming request failed:')) return;
+        consoleErrors.push(txt);
+      }
     });
 
     await page.goto(`http://127.0.0.1:${WEB_PORT}/`, { waitUntil: 'networkidle' });
@@ -545,8 +586,9 @@ async function main() {
     await page.click('[data-testid="send-button"]');
     await page.waitForSelector('text=Hello from direct fast-path!');
     assert.equal(await page.locator('[data-testid="thinking-block"]').count(), 0, 'Direct fast-path must NOT render ThinkingBlock');
-    assert.equal(recorded.streamRequests[0].lead_model, 'ag/gemini-4-hydrogen', 'Stream request must send lead_model');
-    console.log('PASS [1/6]: Direct fast-path renders without fake ThinkingBlock and sends lead_model');
+    assert.equal(recorded.streamRequests[0].lead_model, 'ag/gemini-4-hydrogen-high', 'Stream request must send active lead_model');
+    assert.ok((await page.locator('[data-testid="router-status-badge"]').textContent()).includes('3 Models'), 'Online router badge must show live model count');
+    console.log('PASS [1/7]: Direct fast-path renders without fake ThinkingBlock and sends lead_model');
 
     // --- Scenario 2: Parallel multi-subagent stream + Constellation Graph + Telemetry + Artifact Preview ---
     const startedPromise = new Promise((resolve) => {
@@ -619,7 +661,7 @@ async function main() {
     await page.waitForSelector('[data-testid="artifact-preview-content"]', { state: 'detached' });
     // Close TelemetryPanel
     await page.keyboard.press('Control+b');
-    console.log('PASS [2/6]: Parallel lanes, Constellation Graph live nodes/popover, collapsed ThinkingBlock, Telemetry & Artifact Preview modal');
+    console.log('PASS [2/7]: Parallel lanes, Constellation Graph live nodes/popover, collapsed ThinkingBlock, Telemetry & Artifact Preview modal');
 
     // --- Scenario 3: Reload session restores ThinkingBlock from /history & filters system role ---
     await page.goto(`http://127.0.0.1:${WEB_PORT}/?thread=hist_thread_1`, { waitUntil: 'networkidle' });
@@ -631,7 +673,7 @@ async function main() {
     const histBlock = page.locator('[data-testid="thinking-block"]').first();
     await histBlock.waitFor();
     assert.equal(await histBlock.locator('button[aria-expanded]').first().getAttribute('aria-expanded'), 'false');
-    console.log('PASS [3/6]: Session reload restores ThinkingBlock from /history, preserves code <think>, avoids <pre>-in-<p>, and filters system bubbles');
+    console.log('PASS [3/7]: Session reload restores ThinkingBlock from /history, preserves code <think>, avoids <pre>-in-<p>, and filters system bubbles');
 
     // --- Scenario 4: Settings v2 fields + masked secret preservation + show_thinking = false ---
     await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
@@ -660,7 +702,7 @@ async function main() {
     assert.equal(savedPayload.tavily_api_key, undefined, 'Untouched masked tavily_api_key must NOT be sent');
     // ThinkingBlock must now be hidden
     assert.equal(await page.locator('[data-testid="thinking-block"]').count(), 0, 'ThinkingBlock must hide when show_thinking=false');
-    console.log('PASS [4/6]: Settings v2 fields, masked secret preservation, and show_thinking=false hides ThinkingBlock');
+    console.log('PASS [4/7]: Settings v2 fields, masked secret preservation, and show_thinking=false hides ThinkingBlock');
 
     // --- Scenario 5: Stop button aborts stream, sends POST /api/chat/stop, and hides ThinkingIndicator when show_thinking=false ---
     await page.fill('textarea', 'Start long running task');
@@ -682,7 +724,7 @@ async function main() {
     await page.waitForSelector('[data-testid="send-button"]');
     assert.equal(await page.locator('textarea').isDisabled(), false, 'New Orchestration must unlock textarea immediately');
     assert.equal(await page.locator('text=Execution stopped by user.').count(), 0, 'Aborted prior run must not bleed into new chat');
-    console.log('PASS [5/6]: Stop button and New Orchestration abort cleanly, post /api/chat/stop, unlock textarea, and hide ThinkingIndicator');
+    console.log('PASS [5/7]: Stop button and New Orchestration abort cleanly, post /api/chat/stop, unlock textarea, and hide ThinkingIndicator');
 
     // --- Scenario 6: Interrupt approval [2] Yes, don't ask again sends always_allow + scope ---
     await page.fill('textarea', 'Please run pytest now');
@@ -700,17 +742,51 @@ async function main() {
       { approved: true, always_allow: true, scope: 'terminal' }
     );
 
-    // Bonus: Check Edit Roster modal has v2 tools
+    // Bonus: Check Edit Roster modal shows both display title and raw v2 tool IDs
     await page.getByRole('button', { name: /Edit Roster/i }).click();
     await page.waitForSelector('text=New Specialist');
     await page.click('button:has-text("New Specialist")');
     const modalContent = await page.locator('body').textContent();
-    assert.ok(modalContent.includes('grep_search') && modalContent.includes('list_dir'), 'Workplace modal must expose v2 tools');
-    console.log('PASS [6/6]: [2] Yes, dont ask again sends always_allow+scope to /api/chat/resume, and Workplace Modal uses v2 tools');
+    assert.ok(
+      modalContent.includes('Grep Code Search') && modalContent.includes('grep_search') && modalContent.includes('list_dir'),
+      'Workplace modal must expose both display titles and v2 tool IDs'
+    );
+    await page.click('button:has-text("Cancel")');
+    await page.keyboard.press('Escape');
+    await page.locator('button[aria-label="Close"], button:has(svg.lucide-x)').first().click().catch(() => {});
+    console.log('PASS [6/7]: [2] Yes, dont ask again sends always_allow+scope to /api/chat/resume, and Workplace Modal exposes v2 tools');
+
+    // --- Scenario 7: Offline Router Badge & SSE Error Retry Recovery (TS-14) ---
+    // Point settings to unreachable port -> top-bar badge must switch to Offline
+    await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
+    await page.waitForSelector('[data-testid="settings-modal"]');
+    await page.getByRole('button', { name: /Connectivity & Search/i }).click();
+    const baseUrlInput = page.locator('[data-testid="settings-modal"] input[placeholder="http://localhost:20128/v1"]');
+    await baseUrlInput.fill('http://127.0.0.1:29999/v1');
+    await page.click('[data-testid="settings-save-button"]');
+    await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached', timeout: 5000 });
+
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="router-status-badge"]')?.textContent?.includes('Offline'),
+      { timeout: 5000 }
+    );
+
+    // Send prompt -> SSE error event must render Retry button, clicking Retry recovers cleanly
+    allowExpectedStreamErrorLog = true;
+    await page.fill('textarea', 'Please trigger router error');
+    await page.click('[data-testid="send-button"]');
+    await page.waitForSelector('[data-testid="stream-error-banner"]');
+    await page.waitForSelector('[data-testid="retry-button"]');
+    allowExpectedStreamErrorLog = false;
+
+    await page.click('[data-testid="retry-button"]');
+    await page.waitForSelector('text=Recovered after retry!');
+    assert.equal(await page.locator('[data-testid="stream-error-banner"]').count(), 0, 'Error banner must clear after successful retry');
+    console.log('PASS [7/7]: Offline router badge switches to Offline immediately and SSE error renders clickable Retry button');
 
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
-    console.log('ALL 6 PHASE 4 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!');
+    console.log('ALL 7 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!');
   } finally {
     if (browser) await browser.close();
     if (typeof backend.closeAllConnections === 'function') {

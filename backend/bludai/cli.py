@@ -133,6 +133,33 @@ def print_banner(is_connected: bool, skills_count: int, workspace_path: str):
     console.print("[bold cyan]====================================================[/]\n")
 
 
+def _create_prompt_reader(history_file: str) -> Callable[[str], str]:
+    """Return a prompt reader using prompt_toolkit when a real TTY console exists, else input()."""
+    session = None
+    if sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            session = PromptSession(history=FileHistory(history_file))
+        except Exception:
+            session = None
+
+    def _read(prompt_text: str) -> str:
+        nonlocal session
+        if session is not None:
+            try:
+                return session.prompt(
+                    [("class:prompt", prompt_text), ("class:arrow", " ❯ ")],
+                    style=prompt_style,
+                )
+            except (KeyboardInterrupt, EOFError):
+                raise
+            except Exception:
+                # Windows non-console shells can raise NoConsoleScreenBufferError on prompt()
+                session = None
+        return input(f"{prompt_text} > ")
+
+    return _read
+
+
 def run_cli():
     # 1. Check dependencies and setup skills
     from bludai.core.skills_manager import skills_manager
@@ -152,9 +179,9 @@ def run_cli():
     if not is_connected:
         console.print("[bold yellow]Warning:[/] Could not connect to local 9Router proxy. Please start 9Router with '9router start' before running queries.")
 
-    # Setup prompt history file
+    # Setup prompt reader (gracefully falls back to input() in piped / non-Win32-console shells)
     history_file = os.path.expanduser("~/.bludai_history")
-    session = PromptSession(history=FileHistory(history_file))
+    read_prompt = _create_prompt_reader(history_file)
 
     # Lazy load the LangGraph app if needed
     app = None
@@ -162,10 +189,7 @@ def run_cli():
     while True:
         try:
             prompt_text = f"bludai ({state_ctx.mode})"
-            text = session.prompt(
-                [("class:prompt", prompt_text), ("class:arrow", " ❯ ")],
-                style=prompt_style,
-            )
+            text = read_prompt(prompt_text)
             text = text.strip()
             if not text:
                 continue

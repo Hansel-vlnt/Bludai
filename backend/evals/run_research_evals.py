@@ -187,7 +187,12 @@ def _parse_judge_json(raw_text: str) -> Dict[str, Any]:
     }
 
 
-def _evaluate_single_case(case: Dict[str, Any], workspace_path: str, judge_model: Optional[str] = None) -> Dict[str, Any]:
+def _evaluate_single_case(
+    case: Dict[str, Any],
+    workspace_path: str,
+    judge_model: Optional[str] = None,
+    lead_model: Optional[str] = None,
+) -> Dict[str, Any]:
     from langchain_core.messages import HumanMessage, SystemMessage
     from langgraph.checkpoint.memory import MemorySaver
     from langgraph.store.memory import InMemoryStore
@@ -207,13 +212,17 @@ def _evaluate_single_case(case: Dict[str, Any], workspace_path: str, judge_model
     error_text = None
 
     try:
+        graph_inputs: Dict[str, Any] = {
+            "messages": [HumanMessage(content=case["prompt"])],
+            "project_path": workspace_path,
+            "project_name": os.path.basename(workspace_path) or workspace_path,
+            "verify_citations": case.get("verify_citations", True),
+        }
+        if lead_model:
+            graph_inputs["lead_model"] = lead_model
+
         for mode, payload in compiled.stream(
-            {
-                "messages": [HumanMessage(content=case["prompt"])],
-                "project_path": workspace_path,
-                "project_name": os.path.basename(workspace_path) or workspace_path,
-                "verify_citations": case.get("verify_citations", True),
-            },
+            graph_inputs,
             config=config,
             stream_mode=["updates", "custom"],
         ):
@@ -277,6 +286,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Validate prompt suite without calling live LLMs.")
     parser.add_argument("--category", type=str, default=None, help="Filter to one eval category.")
     parser.add_argument("--limit", type=int, default=None, help="Limit number of eval cases executed.")
+    parser.add_argument("--lead-model", type=str, default=None, help="Optional override model ID for the Lead Agent.")
     parser.add_argument("--judge-model", type=str, default=None, help="Optional override model ID for LLM-as-Judge.")
     parser.add_argument("--output", type=str, default=str(BACKEND_ROOT / "eval_results.json"), help="Output JSON path.")
     args = parser.parse_args(argv)
@@ -291,7 +301,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         categories = {}
         for c in cases:
             categories[c["category"]] = categories.get(c["category"], 0) + 1
-        print(json.dumps({"dry_run": True, "total_prompts": len(cases), "categories": categories}, indent=2))
+        dry_payload: Dict[str, Any] = {"dry_run": True, "total_prompts": len(cases), "categories": categories}
+        if args.lead_model:
+            dry_payload["lead_model"] = args.lead_model
+        if args.judge_model:
+            dry_payload["judge_model"] = args.judge_model
+        print(json.dumps(dry_payload, indent=2))
         return 0
 
     from bludai.core.llm_client import check_9router_status
@@ -303,7 +318,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     results = []
     for case in cases:
         print(f"[Eval] Running {case['id']} ({case['category']})...")
-        res = _evaluate_single_case(case, workspace_path=workspace_path, judge_model=args.judge_model)
+        res = _evaluate_single_case(
+            case,
+            workspace_path=workspace_path,
+            judge_model=args.judge_model,
+            lead_model=args.lead_model,
+        )
         results.append(res)
         print(
             f"       done in {res['duration_s']}s | subagents={res['subagents_count']} "
@@ -312,6 +332,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     summary = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "lead_model": args.lead_model,
+        "judge_model": args.judge_model,
         "total_cases": len(results),
         "effort_scaling_pass": sum(1 for r in results if r["effort_scaling_match"]),
         "errors": sum(1 for r in results if r["error"]),

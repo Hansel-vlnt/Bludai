@@ -137,3 +137,70 @@ Tracks applied fixes and verification results step by step based on [result.md](
 | Frontend build | `cd d:\Bludai\web-ui; npm run build` | **PASS** — `vite v8.4.1`, `0` warnings, built in `591ms` |
 | Frontend unit tests | `cd d:\Bludai\web-ui; node --test tests/thinkingParser.test.mjs` | **PASS** — `9/9` passed (`71ms`) |
 | Frontend Playwright E2E | `cd d:\Bludai\web-ui; node tests/e2e_phase4.mjs` | **PASS** — `6/6` scenarios passed, `0` page/console errors |
+
+
+---
+
+## Step 4 — Offline Router Badge & Cache Invalidation, `SettingsModal` Crash Regression, Windows CLI Non-Console Fallback, Eval `--lead-model` & Roster Tool IDs
+
+**Date:** 2026-12-08
+**Status:** Complete, Verified & Pushed (`fix Live Safety, Security, Settings, CLI & Roster`)
+
+### Fixes Applied
+
+1. **Offline Router Cache Invalidation & Honest `router_online` Reporting (`TS-14`):**
+   - `backend/bludai/core/models_manager.py`: Cleared stale `_cached_models` and `_cache_timestamp` whenever a live `/models` fetch fails or returns empty models, and returned `[]` during negative-cache backoff instead of serving stale cached models.
+   - `backend/bludai/api/server.py`: Called `models_manager.invalidate_cache()` inside `POST /api/settings` so router URL/key updates immediately bust cached models; updated `GET /api/models` to return `"router_online": bool(model_ids)` and stopped fabricating a fake `[active_default]` entry in `data` when the gateway is offline (preserving `active_model` separately).
+   - `web-ui/src/App.jsx`: Updated `fetchModels()` to check `res.ok`, honor `data.router_online`, and clear `availableModels` to `[]` when unreachable; called `fetchModels(true)` on `SettingsModal` save; changed the top-bar router status badge from `hidden 2xl:flex` to `hidden md:flex` (`data-testid="router-status-badge"`) so `Offline` / model count status is visible on standard desktop viewports; added `data-testid="stream-error-banner"` and `data-testid="retry-button"` on the SSE error recovery banner.
+   - `web-ui/src/components/SettingsModal.jsx`: Honored `router_online === false` by clearing `modelsList` to `[]` (falling back to the text model input cleanly), refreshed models with `?refresh=true` on successful `Test Connection`, and cleared stale `modelsList` on connection error.
+
+2. **`SettingsModal` React Aria Item-ID Crash Regression Verification (`TS-11`):**
+   - Verified the fixed sentinel `DEFAULT_ROLE_KEY = "__default__"` and keyed saved fallbacks (`key="saved:..."`) across all `SettingsModal` dropdowns under a mismatched `default_model` (`ag/gemini-4-hydrogen-high` vs initial `useState('ag/gemini-4-hydrogen')`) with zero React Aria runtime errors in Chromium E2E.
+
+3. **Windows Non-Console CLI Fallback (`TS-15`):**
+   - `backend/bludai/cli.py`: Added `_create_prompt_reader(history_file)` so `PromptSession` is only instantiated when `stdin`/`stdout` are interactive TTYs and wraps both creation and `session.prompt()` in exception handling, falling back cleanly to `input()` instead of crashing with `NoConsoleScreenBufferError` in piped or non-Win32-console shells.
+
+4. **Eval Harness `--lead-model` CLI Flag:**
+   - `backend/evals/run_research_evals.py`: Added `--lead-model` CLI option forwarded into `_evaluate_single_case()` (`graph_inputs["lead_model"]`), `--dry-run` JSON output, and saved eval summary metadata.
+
+5. **Roster Editor Dual Display Title & Raw Tool ID (`TS-16`):**
+   - `web-ui/src/components/AgentWorkplaceModal.jsx`: Displayed canonical tool `id` in monospace alongside display `name` when they differ (e.g., `Grep Code Search` + `grep_search`).
+
+6. **Live-Model Self-Healing for `.bludai_agents.json` (Prioritized Fix Audit Closure):**
+   - `backend/bludai/core/agent_manager.py` & `backend/bludai/core/models_manager.py`: Added `AgentManager.heal_models_against_live_models(available)` invoked by `ModelsManager.get_available_models()` whenever live `/v1/models` resolves so stale per-agent model overrides absent from live `/v1/models` automatically clear to `""` while preserving valid live pins.
+
+7. **Regression Tests & `.gitignore` Check:**
+   - `backend/tests/test_phase3_server.py`: Added `test_12_step4_offline_cache_invalidation_cli_fallback_and_eval_lead_model` (including live-model `.bludai_agents.json` self-healing verification).
+   - `web-ui/tests/e2e_phase4.mjs`: Expanded suite to `7/7` scenarios covering mismatched `default_model` in `SettingsModal` (`TS-11`), live `Offline` router badge update + SSE error clickable `Retry` recovery (`TS-14`), and Roster modal display-title + tool-ID rendering (`TS-16`).
+   - Verified `.gitignore` excludes `backend/.env`, `backend/.bludai_settings.json`, `backend/.bludai_roles.json`, `backend/.bludai_agents.json`, `backend/eval_results.json`, and `web-ui/dist/` with zero secret or runtime artifacts in `git status`.
+
+### Verification Results
+
+| Check | Command | Result |
+| :--- | :--- | :--- |
+| Backend unit/integration tests | `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v` | **PASS** — `Ran 44 tests in 14.782s — OK` |
+| CLI non-console smoke test | `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; "/exit" \| .\.venv\Scripts\python.exe -m bludai.cli cli` | **PASS** — exited cleanly (`code 0`), fallback prompt used without `NoConsoleScreenBufferError` |
+| Eval harness `--lead-model` dry-run | `cd d:\Bludai\backend; .\.venv\Scripts\python.exe evals\run_research_evals.py --dry-run --lead-model ag/gemini-4-hydrogen-high` | **PASS** — exited `0`, `15` prompts validated with `lead_model` metadata |
+| Frontend lint | `cd d:\Bludai\web-ui; npm run lint` | **PASS** — `Found 0 warnings and 0 errors.` (`31` files, `106ms`) |
+| Frontend build | `cd d:\Bludai\web-ui; npm run build` | **PASS** — `vite v8.4.1`, `0` warnings, built in `577ms` |
+| Frontend unit tests | `cd d:\Bludai\web-ui; node --test tests/thinkingParser.test.mjs` | **PASS** — `9/9` passed (`70ms`) |
+| Frontend Playwright E2E | `cd d:\Bludai\web-ui; node tests/e2e_phase4.mjs` | **PASS** — `7/7` scenarios passed, `0` page/console errors |
+
+---
+
+## Prioritized Fix Recommendations Audit (`result.md`)
+
+All `10/10` items from [result.md](result.md#L117-L130) were re-audited against the codebase:
+
+| Priority | File / Symbol | Status | Resolved In |
+| :--- | :--- | :--- | :--- |
+| **P0 (Blocker)** | `SettingsModal.jsx` (`SelectItem` dynamic `id` crash) | **DONE & VERIFIED** (`DEFAULT_ROLE_KEY="__default__"`, keyed saved fallbacks, tested with mismatched `default_model` in `e2e_phase4.mjs`) | Step 3 + Step 4 |
+| **P0 (Blocker)** | `settings_manager.py`, `llm_client.py`, `models_manager.py`, `agent_manager.py` (dead `ag/gemini-3.8-flash` defaults + live self-heal) | **DONE & VERIFIED** (`ag/gemini-4-hydrogen` defaults, live `/v1/models` self-heal for both `.bludai_roles.json` and `.bludai_agents.json`) | Step 2 + Step 4 |
+| **P0 (Blocker)** | `worker.py` (`_resolve_subagent_model`) + `SettingsModal` role sync | **DONE & VERIFIED** (explicit role override -> agent override -> `subagent_model` -> default; `dirtyRoles` sync + `/api/roles` clear) | Step 3 |
+| **P1** | `llm_client.py`, `supervisor.py`, `server.py` (timeouts, retry cap, SSE error + UI `Retry`) | **DONE & VERIFIED** (`timeout=60s`, `max_retries=1`, `model_error` -> SSE `error` `retryable: true` -> clickable `Retry` button) | Step 3 + Step 4 |
+| **P1** | `App.jsx` (`handleNewChat`, `loadSession` UI lockup) | **DONE & VERIFIED** (`cancelActiveStream()` aborts fetch, posts `/api/chat/stop`, clears timers, unlocks `textarea`) | Step 3 |
+| **P1** | `App.jsx` (`ReactMarkdown` `<pre>` inside `<p>`) | **DONE & VERIFIED** (shared `MARKDOWN_COMPONENTS` separating `pre` and `code`, `0` console errors, `.markdown-body p pre` count `0`) | Step 3 |
+| **P1** | `models_manager.py`, `server.py`, `App.jsx` (offline cache invalidation, `Offline` badge, non-chat filter) | **DONE & VERIFIED** (`POST /api/settings` invalidates cache, unreachable `/models` clears cache & reports `router_online: false`, UI shows `Offline`, non-chat models filtered) | Step 2 + Step 4 |
+| **P2** | `server.py` (`expand_file_mentions` -> `collected_sources`) | **DONE & VERIFIED** (`_prepare_chat_inputs()` registers resolved `@filepath` mentions in `collected_sources`) | Step 3 |
+| **P2** | `cli.py` (Windows non-console fallback) + `evals/run_research_evals.py` (`--lead-model`) | **DONE & VERIFIED** (`_create_prompt_reader()` falls back cleanly to `input()`; `--lead-model` forwarded to graph state & dry-run) | Step 4 |
+| **P3** | `web-ui` (`oxlint`, `vite.config.js`), `server.py` (`lifespan`) | **DONE & VERIFIED** (`0` `oxlint` warnings, `import.meta.dirname`, Rolldown chunks + `React.lazy`, FastAPI `lifespan`) | Step 1 |

@@ -946,6 +946,7 @@ def update_settings(req: SettingsRequest):
         data.pop(secret_field, None)
 
     updated = settings_manager.update_settings(data)
+    models_manager.invalidate_cache()
     return {"status": "success", "settings": _attach_masked_secrets(updated)}
 
 
@@ -1110,10 +1111,8 @@ def shutdown():
 def get_models(refresh: bool = False):
     """Returns available models from 9Router or configured OpenAI proxy with formatted metadata."""
     model_ids = models_manager.get_available_models(force_refresh=refresh)
+    router_online = len(model_ids) > 0
     active_default = models_manager.get_best_default_model()
-
-    if not model_ids and active_default:
-        model_ids = [active_default]
 
     formatted = []
     for mid in model_ids:
@@ -1143,6 +1142,7 @@ def get_models(refresh: bool = False):
         "active_model": active_default,
         "roles": models_manager.get_all_roles(),
         "total": len(formatted),
+        "router_online": router_online,
     }
 
 

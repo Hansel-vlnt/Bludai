@@ -820,6 +820,167 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
                 self.client.post("/api/roles", json={"role": "Researcher", "model_name": "__default__"})
                 self.assertEqual(self.client.get("/api/roles").json(), {"Researcher": ""})
 
+    def test_12_step4_offline_cache_invalidation_cli_fallback_and_eval_lead_model(self):
+        """Step 4: POST /api/settings invalidates model cache, offline router reports router_online=False, CLI falls back without Win32 console, evals accept --lead-model."""
+        import io
+        from bludai.api import server as srv
+        from bludai.core import models_manager as mm_mod
+        from bludai.core import settings_manager as sm_mod
+
+        settings_file = self.tmp / ".step4_settings.json"
+        env_file = self.tmp / ".step4.env"
+        roles_file = self.tmp / ".step4_roles.json"
+
+        class _FakeHTTPResp:
+            status = 200
+
+            def __init__(self, payload: dict):
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        # 1. Offline router cache invalidation & honest router_online=False
+        with (
+            mock.patch.object(sm_mod, "SETTINGS_FILE", str(settings_file)),
+            mock.patch.object(sm_mod, "ENV_FILE", str(env_file)),
+            mock.patch.object(mm_mod, "ROLES_FILE", str(roles_file)),
+        ):
+            tmp_sm = sm_mod.SettingsManager()
+            tmp_mm = mm_mod.ModelsManager()
+            with (
+                mock.patch.object(srv, "settings_manager", tmp_sm),
+                mock.patch.object(sm_mod, "settings_manager", tmp_sm),
+                mock.patch.object(srv, "models_manager", tmp_mm),
+                mock.patch.object(mm_mod, "models_manager", tmp_mm),
+            ):
+                with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResp({"data": [{"id": "ag/gemini-4-hydrogen"}]})):
+                    r_on = self.client.get("/api/models?refresh=true")
+                    self.assertEqual(r_on.status_code, 200)
+                    body_on = r_on.json()
+                    self.assertTrue(body_on["router_online"])
+                    self.assertEqual(body_on["total"], 1)
+                    self.assertEqual(len(tmp_mm._cached_models), 1)
+
+                # Updating router URL via POST /api/settings must invalidate cached models immediately
+                r_set = self.client.post("/api/settings", json={"nine_router_base_url": "http://127.0.0.1:29999/v1"})
+                self.assertEqual(r_set.status_code, 200)
+                self.assertEqual(tmp_mm._cached_models, [])
+
+                # Unreachable gateway must return empty data + router_online=False (no fake model count)
+                with mock.patch("urllib.request.urlopen", side_effect=ConnectionRefusedError("refused")):
+                    r_off = self.client.get("/api/models")
+                    self.assertEqual(r_off.status_code, 200)
+                    body_off = r_off.json()
+                    self.assertFalse(body_off["router_online"])
+                    self.assertEqual(body_off["total"], 0)
+                    self.assertEqual(body_off["data"], [])
+                    self.assertEqual(body_off["active_model"], "ag/gemini-4-hydrogen")
+
+                # Re-populating cache then force-refreshing while offline must clear stale cache
+                tmp_mm._cached_models = ["ag/gemini-4-hydrogen"]
+                tmp_mm._cache_timestamp = 1e18
+                with mock.patch("urllib.request.urlopen", side_effect=ConnectionRefusedError("refused")):
+                    self.assertEqual(tmp_mm.get_available_models(force_refresh=True), [])
+                    self.assertEqual(tmp_mm._cached_models, [])
+
+                # Stale .bludai_agents.json model pins absent from live /v1/models self-heal to ""
+                from bludai.core import agent_manager as am_mod
+
+                step4_agents_file = self.tmp / ".step4_agents.json"
+                step4_agents_file.write_text(
+                    json.dumps(
+                        [
+                            {"id": "researcher", "name": "Researcher", "model": "retired/missing-model", "tools": ["web_search"], "enabled": True},
+                            {"id": "coder", "name": "Coder", "model": "ag/gemini-4-hydrogen", "tools": ["read_file"], "enabled": True},
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(am_mod, "AGENTS_FILE", str(step4_agents_file)):
+                    tmp_am = am_mod.AgentManager()
+                    with (
+                        mock.patch.object(am_mod, "agent_manager", tmp_am),
+                        mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResp({"data": [{"id": "ag/gemini-4-hydrogen"}]})),
+                    ):
+                        tmp_mm.get_available_models(force_refresh=True)
+                    self.assertEqual(tmp_am.get_agent("researcher")["model"], "")
+                    self.assertEqual(tmp_am.get_agent("coder")["model"], "ag/gemini-4-hydrogen")
+
+        # 2. CLI _create_prompt_reader gracefully falls back to input() without Win32 console
+        from bludai import cli as cli_mod
+
+        class _NoConsoleErr(Exception):
+            pass
+
+        with (
+            mock.patch.object(cli_mod, "PromptSession", side_effect=_NoConsoleErr("No Windows console found")),
+            mock.patch("builtins.input", return_value="/exit") as mock_in,
+        ):
+            reader = cli_mod._create_prompt_reader(str(self.tmp / ".cli_hist"))
+            self.assertEqual(reader("bludai (orchestrator)"), "/exit")
+            mock_in.assert_called_once()
+
+        class _BrokenPromptSession:
+            def prompt(self, *args, **kwargs):
+                raise _NoConsoleErr("NoConsoleScreenBufferError")
+
+        fake_tty = mock.MagicMock()
+        fake_tty.isatty.return_value = True
+        with (
+            mock.patch.object(cli_mod.sys, "stdin", fake_tty),
+            mock.patch.object(cli_mod.sys, "stdout", fake_tty),
+            mock.patch.object(cli_mod, "PromptSession", return_value=_BrokenPromptSession()),
+            mock.patch("builtins.input", return_value="/help") as mock_in2,
+        ):
+            reader2 = cli_mod._create_prompt_reader(str(self.tmp / ".cli_hist2"))
+            self.assertEqual(reader2("bludai (orchestrator)"), "/help")
+            mock_in2.assert_called_once()
+
+        # 3. Eval harness accepts --lead-model in CLI and forwards lead_model into graph inputs
+        import importlib.util
+
+        eval_path = Path(__file__).resolve().parents[1] / "evals" / "run_research_evals.py"
+        spec = importlib.util.spec_from_file_location("run_research_evals_test", eval_path)
+        eval_mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(eval_mod)
+
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = eval_mod.main(
+                ["--dry-run", "--category", "direct_fast_path", "--limit", "1", "--lead-model", "ag/gemini-4-hydrogen-high"]
+            )
+        self.assertEqual(rc, 0)
+        dry_out = json.loads(buf.getvalue())
+        self.assertEqual(dry_out["total_prompts"], 1)
+        self.assertEqual(dry_out["lead_model"], "ag/gemini-4-hydrogen-high")
+
+        seen_inputs = {}
+
+        class _FakeGraph:
+            def stream(self, inputs, config=None, stream_mode=None):
+                seen_inputs.update(inputs)
+                yield ("updates", {"lead_agent": {"final_draft": "ok"}})
+
+        with (
+            mock.patch("bludai.core.graph.build_graph", return_value=_FakeGraph()),
+            mock.patch("bludai.core.llm_client.get_llm_client", side_effect=RuntimeError("skip judge")),
+        ):
+            res = eval_mod._evaluate_single_case(
+                eval_mod.EVAL_PROMPTS[0],
+                workspace_path=str(self.ws),
+                lead_model="ag/gemini-4-hydrogen-high",
+            )
+            self.assertEqual(seen_inputs.get("lead_model"), "ag/gemini-4-hydrogen-high")
+            self.assertEqual(res["reply_preview"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

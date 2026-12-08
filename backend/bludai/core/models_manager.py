@@ -225,7 +225,7 @@ class ModelsManager:
             if self._cached_models and (now - self._cache_timestamp < self.cache_ttl):
                 return list(self._cached_models)
             if self._failure_timestamp and (now - self._failure_timestamp < self.failure_ttl):
-                return list(self._cached_models)
+                return []
 
         url = f"{base_url}/models"
         api_key = settings_manager.get_api_key()
@@ -275,14 +275,20 @@ class ModelsManager:
                         self._cache_timestamp = now
                         self._failure_timestamp = 0.0
                         self._heal_roles_against_live_models(models)
+                        try:
+                            from bludai.core.agent_manager import agent_manager
+
+                            agent_manager.heal_models_against_live_models(models)
+                        except Exception:
+                            pass
                         return list(models)
         except Exception as e:
-            self._failure_timestamp = now
-            if self._cached_models:
-                return list(self._cached_models)
             print(f"[ModelsManager] Could not fetch models from {url}: {e}")
 
-        return list(self._cached_models)
+        self._cached_models = []
+        self._cache_timestamp = 0.0
+        self._failure_timestamp = now
+        return []
 
     def get_best_default_model(self) -> str:
         """

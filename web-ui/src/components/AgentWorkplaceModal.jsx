@@ -508,6 +508,9 @@ function AgentEditorForm({ initialData, availableTools, models, onSave, onCancel
                   <div className="flex-1 text-left min-w-0 pr-3">
                     <div className="flex items-center flex-wrap gap-1.5 mb-1.5">
                       <span className="text-xs font-semibold text-zinc-200">{t.name}</span>
+                      {t.id && t.id !== t.name && (
+                        <span className="text-[10px] font-mono text-zinc-500">{t.id}</span>
+                      )}
                       <span className="text-[9px] px-1.5 py-0.5 rounded font-mono uppercase tracking-wide border border-white/[0.08] text-zinc-400 bg-white/5 shrink-0">
                         {t.category}
                       </span>

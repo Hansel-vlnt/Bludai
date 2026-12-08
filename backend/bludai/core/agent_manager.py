@@ -159,6 +159,23 @@ class AgentManager:
                 changed = True
         return changed
 
+    def heal_models_against_live_models(self, available: List[str]) -> bool:
+        """Clear stale per-agent model overrides absent from live /v1/models."""
+        if not available:
+            return False
+        avail_set = set(available)
+        changed = False
+        for agent in self._agents:
+            if not isinstance(agent, dict):
+                continue
+            model_val = (agent.get("model") or "").strip()
+            if model_val and (model_val not in avail_set or self._is_stale_default_model(model_val)):
+                agent["model"] = ""
+                changed = True
+        if changed:
+            self._save_agents(self._agents)
+        return changed
+
     def _load_agents(self) -> List[Dict[str, Any]]:
         if os.path.exists(AGENTS_FILE):
             try:

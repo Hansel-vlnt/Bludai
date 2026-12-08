@@ -281,18 +281,29 @@ function App() {
     setIsRefreshingModels(true);
     try {
       const res = await fetch(`${API_BASE}/models${force ? '?refresh=true' : ''}`);
+      if (!res.ok) {
+        throw new Error(`Models HTTP ${res.status}`);
+      }
       const data = await res.json();
-      if (data && data.data && data.data.length > 0) {
-        setAvailableModels(data.data);
+      const models = Array.isArray(data?.data) ? data.data : [];
+      const isOnline = data?.router_online !== undefined ? Boolean(data.router_online) : models.length > 0;
+      if (isOnline && models.length > 0) {
+        setAvailableModels(models);
         setSelectedModel((prev) => {
-          if (prev && data.data.find((m) => m.id === prev)) {
+          if (prev && models.find((m) => m.id === prev)) {
             return prev;
           }
-          return data.active_model || data.data[0].id;
+          return data.active_model || models[0].id;
         });
+      } else {
+        setAvailableModels([]);
+        if (data?.active_model) {
+          setSelectedModel((prev) => prev || data.active_model);
+        }
       }
     } catch (err) {
       console.error('Failed to fetch models', err);
+      setAvailableModels([]);
     } finally {
       setIsRefreshingModels(false);
     }
@@ -1163,7 +1174,7 @@ function App() {
               if (updated.show_thinking !== undefined) {
                 setShowThinking(Boolean(updated.show_thinking));
               }
-              fetchModels();
+              fetchModels(true);
             }}
           />
         </Suspense>
@@ -1343,7 +1354,8 @@ function App() {
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <div
-              className="hidden 2xl:flex items-center gap-1.5 text-xs font-medium text-zinc-400 bg-white/[0.04] px-2 py-1.5 border border-white/[0.08] rounded-lg shrink-0 cursor-default"
+              data-testid="router-status-badge"
+              className="hidden md:flex items-center gap-1.5 text-xs font-medium text-zinc-400 bg-white/[0.04] px-2 py-1.5 border border-white/[0.08] rounded-lg shrink-0 cursor-default"
               title={
                 availableModels.length > 0
                   ? `${availableModels.length} models loaded via 9Router proxy`
@@ -1653,7 +1665,10 @@ function App() {
 
             {/* Error Banner when stream connection fails */}
             {streamError && (
-              <div className="mx-6 mb-2 p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs flex items-center justify-between gap-3 animate-in fade-in">
+              <div
+                data-testid="stream-error-banner"
+                className="mx-6 mb-2 p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs flex items-center justify-between gap-3 animate-in fade-in"
+              >
                 <div className="flex items-center gap-2 min-w-0">
                   <AlertCircle size={15} className="text-rose-400 shrink-0" aria-hidden="true" />
                   <span className="truncate">Stream failed: {streamError.message}</span>
@@ -1661,6 +1676,7 @@ function App() {
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
+                    data-testid="retry-button"
                     onClick={() => handleRetry(streamError.prompt)}
                     disabled={isTyping}
                     className="flex items-center gap-1.5 px-3 py-1 rounded-md bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/30 font-medium transition-colors cursor-pointer disabled:opacity-50 text-[11px]"

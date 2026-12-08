@@ -93,22 +93,23 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
     return () => window.removeEventListener('keydown', handleKey);
   }, [onClose]);
 
-  const fetchModelsAndRoles = async () => {
+  const fetchModelsAndRoles = async (force = false) => {
     try {
       const [modelsRes, rolesRes] = await Promise.all([
-        fetch(`${API_BASE}/models`),
+        fetch(`${API_BASE}/models${force ? '?refresh=true' : ''}`),
         fetch(`${API_BASE}/roles`),
       ]);
       const modelsData = await modelsRes.json();
-      if (modelsData && modelsData.data) {
-        setModelsList(modelsData.data);
-      }
+      const models = Array.isArray(modelsData?.data) ? modelsData.data : [];
+      const isOnline = modelsData?.router_online !== undefined ? Boolean(modelsData.router_online) : models.length > 0;
+      setModelsList(isOnline ? models : []);
       const rolesData = await rolesRes.json();
       if (rolesData) {
         setRoleAssignments(rolesData);
       }
     } catch (err) {
       console.error('Failed to fetch models/roles in settings', err);
+      setModelsList([]);
     }
   };
 
@@ -156,14 +157,17 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
       .then(async ([modelsRes, rolesRes]) => {
         const [modelsData, rolesData] = await Promise.all([modelsRes.json(), rolesRes.json()]);
         if (cancelled) return;
-        if (modelsData && modelsData.data) {
-          setModelsList(modelsData.data);
-        }
+        const models = Array.isArray(modelsData?.data) ? modelsData.data : [];
+        const isOnline = modelsData?.router_online !== undefined ? Boolean(modelsData.router_online) : models.length > 0;
+        setModelsList(isOnline ? models : []);
         if (rolesData) {
           setRoleAssignments(rolesData);
         }
       })
-      .catch((err) => console.error('Failed to fetch models/roles in settings', err));
+      .catch((err) => {
+        console.error('Failed to fetch models/roles in settings', err);
+        if (!cancelled) setModelsList([]);
+      });
 
     return () => {
       cancelled = true;
@@ -186,7 +190,9 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
       const data = await res.json();
       setTestResult(data);
       if (data.status === 'success') {
-        fetchModelsAndRoles();
+        fetchModelsAndRoles(true);
+      } else {
+        setModelsList([]);
       }
     } catch {
       setTestResult({ status: 'error', message: 'Backend unreachable or request timed out.' });
