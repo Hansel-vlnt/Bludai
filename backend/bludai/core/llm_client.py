@@ -16,6 +16,8 @@ from bludai.core.models_manager import models_manager
 
 DEFAULT_9ROUTER_URL = "http://localhost:20128/v1"
 DEFAULT_MODEL = os.environ.get("BLUDAI_MODEL", "ag/gemini-4-hydrogen")
+DEFAULT_LLM_TIMEOUT = float(os.environ.get("BLUDAI_LLM_TIMEOUT", "60"))
+DEFAULT_LLM_MAX_RETRIES = int(os.environ.get("BLUDAI_LLM_MAX_RETRIES", "1"))
 
 def check_9router_status(url: str = None) -> bool:
     """Checks if the 9Router proxy is up and responding, using dynamic settings and auth if available."""
@@ -63,6 +65,8 @@ def get_llm_client(role: str = None, model_id: str = None, temperature: Optional
         "openai_api_key": api_key,
         "openai_api_base": base_url,
         "max_tokens": max_tokens,
+        "timeout": DEFAULT_LLM_TIMEOUT,
+        "max_retries": DEFAULT_LLM_MAX_RETRIES,
     }
     if temperature is not None:
         kwargs["temperature"] = temperature

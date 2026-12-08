@@ -51,19 +51,35 @@ class VectorStoreManager:
     def __init__(self, persist_dir: str = VECTOR_DB_DIR):
         self.persist_dir = persist_dir
         os.makedirs(self.persist_dir, exist_ok=True)
+        self._client = None
+        self._embed_fn = None
+        self._memory_coll = None
+        self._memory_count_cache: Optional[int] = None
 
-        # Initialize embedded persistent Chroma client
-        self.client = chromadb.PersistentClient(path=self.persist_dir)
+    @property
+    def client(self):
+        if self._client is None:
+            self._client = chromadb.PersistentClient(path=self.persist_dir)
+        return self._client
 
-        # Use fast, local, offline-capable MiniLM embeddings
-        self.embed_fn = embedding_functions.DefaultEmbeddingFunction()
+    @property
+    def embed_fn(self):
+        if self._embed_fn is None:
+            self._embed_fn = embedding_functions.DefaultEmbeddingFunction()
+        return self._embed_fn
 
-        # Semantic memory collection for cross-session facts and rules
-        self.memory_coll = self.client.get_or_create_collection(
-            name="bludai_semantic_memory",
-            embedding_function=self.embed_fn,
-            metadata={"hnsw:space": "cosine"},
-        )
+    @property
+    def memory_coll(self):
+        if self._memory_coll is None:
+            self._memory_coll = self.client.get_or_create_collection(
+                name="bludai_semantic_memory",
+                embedding_function=self.embed_fn,
+                metadata={"hnsw:space": "cosine"},
+            )
+        return self._memory_coll
+
+    def _has_persisted_store(self) -> bool:
+        return os.path.exists(os.path.join(self.persist_dir, "chroma.sqlite3"))
 
     def _resolve_workspace_root(self, root_dir: Optional[str] = None) -> str:
         if root_dir:
@@ -273,16 +289,23 @@ class VectorStoreManager:
                 "timestamp": datetime.datetime.now().isoformat()
             }]
         )
+        self._memory_count_cache = None
         return mem_id
 
     def search_memory(self, query: str, n_results: int = 3) -> List[str]:
         """Queries semantic memory and returns matching facts/preferences."""
-        if self.memory_coll.count() == 0:
+        if self._memory_coll is None and not self._has_persisted_store():
+            return []
+
+        if self._memory_count_cache is None:
+            self._memory_count_cache = self.memory_coll.count()
+        count = self._memory_count_cache
+        if count == 0:
             return []
 
         results = self.memory_coll.query(
             query_texts=[query],
-            n_results=min(n_results, self.memory_coll.count())
+            n_results=min(n_results, count)
         )
 
         if results and "documents" in results and results["documents"]:

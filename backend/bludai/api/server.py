@@ -594,7 +594,7 @@ def _prepare_chat_inputs(
     req: ChatRequest,
     active_path: str,
 ) -> Tuple[Dict[str, Any], str, List[str]]:
-    expanded_msg, _attached, warnings = expand_file_mentions(req.message, active_path)
+    expanded_msg, attached_paths, warnings = expand_file_mentions(req.message, active_path)
     lead_model = (req.lead_model or req.basic_model or "").strip() or None
     verify_citations = req.verify_citations
     if verify_citations is None:
@@ -613,6 +613,11 @@ def _prepare_chat_inputs(
         "project_name": os.path.basename(active_path) or active_path,
         "project_rules": workspace_manager.scan_project_rules(active_path),
     }
+    if attached_paths:
+        inputs["collected_sources"] = [
+            {"type": "file", "ref": rel_path, "title": os.path.basename(rel_path) or rel_path}
+            for rel_path in attached_paths
+        ]
     return inputs, expanded_msg, warnings
 
 
@@ -723,6 +728,16 @@ def _stream_graph_events(
                     if not isinstance(payload, dict):
                         continue
                     ev_name = str(payload.get("event") or "")
+                    if ev_name == "model_error":
+                        yield _sse_line(
+                            {
+                                "type": "error",
+                                "error": str(payload.get("error") or "Model execution error"),
+                                "retryable": bool(payload.get("retryable", True)),
+                            }
+                        )
+                        return
+
                     trace_builder.on_custom_event(payload)
 
                     # Forward canonical custom event directly
@@ -1177,25 +1192,35 @@ def get_available_tools():
 @app.get("/api/roles")
 def get_roles():
     agents = agent_manager.get_all_agents()
-    default_model = models_manager.get_best_default_model()
     current_saved_roles = models_manager.get_all_roles()
 
     result = {}
     for a in agents:
         a_name = a.get("name")
-        a_model = a.get("model") or current_saved_roles.get(a_name) or default_model
-        result[a_name] = a_model
+        if not a_name:
+            continue
+        explicit_model = (current_saved_roles.get(a_name) or a.get("model") or "").strip()
+        result[a_name] = explicit_model
     return result
 
 
 @app.post("/api/roles")
 def set_role_model(req: RoleAssignmentRequest):
-    models_manager.set_model_for_role(req.role, req.model_name)
+    clean_model = (req.model_name or "").strip()
+    if not clean_model or clean_model == "__default__":
+        models_manager.clear_model_for_role(req.role)
+        matched = agent_manager.get_agent_by_name(req.role)
+        if matched:
+            agent_manager.update_agent(matched["id"], {"model": ""})
+        recompile_graph()
+        return {"status": "success", "role": req.role, "model": ""}
+
+    models_manager.set_model_for_role(req.role, clean_model)
     matched = agent_manager.get_agent_by_name(req.role)
     if matched:
-        agent_manager.update_agent(matched["id"], {"model": req.model_name})
+        agent_manager.update_agent(matched["id"], {"model": clean_model})
     recompile_graph()
-    return {"status": "success", "role": req.role, "model": req.model_name}
+    return {"status": "success", "role": req.role, "model": clean_model}
 
 
 # ---------------------------------------------------------------------------

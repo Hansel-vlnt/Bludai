@@ -186,10 +186,27 @@ class ModelsManager:
     def set_model_for_role(self, role: str, model_name: str):
         """Assigns a model to a canonical role (mapping legacy v1 role names to v2)."""
         norm_role = normalize_role_name(role)
+        clean_model = (model_name or "").strip()
         if role in LEGACY_V1_ROLE_MAP and role in self.roles:
             self.roles.pop(role, None)
-        self.roles[norm_role] = model_name
+        if not clean_model or clean_model == "__default__":
+            if norm_role in self.roles:
+                self.roles.pop(norm_role, None)
+            self._save_roles()
+            return
+        self.roles[norm_role] = clean_model
         self._save_roles()
+
+    def clear_model_for_role(self, role: str):
+        """Clears any explicit role model override so the role inherits subagent/default model."""
+        norm_role = normalize_role_name(role)
+        changed = False
+        for key in {role, norm_role}:
+            if key in self.roles:
+                self.roles.pop(key, None)
+                changed = True
+        if changed:
+            self._save_roles()
 
     def get_all_roles(self) -> Dict[str, str]:
         return dict(self.roles)

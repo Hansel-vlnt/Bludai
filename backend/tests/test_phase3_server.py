@@ -706,6 +706,120 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
             self.assertEqual(am.get_agent("researcher")["model"], "")
             self.assertEqual(am.get_agent("coder")["model"], "ag/claude-sonnet-5-5")
 
+    def test_11_step3_timeout_precedence_mentions_sources_and_lazy_vector_store(self):
+        """Step 3: LLM timeout/retries, subagent precedence, role sync, @filepath sources, lazy ChromaDB, SSE model_error."""
+        from bludai.api import server as srv
+        from bludai.core import llm_client as lc_mod
+        from bludai.core import vector_store as vs_mod
+        from bludai.nodes import worker as wk_mod
+
+        # 1. get_llm_client passes explicit timeout & max_retries
+        captured_kwargs = {}
+
+        def fake_chat_openai(**kwargs):
+            captured_kwargs.update(kwargs)
+            return mock.MagicMock()
+
+        with mock.patch.object(lc_mod, "ChatOpenAI", side_effect=fake_chat_openai):
+            lc_mod.get_llm_client(role="LeadAgent", model_id="ag/gemini-4-hydrogen")
+        self.assertGreater(captured_kwargs["timeout"], 0)
+        self.assertLessEqual(captured_kwargs["max_retries"], 2)
+
+        # 2. _resolve_subagent_model precedence: explicit role -> agent["model"] -> subagent_model -> best_default
+        with (
+            mock.patch.object(wk_mod.models_manager, "roles", {"Researcher": "ag/claude-sonnet-5-5"}),
+            mock.patch.object(wk_mod.settings_manager, "get_settings", return_value={"subagent_model": "ag/gemini-4-hydrogen-low"}),
+            mock.patch.object(wk_mod.models_manager, "get_best_default_model", return_value="ag/gemini-4-hydrogen"),
+        ):
+            self.assertEqual(
+                wk_mod._resolve_subagent_model({"name": "Researcher", "model": "ag/gemini-4-hydrogen-high"}),
+                "ag/claude-sonnet-5-5",
+            )
+            self.assertEqual(
+                wk_mod._resolve_subagent_model({"name": "Coder", "model": "ag/gemini-4-hydrogen-high"}),
+                "ag/gemini-4-hydrogen-high",
+            )
+            self.assertEqual(
+                wk_mod._resolve_subagent_model({"name": "Coder", "model": "ag/gemini-3.8-flash"}),
+                "ag/gemini-4-hydrogen-low",
+            )
+            self.assertEqual(
+                wk_mod._resolve_subagent_model({"name": "Coder", "model": ""}),
+                "ag/gemini-4-hydrogen-low",
+            )
+
+        # 3. _prepare_chat_inputs registers expanded @filepath attachments in collected_sources
+        (self.ws / "sample.py").write_text("def answer():\n    return 42\n", encoding="utf-8")
+        req = srv.ChatRequest(thread_id="t_mentions", message="Check @sample.py please")
+        inputs, expanded, warnings = srv._prepare_chat_inputs(req, str(self.ws))
+        self.assertEqual(warnings, [])
+        self.assertIn("return 42", expanded)
+        self.assertEqual(
+            inputs.get("collected_sources"),
+            [{"type": "file", "ref": "sample.py", "title": "sample.py"}],
+        )
+
+        # 4. VectorStoreManager skips ChromaDB init on empty persist_dir
+        empty_vec_dir = self.tmp / "empty_vectors"
+        vm = vs_mod.VectorStoreManager(persist_dir=str(empty_vec_dir))
+        self.assertEqual(vm.search_memory("hello world query"), [])
+        self.assertIsNone(vm._client)
+
+        # 5. Fatal model error in supervisor_node surfaces as SSE error event on /api/chat/stream
+        compiled = self._compile_graph()
+
+        class _FailingLLM:
+            def bind_tools(self, tools):
+                return self
+
+            def invoke(self, messages):
+                raise RuntimeError("Upstream 503 Service Unavailable")
+
+        with (
+            mock.patch("bludai.core.graph.app", compiled),
+            mock.patch("bludai.api.server.get_checkpointer", return_value=self.checkpointer),
+            mock.patch("bludai.api.server.session_manager", self.session_mgr),
+            mock.patch("bludai.nodes.supervisor.get_llm_client", return_value=_FailingLLM()),
+            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
+        ):
+            r = self.client.post(
+                "/api/chat/stream",
+                json={"thread_id": "p3_err", "message": "Trigger error", "project_path": str(self.ws), "verify_citations": False},
+            )
+            self.assertEqual(r.status_code, 200)
+            events = _parse_sse_events(r.text)
+            err_events = [e for e in events if e.get("type") == "error"]
+            self.assertEqual(len(err_events), 1)
+            self.assertIn("503", err_events[0]["error"])
+            self.assertTrue(err_events[0].get("retryable"))
+
+        # 6. GET /api/roles returns "" for unpinned agents and POST /api/roles clears on "" / "__default__"
+        from bludai.core import agent_manager as am_mod
+        from bludai.core import models_manager as mm_mod
+
+        agents_file = self.tmp / ".roles_agents.json"
+        roles_file = self.tmp / ".roles_map.json"
+        agents_file.write_text(
+            json.dumps([{"id": "researcher", "name": "Researcher", "model": "", "tools": ["web_search"], "enabled": True}]),
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.object(am_mod, "AGENTS_FILE", str(agents_file)),
+            mock.patch.object(mm_mod, "ROLES_FILE", str(roles_file)),
+        ):
+            tmp_am = am_mod.AgentManager()
+            tmp_mm = mm_mod.ModelsManager()
+            with (
+                mock.patch.object(srv, "agent_manager", tmp_am),
+                mock.patch.object(srv, "models_manager", tmp_mm),
+                mock.patch.object(srv, "recompile_graph"),
+            ):
+                self.assertEqual(self.client.get("/api/roles").json(), {"Researcher": ""})
+                self.client.post("/api/roles", json={"role": "Researcher", "model_name": "ag/claude-sonnet-5-5"})
+                self.assertEqual(self.client.get("/api/roles").json(), {"Researcher": "ag/claude-sonnet-5-5"})
+                self.client.post("/api/roles", json={"role": "Researcher", "model_name": "__default__"})
+                self.assertEqual(self.client.get("/api/roles").json(), {"Researcher": ""})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

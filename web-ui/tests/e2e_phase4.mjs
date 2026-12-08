@@ -186,7 +186,7 @@ function createMockBackend() {
           { role: 'system', content: 'INTERNAL_TOOL_NOISE_SHOULD_NOT_RENDER' },
           {
             role: 'assistant',
-            content: 'Persisted answer with code example:\n```xml\n<think>preserved inside code</think>\n```\nDone.',
+            content: 'Persisted answer with inline `path_sanitizer.py` and code block:\n```xml\n<think>preserved inside code</think>\n```\nDone.',
             trace: sampleTrace,
             duration: 4.5,
             tokens: { input: 420, output: 200, total: 620 },
@@ -623,14 +623,15 @@ async function main() {
 
     // --- Scenario 3: Reload session restores ThinkingBlock from /history & filters system role ---
     await page.goto(`http://127.0.0.1:${WEB_PORT}/?thread=hist_thread_1`, { waitUntil: 'networkidle' });
-    await page.waitForSelector('text=Persisted answer with code example:');
+    await page.waitForSelector('text=Persisted answer with inline');
     const bodyText = await page.locator('body').textContent();
     assert.ok(!bodyText.includes('INTERNAL_TOOL_NOISE_SHOULD_NOT_RENDER'), 'Legacy system messages must not render');
     assert.ok(bodyText.includes('<think>preserved inside code</think>'), 'Code-block <think> tags must stay preserved');
+    assert.equal(await page.locator('.markdown-body p pre').count(), 0, 'Inline code must never nest <pre> inside <p>');
     const histBlock = page.locator('[data-testid="thinking-block"]').first();
     await histBlock.waitFor();
     assert.equal(await histBlock.locator('button[aria-expanded]').first().getAttribute('aria-expanded'), 'false');
-    console.log('PASS [3/6]: Session reload restores ThinkingBlock from /history, preserves code <think>, and filters legacy system bubbles');
+    console.log('PASS [3/6]: Session reload restores ThinkingBlock from /history, preserves code <think>, avoids <pre>-in-<p>, and filters system bubbles');
 
     // --- Scenario 4: Settings v2 fields + masked secret preservation + show_thinking = false ---
     await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
@@ -672,7 +673,16 @@ async function main() {
     assert.ok(recorded.stopRequests.length >= 1, 'Stop button must POST /api/chat/stop');
     assert.equal(recorded.stopRequests[0].thread_id, 'hist_thread_1');
     assert.equal(await page.locator('text=Stream failed:').count(), 0, 'Abort must not trigger red error banner');
-    console.log('PASS [5/6]: Stop button aborts cleanly, posts /api/chat/stop, and show_thinking=false hides ThinkingIndicator');
+
+    // Verify clicking New Orchestration while a request hangs aborts cleanly and unlocks textarea
+    await page.fill('textarea', 'Start long running task 2');
+    await page.click('[data-testid="send-button"]');
+    await page.waitForSelector('[data-testid="stop-button"]');
+    await page.getByRole('button', { name: /New Orchestration/i }).click();
+    await page.waitForSelector('[data-testid="send-button"]');
+    assert.equal(await page.locator('textarea').isDisabled(), false, 'New Orchestration must unlock textarea immediately');
+    assert.equal(await page.locator('text=Execution stopped by user.').count(), 0, 'Aborted prior run must not bleed into new chat');
+    console.log('PASS [5/6]: Stop button and New Orchestration abort cleanly, post /api/chat/stop, unlock textarea, and hide ThinkingIndicator');
 
     // --- Scenario 6: Interrupt approval [2] Yes, don't ask again sends always_allow + scope ---
     await page.fill('textarea', 'Please run pytest now');

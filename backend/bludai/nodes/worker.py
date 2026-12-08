@@ -240,16 +240,23 @@ def _extract_sources_and_artifacts(
 
 
 def _resolve_subagent_model(agent: Dict[str, Any]) -> str:
+    from bludai.core.models_manager import is_deprecated_model, normalize_role_name
+
+    agent_name = (agent.get("name") or "").strip()
+    if agent_name:
+        norm_role = normalize_role_name(agent_name)
+        role_override = (models_manager.roles.get(norm_role) or models_manager.roles.get(agent_name) or "").strip()
+        if role_override and not is_deprecated_model(role_override):
+            return role_override
+
     agent_model = (agent.get("model") or "").strip()
-    if agent_model:
+    if agent_model and not is_deprecated_model(agent_model):
         return agent_model
+
     subagent_default = (settings_manager.get_settings().get("subagent_model") or "").strip()
-    if subagent_default:
+    if subagent_default and not is_deprecated_model(subagent_default):
         return subagent_default
-    agent_name = agent.get("name") or ""
-    role_override = models_manager.roles.get(agent_name)
-    if role_override:
-        return role_override
+
     return models_manager.get_best_default_model()
 
 

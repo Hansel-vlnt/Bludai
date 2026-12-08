@@ -37,6 +37,7 @@ const SEARCH_PROVIDERS = [
 ];
 
 const AUTO_SUBAGENT_KEY = '__auto__';
+const DEFAULT_ROLE_KEY = '__default__';
 
 const SettingsModal = ({ onClose, onSettingsUpdated }) => {
   const [activeTab, setActiveTab] = useState('agent');
@@ -81,6 +82,7 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
   const [testResult, setTestResult] = useState(null);
   const [modelsList, setModelsList] = useState([]);
   const [roleAssignments, setRoleAssignments] = useState({});
+  const [dirtyRoles, setDirtyRoles] = useState({});
 
   // Close modal on Escape
   useEffect(() => {
@@ -226,12 +228,14 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
         body: JSON.stringify(payload),
       });
 
-      for (const [role, modelName] of Object.entries(roleAssignments)) {
+      for (const role of Object.keys(dirtyRoles)) {
+        const rawModel = roleAssignments[role];
+        const modelToSave = !rawModel || rawModel === DEFAULT_ROLE_KEY ? '' : String(rawModel);
         try {
           await fetch(`${API_BASE}/roles`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ role, model_name: modelName }),
+            body: JSON.stringify({ role, model_name: modelToSave }),
           });
         } catch (e) {
           console.error(`Failed to update role ${role}`, e);
@@ -480,32 +484,54 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
                     {(Object.keys(roleAssignments).length > 0
                       ? Object.keys(roleAssignments)
                       : ['Researcher', 'CodebaseExplorer', 'Coder', 'CodeReviewer']
-                    ).map((role) => (
-                      <div key={role} className="bg-[#14161d] p-3 rounded-xl border border-white/[0.08]">
-                        <div className="text-xs font-semibold text-zinc-200 mb-2">{role}</div>
-                        <Select
-                          selectedKey={roleAssignments[role] || defaultModel}
-                          onSelectionChange={(key) => setRoleAssignments((prev) => ({ ...prev, [role]: key }))}
-                          aria-label={`${role} Model`}
-                          className="w-full"
-                          renderValue={(items) => items[0]?.textValue}
-                        >
-                          <SelectItem id={defaultModel} textValue={`Default (${defaultModel.split('/').pop()})`}>
-                            Default ({defaultModel.split('/').pop()})
-                          </SelectItem>
-                          {modelsList.map((m) => (
+                    ).map((role) => {
+                      const assigned = roleAssignments[role] || '';
+                      const selectedRoleKey = assigned || DEFAULT_ROLE_KEY;
+                      const showSavedFallback = Boolean(assigned && !modelsList.some((m) => m.id === assigned));
+                      return (
+                        <div key={role} className="bg-[#14161d] p-3 rounded-xl border border-white/[0.08]">
+                          <div className="text-xs font-semibold text-zinc-200 mb-2">{role}</div>
+                          <Select
+                            selectedKey={selectedRoleKey}
+                            onSelectionChange={(key) => {
+                              const nextVal = key === DEFAULT_ROLE_KEY ? '' : String(key);
+                              setRoleAssignments((prev) => ({ ...prev, [role]: nextVal }));
+                              setDirtyRoles((prev) => ({ ...prev, [role]: true }));
+                            }}
+                            aria-label={`${role} Model`}
+                            className="w-full"
+                            renderValue={(items) => items[0]?.textValue}
+                          >
                             <SelectItem
-                              key={m.id}
-                              id={m.id}
-                              textValue={`${m.name || m.id.split('/').pop()} (${m.tag || 'Fast'})`}
+                              key={DEFAULT_ROLE_KEY}
+                              id={DEFAULT_ROLE_KEY}
+                              textValue={`Inherit Default (${(subagentModel || defaultModel).split('/').pop()})`}
                             >
-                              {m.name || m.id.split('/').pop()}{' '}
-                              <span className="text-zinc-500 ml-2">({m.tag || 'Fast'})</span>
+                              Inherit Default ({(subagentModel || defaultModel).split('/').pop()})
                             </SelectItem>
-                          ))}
-                        </Select>
-                      </div>
-                    ))}
+                            {showSavedFallback && (
+                              <SelectItem
+                                key={`saved:${assigned}`}
+                                id={assigned}
+                                textValue={`${assigned.split('/').pop()} (saved)`}
+                              >
+                                {assigned.split('/').pop()} <span className="text-zinc-500 ml-2">(saved)</span>
+                              </SelectItem>
+                            )}
+                            {modelsList.map((m) => (
+                              <SelectItem
+                                key={m.id}
+                                id={m.id}
+                                textValue={`${m.name || m.id.split('/').pop()} (${m.tag || 'Fast'})`}
+                              >
+                                {m.name || m.id.split('/').pop()}{' '}
+                                <span className="text-zinc-500 ml-2">({m.tag || 'Fast'})</span>
+                              </SelectItem>
+                            ))}
+                          </Select>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               </div>
@@ -768,7 +794,11 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
                       renderValue={(items) => items[0]?.textValue}
                     >
                       {defaultModel && !modelsList.some((m) => m.id === defaultModel) && (
-                        <SelectItem id={defaultModel} textValue={`${defaultModel.split('/').pop()} (saved)`}>
+                        <SelectItem
+                          key={`saved:${defaultModel}`}
+                          id={defaultModel}
+                          textValue={`${defaultModel.split('/').pop()} (saved)`}
+                        >
                           {defaultModel.split('/').pop()} <span className="text-zinc-500 ml-2">(saved)</span>
                         </SelectItem>
                       )}
@@ -812,11 +842,15 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
                       className="w-full"
                       renderValue={(items) => items[0]?.textValue}
                     >
-                      <SelectItem id={AUTO_SUBAGENT_KEY} textValue="Auto (Inherit fast default)">
+                      <SelectItem key={AUTO_SUBAGENT_KEY} id={AUTO_SUBAGENT_KEY} textValue="Auto (Inherit fast default)">
                         Auto (Inherit fast default)
                       </SelectItem>
                       {subagentModel && !modelsList.some((m) => m.id === subagentModel) && (
-                        <SelectItem id={subagentModel} textValue={`${subagentModel.split('/').pop()} (saved)`}>
+                        <SelectItem
+                          key={`saved:${subagentModel}`}
+                          id={subagentModel}
+                          textValue={`${subagentModel.split('/').pop()} (saved)`}
+                        >
                           {subagentModel.split('/').pop()} <span className="text-zinc-500 ml-2">(saved)</span>
                         </SelectItem>
                       )}

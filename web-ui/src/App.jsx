@@ -39,6 +39,37 @@ const AgentWorkplaceGraph = lazy(() => import('./components/AgentWorkplaceGraph'
 
 const API_BASE = 'http://localhost:8000/api';
 
+const MARKDOWN_COMPONENTS = {
+  pre({ children, ...props }) {
+    return (
+      <pre
+        className="bg-[#161822] border border-white/[0.08] rounded-xl p-3.5 my-2.5 overflow-x-auto text-xs font-mono text-zinc-200 shadow-inner"
+        {...props}
+      >
+        {children}
+      </pre>
+    );
+  },
+  code({ className, children, ...props }) {
+    const isBlock = Boolean(className?.includes('language-')) || String(children).includes('\n');
+    if (isBlock) {
+      return (
+        <code className={className} {...props}>
+          {children}
+        </code>
+      );
+    }
+    return (
+      <code
+        className="font-mono text-[12px] bg-[#161822] text-zinc-200 px-1.5 py-0.5 rounded-md border border-white/[0.08]"
+        {...props}
+      >
+        {children}
+      </code>
+    );
+  },
+};
+
 function cloneLiveTrace(trace) {
   const clonedSubs = {};
   for (const [id, sub] of Object.entries(trace.subagents || {})) {
@@ -137,6 +168,7 @@ function App() {
   const timerRef = useRef(null);
   const cleanupTimerRef = useRef(null);
   const abortControllerRef = useRef(null);
+  const activeRunIdRef = useRef(0);
   const activeThreadRef = useRef(currentThread);
   const currentWorkspaceRef = useRef(currentWorkspace);
   const activeRunTraceRef = useRef(createEmptyLiveTrace());
@@ -266,18 +298,44 @@ function App() {
     }
   }, []);
 
-  const loadSession = useCallback(async (threadId, autoSwitchWorkspace = true) => {
+  const cancelActiveStream = useCallback(() => {
+    activeRunIdRef.current += 1;
     if (cleanupTimerRef.current) {
       clearTimeout(cleanupTimerRef.current);
       cleanupTimerRef.current = null;
     }
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    const prevThread = activeThreadRef.current;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+      if (prevThread) {
+        fetch(`${API_BASE}/chat/stop`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ thread_id: prevThread }),
+        }).catch(() => {});
+      }
+    }
+    setIsTyping(false);
+    setElapsedSeconds(0);
+    setLiveReply('');
+    setLiveStatus('');
+    setActiveAgentId(null);
+    setActiveAgentProgress(null);
+    setPeerDelegation(null);
+  }, []);
+
+  const loadSession = useCallback(async (threadId, autoSwitchWorkspace = true) => {
+    cancelActiveStream();
     setCurrentThread(threadId);
     activeThreadRef.current = threadId;
     setStreamError(null);
     setPendingInterrupt(null);
     setLiveTrace(createEmptyLiveTrace());
-    setLiveReply('');
-    setLiveStatus('');
 
     try {
       const res = await fetch(`${API_BASE}/sessions/${threadId}/history`);
@@ -323,7 +381,7 @@ function App() {
     } catch (err) {
       console.error('Failed to fetch session history', err);
     }
-  }, [handleWorkspaceChange]);
+  }, [cancelActiveStream, handleWorkspaceChange]);
 
   useEffect(() => {
     const init = async () => {
@@ -372,10 +430,7 @@ function App() {
   };
 
   const handleNewChat = () => {
-    if (cleanupTimerRef.current) {
-      clearTimeout(cleanupTimerRef.current);
-      cleanupTimerRef.current = null;
-    }
+    cancelActiveStream();
     const newThread = Math.random().toString(36).substring(2, 15);
     setCurrentThread(newThread);
     activeThreadRef.current = newThread;
@@ -384,14 +439,9 @@ function App() {
     setSessionPlan([]);
     setSessionArtifacts([]);
     setSessionSources([]);
-    setLiveReply('');
     setPendingInterrupt(null);
-    setActiveAgentId(null);
-    setActiveAgentProgress(null);
-    setPeerDelegation(null);
     setLastTokens(null);
     setLastDuration(null);
-    setLiveStatus('');
     setStreamError(null);
     inputRef.current?.focus();
   };
@@ -845,6 +895,7 @@ function App() {
       return next;
     });
 
+    const runId = ++activeRunIdRef.current;
     const controller = new AbortController();
     abortControllerRef.current = controller;
     let wasInterrupted = false;
@@ -868,11 +919,13 @@ function App() {
       }
 
       const result = await handleStreamResponse(response, startTime);
+      if (activeRunIdRef.current !== runId) return;
       wasInterrupted = Boolean(result?.interrupted);
       if (!wasInterrupted) {
         fetchSessions();
       }
     } catch (err) {
+      if (activeRunIdRef.current !== runId) return;
       if (err?.name === 'AbortError') {
         const dur = parseFloat(((Date.now() - startTime) / 1000).toFixed(1));
         const partialTrace = liveTraceToCanonicalTrace(activeRunTraceRef.current);
@@ -896,29 +949,31 @@ function App() {
         ]);
       }
     } finally {
-      abortControllerRef.current = null;
-      if (!wasInterrupted) {
-        if (timerRef.current) {
-          clearInterval(timerRef.current);
-          timerRef.current = null;
+      if (activeRunIdRef.current === runId) {
+        abortControllerRef.current = null;
+        if (!wasInterrupted) {
+          if (timerRef.current) {
+            clearInterval(timerRef.current);
+            timerRef.current = null;
+          }
+          setIsTyping(false);
+          setLiveReply('');
+          setActiveAgentProgress(100);
+          cleanupTimerRef.current = setTimeout(() => {
+            setActiveAgentId(null);
+            setPeerDelegation(null);
+            setLiveStatus('');
+            setElapsedSeconds(0);
+            cleanupTimerRef.current = null;
+          }, 2500);
+        } else {
+          if (timerRef.current) {
+            clearInterval(timerRef.current);
+            timerRef.current = null;
+          }
+          setIsTyping(false);
+          setLiveReply('');
         }
-        setIsTyping(false);
-        setLiveReply('');
-        setActiveAgentProgress(100);
-        cleanupTimerRef.current = setTimeout(() => {
-          setActiveAgentId(null);
-          setPeerDelegation(null);
-          setLiveStatus('');
-          setElapsedSeconds(0);
-          cleanupTimerRef.current = null;
-        }, 2500);
-      } else {
-        if (timerRef.current) {
-          clearInterval(timerRef.current);
-          timerRef.current = null;
-        }
-        setIsTyping(false);
-        setLiveReply('');
       }
     }
   };
@@ -957,6 +1012,7 @@ function App() {
       setElapsedSeconds((Date.now() - startTime) / 1000);
     }, 100);
 
+    const runId = ++activeRunIdRef.current;
     const controller = new AbortController();
     abortControllerRef.current = controller;
     let wasInterrupted = false;
@@ -981,11 +1037,13 @@ function App() {
       }
 
       const result = await handleStreamResponse(response, startTime);
+      if (activeRunIdRef.current !== runId) return;
       wasInterrupted = Boolean(result?.interrupted);
       if (!wasInterrupted) {
         fetchSessions();
       }
     } catch (err) {
+      if (activeRunIdRef.current !== runId) return;
       if (err?.name === 'AbortError') {
         const dur = parseFloat(((Date.now() - startTime) / 1000).toFixed(1));
         const partialTrace = liveTraceToCanonicalTrace(activeRunTraceRef.current);
@@ -1016,23 +1074,25 @@ function App() {
         ]);
       }
     } finally {
-      abortControllerRef.current = null;
-      if (timerRef.current) {
-        clearInterval(timerRef.current);
-        timerRef.current = null;
-      }
-      setIsTyping(false);
-      setLiveReply('');
+      if (activeRunIdRef.current === runId) {
+        abortControllerRef.current = null;
+        if (timerRef.current) {
+          clearInterval(timerRef.current);
+          timerRef.current = null;
+        }
+        setIsTyping(false);
+        setLiveReply('');
 
-      if (!wasInterrupted) {
-        setActiveAgentProgress(100);
-        cleanupTimerRef.current = setTimeout(() => {
-          setActiveAgentId(null);
-          setPeerDelegation(null);
-          setLiveStatus('');
-          setElapsedSeconds(0);
-          cleanupTimerRef.current = null;
-        }, 2500);
+        if (!wasInterrupted) {
+          setActiveAgentProgress(100);
+          cleanupTimerRef.current = setTimeout(() => {
+            setActiveAgentId(null);
+            setPeerDelegation(null);
+            setLiveStatus('');
+            setElapsedSeconds(0);
+            cleanupTimerRef.current = null;
+          }, 2500);
+        }
       }
     }
   };
@@ -1522,26 +1582,7 @@ function App() {
                           )}
                           {cleanContent && (
                             <div className="markdown-body">
-                              <ReactMarkdown
-                                components={{
-                                  code({ inline, className, children, ...props }) {
-                                    return inline ? (
-                                      <code
-                                        className="font-mono text-[12px] bg-[#161822] text-zinc-200 px-1.5 py-0.5 rounded-md border border-white/[0.08]"
-                                        {...props}
-                                      >
-                                        {children}
-                                      </code>
-                                    ) : (
-                                      <pre className="bg-[#161822] border border-white/[0.08] rounded-xl p-3.5 my-2.5 overflow-x-auto text-xs font-mono text-zinc-200 shadow-inner">
-                                        <code className={className} {...props}>
-                                          {children}
-                                        </code>
-                                      </pre>
-                                    );
-                                  },
-                                }}
-                              >
+                              <ReactMarkdown components={MARKDOWN_COMPONENTS}>
                                 {cleanContent}
                               </ReactMarkdown>
                             </div>
@@ -1595,7 +1636,9 @@ function App() {
                       )}
                       {liveReply && (
                         <div className="markdown-body text-zinc-200 pt-1">
-                          <ReactMarkdown>{extractThinking(liveReply).cleanContent}</ReactMarkdown>
+                          <ReactMarkdown components={MARKDOWN_COMPONENTS}>
+                            {extractThinking(liveReply).cleanContent}
+                          </ReactMarkdown>
                         </div>
                       )}
                     </div>

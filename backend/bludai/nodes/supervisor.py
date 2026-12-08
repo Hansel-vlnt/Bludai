@@ -156,14 +156,15 @@ def _build_lead_system_prompt(state: AgentState, enabled_agents: List[Dict[str, 
     except Exception:
         pass
 
-    # Semantic long-term memory from ChromaDB
+    # Semantic long-term memory from ChromaDB (skip trivial short prompts & empty stores)
     semantic_memories = "None"
     last_user_text = ""
     for msg in reversed(state.get("messages", [])):
         if isinstance(msg, HumanMessage) or getattr(msg, "type", "") == "human":
-            last_user_text = _content_to_text(msg.content)
+            last_user_text = _content_to_text(msg.content).strip()
             break
-    if last_user_text:
+    trivial_greetings = {"hi", "hello", "hey", "yo", "ping", "thanks", "thank you", "ok", "okay", "test"}
+    if last_user_text and len(last_user_text) >= 12 and last_user_text.lower().rstrip("!.?") not in trivial_greetings:
         try:
             from bludai.core.vector_store import vector_store
             vector_hits = vector_store.search_memory(last_user_text, n_results=3)
@@ -261,6 +262,7 @@ def supervisor_node(state: AgentState, config: Optional[RunnableConfig] = None) 
         response = llm_with_tools.invoke(messages)
     except Exception as err:
         err_msg = f"Lead Agent encountered a model error: {err}"
+        _emit_stream(writer, {"event": "model_error", "error": str(err), "retryable": True})
         return {
             "messages": [AIMessage(content=err_msg, additional_kwargs={"agent": "Supervisor"})],
             "next": "FINISH",

@@ -91,3 +91,49 @@ Tracks applied fixes and verification results step by step based on [result.md](
 | Frontend build | `cd d:\Bludai\web-ui; npm run build` | **PASS** — `vite v8.4.1`, `0` warnings, built in `1.06s` |
 | Frontend unit tests | `cd d:\Bludai\web-ui; node --test tests/thinkingParser.test.mjs` | **PASS** — `9/9` passed |
 | Frontend Playwright E2E | `cd d:\Bludai\web-ui; node tests/e2e_phase4.mjs` | **PASS** — `6/6` scenarios passed, `0` page/console errors |
+
+---
+
+## Step 3 — Timeouts, Chat Switch Recovery, Model Precedence, Markdown Nesting, `@filepath` Grounding & Lazy ChromaDB Fixes
+
+**Date:** 2026-12-08
+**Status:** Complete, Verified & Pushed (`fix Multi-Agent & Thinking Process`)
+
+### Fixes Applied
+
+1. **Bounded LLM Timeout, Retry Cap & Clean SSE Error Surfacing:**
+   - `backend/bludai/core/llm_client.py`: Added bounded `timeout` (`BLUDAI_LLM_TIMEOUT`, default `60.0s`) and `max_retries` (`BLUDAI_LLM_MAX_RETRIES`, default `1`) to `ChatOpenAI(**kwargs)` so upstream `503`/`404`/connection errors fail fast instead of hanging in backoff loops.
+   - `backend/bludai/nodes/supervisor.py` & `backend/bludai/api/server.py`: Emitted structured `model_error` stream events on fatal Lead Agent LLM exceptions and forwarded them as SSE `{"type": "error", "retryable": true}` events on `/api/chat/stream` (while keeping sync `/api/chat` graceful).
+
+2. **Fixed `handleNewChat` & `loadSession` UI Lockup (`web-ui/src/App.jsx`):**
+   - Added `activeRunIdRef` and `cancelActiveStream()` helper invoked by both `handleNewChat()` and `loadSession()` to abort `abortControllerRef.current`, post `/api/chat/stop` for the previous thread, clear active timers, reset `isTyping` to `false` (immediately unlocking `textarea`), and ignore stale updates from aborted prior runs.
+
+3. **Fixed `_resolve_subagent_model()` Precedence & `SettingsModal` Role Sync:**
+   - `backend/bludai/nodes/worker.py`: Updated `_resolve_subagent_model()` precedence to explicit `models_manager.roles` override -> explicit `agent["model"]` -> `settings["subagent_model"]` -> `models_manager.get_best_default_model()` (ignoring retired `ag/gemini-3.*` strings).
+   - `backend/bludai/core/models_manager.py` & `backend/bludai/api/server.py`: Added `clear_model_for_role()`, updated `GET /api/roles` to return `""` when no explicit override is set (preventing implicit pinning to `default_model`), and updated `POST /api/roles` to clear both role and agent model overrides on `""` or `"__default__"`.
+   - `web-ui/src/components/SettingsModal.jsx`: Switched the default specialist role option to fixed sentinel `id="__default__"` (`DEFAULT_ROLE_KEY`) with explicit item keys (`saved:<id>`) and tracked `dirtyRoles` so saving Settings only updates explicitly changed roles without overwriting untouched specialists (also eliminating the React Aria `"Cannot change the id of an item"` item-ID mutation).
+
+4. **Fixed React 19 `<pre>`-Inside-`<p>` Markdown Nesting Error (`web-ui/src/App.jsx`):**
+   - Replaced the deprecated `react-markdown` v10 `code({ inline, ... })` wrapper with shared `MARKDOWN_COMPONENTS` (`pre` styled separately + pure inline/block `code` renderer) for both completed messages and live streaming previews.
+
+5. **Registered `@filepath` Attachments in `collected_sources` (`backend/bludai/api/server.py`):**
+   - Updated `_prepare_chat_inputs()` to record every resolved `@filepath` mention in `inputs["collected_sources"]` (`{"type": "file", "ref": rel_path, "title": basename}`) so `Citation Verifier` treats attached files as grounded evidence instead of marking them `(unverified)`.
+
+6. **Skipped Unnecessary ChromaDB Initialization & Queries on Empty/Trivial Prompts:**
+   - `backend/bludai/core/vector_store.py`: Converted ChromaDB `client`, `embed_fn`, and `memory_coll` to lazy properties, skipped booting ChromaDB when no `chroma.sqlite3` exists yet, and cached `_memory_count_cache` (invalidated on `add_memory()`).
+   - `backend/bludai/nodes/supervisor.py`: Skipped `vector_store.search_memory()` on trivial short prompts/greetings (`len < 12` or single-word greetings).
+
+7. **Regression Tests & `.gitignore` Check:**
+   - `backend/tests/test_phase3_server.py`: Added `test_11_step3_timeout_precedence_mentions_sources_and_lazy_vector_store`.
+   - `web-ui/tests/e2e_phase4.mjs`: Added assertions verifying zero `.markdown-body p pre` nesting and clean `New Orchestration` abort/unlock during a hanging stream.
+   - Verified `.gitignore` continues excluding all local runtime configs, `.env`, logs, SQLite DBs, and build output.
+
+### Verification Results
+
+| Check | Command | Result |
+| :--- | :--- | :--- |
+| Backend unit/integration tests | `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v` | **PASS** — `Ran 43 tests in 10.226s — OK` |
+| Frontend lint | `cd d:\Bludai\web-ui; npm run lint` | **PASS** — `Found 0 warnings and 0 errors.` (`31` files) |
+| Frontend build | `cd d:\Bludai\web-ui; npm run build` | **PASS** — `vite v8.4.1`, `0` warnings, built in `591ms` |
+| Frontend unit tests | `cd d:\Bludai\web-ui; node --test tests/thinkingParser.test.mjs` | **PASS** — `9/9` passed (`71ms`) |
+| Frontend Playwright E2E | `cd d:\Bludai\web-ui; node tests/e2e_phase4.mjs` | **PASS** — `6/6` scenarios passed, `0` page/console errors |
