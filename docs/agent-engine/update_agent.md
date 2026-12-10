@@ -40,15 +40,41 @@ Chronological log of all changes made during the [plan_agent.md](plan_agent.md) 
 
 ## Step 2 — Guardrails, Hybrid Bundle Loader, Legacy Migrator & Default `agents/`
 
-- **Date:** *(pending)*
-- **Status:** Pending
-- **Commit:** *(awaiting user commit message)*
+- **Date:** 2026-12-10
+- **Status:** Complete, Verified & Pushed
+- **Commit:** `agent loader`
 
 ### Changes Applied
-- *(To be written by executing agent before commit/push.)*
+- **`backend/bludai/engine/guardrails.py` [NEW]:**
+  - Added structured `ValidationIssue` + `AgentValidationError` (`to_dict_list()` for future FastAPI 422 responses).
+  - Added `ALLOWED_PROMPT_PLACEHOLDERS` and `validate_prompt_placeholders()` scanning `prompt.md` outside fenced code blocks (`` ``` `` / `~~~`) and inline code spans (`` `...` ``) to reject empty prompts or unsupported `{{bad_var}}` placeholders.
+  - Added `validate_agent_config()` enforcing registered tools (`is_known_tool`), supervisor execution privilege boundaries (`is_execution_tool` blocked unless `guardrails.allow_direct_execution=True`), `post_processor` non-delegation guard, and `allowed_subagents` existence checks.
+  - Added 3-color DFS `detect_delegation_cycles()` detecting direct and multi-hop cycles (`A -> B -> C -> A`), `find_referencing_agents()` for delete dependency guards, `validate_workspace_agents()`, and `assert_valid_workspace()`.
+- **`backend/bludai/engine/loader.py` [NEW]:**
+  - Added `AgentBundle`, `render_prompt_template()` (single-pass safe `{{placeholder}}` renderer preserving code spans/fences and literal JSON braces without recursive interpolation), `AgentLoader` (`AgentRegistry` alias), and lazily-initialized `get_agent_loader()`.
+  - Implemented fail-fast directory scanning via `safe_join_and_resolve` (folder-ID match, JSON/Pydantic parsing, global DAG validation), `resolve()` across `id`/`name`/`aliases`, `get_lead_orchestrator()`, `get_post_processor()`, and `validate_candidate()`.
+  - Implemented atomic staging writes (`save_agent_bundle`): validates candidate against full workspace, stages `.staging_<id>_<nonce>`, re-parses written bytes from disk, swaps via backup + rollback on `os.replace` failure, and cleans up temp folders.
+  - Implemented `delete_agent_bundle()` (protects `is_builtin=True` and any agent referenced by another agent's `allowed_subagents`) and non-destructive `reset_builtin_agents()` (restores built-ins from seed dir / `git show HEAD:agents/...` / startup snapshot while keeping custom agents untouched).
+- **`backend/bludai/engine/migrator.py` [NEW]:**
+  - Added isolated, one-time idempotent `migrate_legacy_configs()` importing non-deprecated model pins from `.bludai_roles.json` / `.bludai_agents.json` and converting custom legacy specialists into validated `agents/<id>/` bundles without embedding hardcoded defaults in Python.
+- **`backend/bludai/engine/__init__.py` [NEW]:**
+  - Re-exported guardrail, loader, and migration APIs.
+- **Default Hybrid Bundles under `agents/` [NEW — 12 files]:**
+  - `agents/lead_orchestrator/{config.json,prompt.md}` (`supervisor`, `require_plan_first: "adaptive"`, `allow_direct_execution: false`, aliases `["Supervisor", "Lead"]`)
+  - `agents/researcher/{config.json,prompt.md}` (`worker`, `web_search`/`web_fetch`/`write_artifact`/`read_artifact`)
+  - `agents/codebase_explorer/{config.json,prompt.md}` (`worker`, aliases `["Explorer"]`)
+  - `agents/coder/{config.json,prompt.md}` (`worker`, `allow_direct_execution: true`, aliases `["Developer", "Executor"]`)
+  - `agents/code_reviewer/{config.json,prompt.md}` (`worker`, aliases `["Reviewer"]`)
+  - `agents/citation_verifier/{config.json,prompt.md}` (`post_processor`, aliases `["CitationVerifier"]`)
+  - All 6 bundles keep `llm.temperature: null` and `llm.reasoning_effort: null` by default.
+- **`backend/tests/test_engine_loader.py` [NEW]:**
+  - Added 7 comprehensive offline tests covering real `agents/` load, alias resolution, single-pass prompt rendering, schema/missing-file/ID-mismatch errors, unknown tools/subagents, supervisor privilege guard, self & 3-node indirect cycle detection, placeholder/code-fence checks, atomic save + rollback on `os.replace` failure, delete protection, non-destructive built-in reset, and idempotent legacy JSON migration.
+- **Knowledge Graph & `.gitignore` Audit:**
+  - Ran `graphify update .` (exit `0`).
+  - Verified `agents/` is tracked while `.env`, `.bludai_settings.json`, `.bludai_roles.json`, `.bludai_agents.json`, `.bludai_agents_migrated.json`, `eval_results.json`, `web-ui/dist`, and `graphify-out/` are ignored.
 
 ### Verification Snapshot
-- *(Brief pass/fail summary linking to [result_agent.md](result_agent.md#step-2--guardrails-hybrid-bundle-loader-legacy-migrator--default-agents).)*
+- **PASS** — `test_engine_loader`: `7/7` passed (`0.423s`); full backend suite: `62/62` passed (`14.991s`); eval `--dry-run`: `15` prompts validated; `graphify update .`: exit `0`. See [result_agent.md](result_agent.md#step-2--guardrails-hybrid-bundle-loader-legacy-migrator--default-agents).
 
 ---
 

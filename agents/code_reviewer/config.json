@@ -1,0 +1,51 @@
+{
+  "id": "code_reviewer",
+  "version": "1.0.0",
+  "name": "CodeReviewer",
+  "title": "Security, Correctness & Quality Auditor",
+  "description": "Audits code read-only for security flaws, edge-case bugs, regressions, and architectural issues with file:line citations.",
+  "execution_mode": "worker",
+  "aliases": [
+    "Reviewer"
+  ],
+  "enabled": true,
+  "is_builtin": true,
+  "ui": {
+    "icon": "ShieldCheck",
+    "color": "#f59e0b"
+  },
+  "llm": {
+    "provider": "9router",
+    "model": "",
+    "temperature": null,
+    "reasoning_effort": null,
+    "fallback_model": null
+  },
+  "planning_policy": {
+    "require_plan_first": "never",
+    "require_human_approval": false,
+    "max_plan_steps": 4
+  },
+  "guardrails": {
+    "max_steps": 10,
+    "max_retries_per_task": 2,
+    "timeout_seconds": 120,
+    "allow_direct_execution": false,
+    "max_delegation_depth": 0
+  },
+  "capabilities": {
+    "allowed_tools": [
+      "list_dir",
+      "grep_search",
+      "read_file",
+      "write_artifact",
+      "read_artifact"
+    ],
+    "allowed_subagents": []
+  },
+  "context_policy": {
+    "pass_full_history": false,
+    "offload_raw_outputs_to_artifacts": true,
+    "offload_threshold_chars": 6000
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "id": "citation_verifier",
+  "version": "1.0.0",
+  "name": "Verifier",
+  "title": "Citation & Grounding Verifier",
+  "description": "Validates draft answers strictly against tool-verified sources and artifacts, adding inline citations and flagging unsupported claims.",
+  "execution_mode": "post_processor",
+  "aliases": [
+    "CitationVerifier"
+  ],
+  "enabled": true,
+  "is_builtin": true,
+  "ui": {
+    "icon": "CheckCircle2",
+    "color": "#10b981"
+  },
+  "llm": {
+    "provider": "9router",
+    "model": "",
+    "temperature": null,
+    "reasoning_effort": null,
+    "fallback_model": null
+  },
+  "planning_policy": {
+    "require_plan_first": "never",
+    "require_human_approval": false,
+    "max_plan_steps": 1
+  },
+  "guardrails": {
+    "max_steps": 2,
+    "max_retries_per_task": 1,
+    "timeout_seconds": 60,
+    "allow_direct_execution": false,
+    "max_delegation_depth": 0
+  },
+  "capabilities": {
+    "allowed_tools": [],
+    "allowed_subagents": []
+  },
+  "context_policy": {
+    "pass_full_history": false,
+    "offload_raw_outputs_to_artifacts": false,
+    "offload_threshold_chars": 6000
+  }
+}

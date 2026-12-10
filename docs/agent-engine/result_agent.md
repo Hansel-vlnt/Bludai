@@ -44,16 +44,25 @@ Tracks real verification runs, edge-case findings, and fix recommendations for e
 
 ## Step 2 — Guardrails, Hybrid Bundle Loader, Legacy Migrator & Default `agents/`
 
-- **Status:** Pending
+- **Status:** PASS (`2026-12-10`)
 
 ### Commands & Observed Results
 | Check | Command | Exit Code | Result |
 | :--- | :--- | :--- | :--- |
-| Loader, Cycle & Validation tests | *(pending)* | - | - |
-| Existing backend suite | `python -m unittest discover -s tests -v` | - | - |
+| Loader, Cycle & Validation tests | `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest tests.test_engine_loader -v` | `0` | **PASS** — `Ran 7 tests in 0.423s — OK` (`default agents/`, schema/mismatch, privilege guard, self & 3-node DFS cycles, placeholders, atomic save/rollback + delete guard + reset, legacy JSON migration) |
+| Full backend suite | `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v` | `0` | **PASS** — `Ran 62 tests in 14.991s — OK` (`55` prior + `7` new Step 2 tests; `0` failures, `0` errors) |
+| Eval harness dry-run | `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe evals\run_research_evals.py --dry-run` | `0` | **PASS** — `15` prompts validated across `5` categories (`3` each) |
+| Graphify update | `cd d:\Bludai; graphify update .` | `0` | **PASS** — AST graph updated cleanly |
+| `.gitignore` & status audit | `cd d:\Bludai; git status --short; git check-ignore -v backend/.env backend/.bludai_settings.json backend/.bludai_roles.json backend/.bludai_agents.json backend/.bludai_agents_migrated.json backend/eval_results.json web-ui/dist graphify-out agents/lead_orchestrator/config.json` | `0` | **PASS** — Only `agents/`, `backend/bludai/engine/`, `backend/tests/test_engine_loader.py`, and `docs/agent-engine/` present; `.bludai_agents_migrated.json` & all secrets/runtime files ignored |
 
 ### Bugs, Edge Cases & Fix Recommendations
-- *(To be recorded.)*
+- **Edge cases verified & handled proactively in Step 2:**
+  - `render_prompt_template()` runs a single-pass regex outside fenced/inline code so literal `{json}` braces never trigger `str.format()` errors and user/memory strings containing `{{workspace_name}}` are never recursively double-interpolated.
+  - `save_agent_bundle()` re-reads staged bytes from disk and validates the full workspace DAG before `os.replace`, with automatic backup restoration if the Windows NTFS swap throws an `OSError`.
+  - `migrate_legacy_configs()` ignores retired `ag/gemini-3.*` model strings via `is_deprecated_model()`, filters unknown legacy tools via `is_known_tool()`, neutralizes unknown legacy `{{...}}` braces in custom prompts, keeps `llm.temperature=None`, and writes an ignored `.bludai_agents_migrated.json` marker for one-time idempotency.
+- **Note for Step 3 / Step 4 (Low / Info):**
+  - `agents/lead_orchestrator/prompt.md` uses `{{active_roster}}`, `{{current_plan}}`, `{{session_artifacts}}`, `{{semantic_memory}}`, `{{long_term_facts}}`, `{{skills_prompt}}`, `{{user_instructions}}`, and `{{project_rules}}`. Step 3's `AgentRuntime` should populate those keys cleanly (and collapse extra blank lines when optional sections like `skills_prompt` are empty).
+- **No P0/P1/P2 failures observed in Step 2.**
 
 ---
 

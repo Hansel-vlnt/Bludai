@@ -1,0 +1,55 @@
+{
+  "id": "coder",
+  "version": "1.0.0",
+  "name": "Coder",
+  "title": "Unified Implementation & Verification Engineer",
+  "description": "Reads, implements, refactors code, and runs tests/builds in one coherent edit-and-verify loop.",
+  "execution_mode": "worker",
+  "aliases": [
+    "Developer",
+    "Executor"
+  ],
+  "enabled": true,
+  "is_builtin": true,
+  "ui": {
+    "icon": "Code",
+    "color": "#00E5FF"
+  },
+  "llm": {
+    "provider": "9router",
+    "model": "",
+    "temperature": null,
+    "reasoning_effort": null,
+    "fallback_model": null
+  },
+  "planning_policy": {
+    "require_plan_first": "never",
+    "require_human_approval": false,
+    "max_plan_steps": 6
+  },
+  "guardrails": {
+    "max_steps": 15,
+    "max_retries_per_task": 2,
+    "timeout_seconds": 180,
+    "allow_direct_execution": true,
+    "max_delegation_depth": 0
+  },
+  "capabilities": {
+    "allowed_tools": [
+      "list_dir",
+      "grep_search",
+      "read_file",
+      "create_file",
+      "replace_content",
+      "run_terminal_command",
+      "write_artifact",
+      "read_artifact"
+    ],
+    "allowed_subagents": []
+  },
+  "context_policy": {
+    "pass_full_history": false,
+    "offload_raw_outputs_to_artifacts": true,
+    "offload_threshold_chars": 6000
+  }
+}
