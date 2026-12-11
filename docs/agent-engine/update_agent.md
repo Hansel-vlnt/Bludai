@@ -80,15 +80,31 @@ Chronological log of all changes made during the [plan_agent.md](plan_agent.md) 
 
 ## Step 3 — Context Manager, LLM Client & Unified `AgentRuntime`
 
-- **Date:** *(pending)*
-- **Status:** Pending
-- **Commit:** *(awaiting user commit message)*
+- **Date:** 2026-12-11
+- **Status:** Complete, Verified & Pushed
+- **Commit:** `update context manager and client`
 
 ### Changes Applied
-- *(To be written by executing agent before commit/push.)*
+- **`backend/bludai/core/llm_client.py` [MODIFIED]:**
+  - Extended `get_llm_client()` with optional keyword-only `reasoning_effort`, `timeout`, and `max_retries` while preserving `temperature=None` (omitted from `ChatOpenAI(**kwargs)` when unset). Passed `reasoning_effort` directly on `ChatOpenAI` (verified warning-free on `langchain-openai 1.8.7`).
+  - Added `invoke_with_fallback()` implementing bounded primary retries (`1 + max_retries_per_task`), automatic failover to `fallback_model`, optional tool binding, injectable `client_factory`, and `(response, used_model_id, used_fallback)` return tuple.
+- **`backend/bludai/engine/context_manager.py` [NEW]:**
+  - Added `build_task_payload()`, `format_task_prompt()`, `maybe_offload_output()` (auto-offloads oversized raw tool outputs or summaries exceeding `offload_threshold_chars` into thread-jailed `artifact://offload_*.md` files via `get_thread_artifacts_dir` + `safe_join_and_resolve` and returns compact preview + URI), and `assemble_task_result()`.
+- **`backend/bludai/engine/runtime.py` [NEW]:**
+  - Implemented unified `AgentRuntime` (`RuntimePhase`, `RuntimeOutcome`) covering `IDLE -> PLANNING -> PLAN_VALIDATION -> [HUMAN_APPROVAL] -> EXECUTING -> SYNTHESIZING -> COMPLETED | FALLBACK`.
+  - Enforced physical tool gating during `PLANNING` (binding strictly `[save_plan]` while omitting execution and `delegate_to_*` tools until `PLAN_VALIDATION` passes), `"adaptive"` 1-turn fast-path answers, `"always"` plan enforcement, and `require_human_approval` LangGraph `interrupt()` + `Command(resume=...)` backed by deterministic `(thread_id, run_id)` `_paused_runtime_state` caching.
+  - Supported recursive multi-level `Lead -> Sub-Supervisor -> Worker` delegation via `handoff_factory`, parallel `ThreadPoolExecutor` execution with `contextvars.copy_context()` propagation (plus `defer_delegation=True` hook for Step 4 LangGraph `Send()`), and strict `max_delegation_depth` enforcement (physically omitting `delegate_to_*` at depth limit and blocking fallback calls).
+  - Centralized reusable runtime helpers (`extract_think_blocks`, `extract_native_reasoning`, `extract_fallback_tool_calls`, `sanitize_chat_history`, `extract_msg_tokens`, `extract_sources_and_artifacts`, duplicate-call loop breaker using `is_execution_tool()`, cancel tokens, SSE events, and nullable-temperature `resolve_agent_model()`).
+- **`backend/bludai/engine/__init__.py` [MODIFIED]:**
+  - Re-exported `context_manager` and `runtime` symbols.
+- **`backend/tests/test_agent_runtime.py` [NEW]:**
+  - Added 7 deterministic offline tests with `_ScriptedLLM` verifying nullable temperature + `reasoning_effort` + `invoke_with_fallback`, `PLANNING` tool omission + `PLAN_VALIDATION` unlock, `"adaptive"` 1-turn fast-path, `require_human_approval` LangGraph `interrupt()` approve/reject resume, 3-level `Lead -> Sub-Supervisor -> Worker` recursion + `max_delegation_depth` cap, fallback recovery + `FALLBACK` exhaustion, and automatic artifact offloading for both raw tool outputs and final summaries.
+- **Knowledge Graph & `.gitignore` Audit:**
+  - Ran `graphify update .` (exit `0`).
+  - Audited `git status --short` and `git check-ignore -v` confirming only Step 3 files are modified/untracked and all secrets/runtime configs/build outputs remain ignored.
 
 ### Verification Snapshot
-- *(Brief pass/fail summary linking to [result_agent.md](result_agent.md#step-3--context-manager-llm-client--unified-agentruntime).)*
+- **PASS** — `test_agent_runtime`: `7/7` passed (`4.376s`); full backend suite: `69/69` passed (`12.955s`); eval `--dry-run`: `15` prompts validated; `graphify update .`: exit `0`. See [result_agent.md](result_agent.md#step-3--context-manager-llm-client--unified-agentruntime).
 
 ---
 

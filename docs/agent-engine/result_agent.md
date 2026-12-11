@@ -68,16 +68,25 @@ Tracks real verification runs, edge-case findings, and fix recommendations for e
 
 ## Step 3 — Context Manager, LLM Client & Unified `AgentRuntime`
 
-- **Status:** Pending
+- **Status:** PASS (`2026-12-11`)
 
 ### Commands & Observed Results
 | Check | Command | Exit Code | Result |
 | :--- | :--- | :--- | :--- |
-| Runtime State Machine tests | *(pending)* | - | - |
-| Existing backend suite | `python -m unittest discover -s tests -v` | - | - |
+| Runtime State Machine tests | `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest tests.test_agent_runtime -v` | `0` | **PASS** — `Ran 7 tests in 4.376s — OK` (`llm_client` nullable temp/effort/fallback, `PLANNING` tool gating, `"adaptive"` fast-path, LangGraph `require_human_approval` interrupt/resume, 3-level `Lead -> Sub-Supervisor -> Worker` + depth cap, fallback failover + `FALLBACK` exhaustion, auto artifact offloading) |
+| Full backend suite | `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v` | `0` | **PASS** — `Ran 69 tests in 12.955s — OK` (`62` prior + `7` new Step 3 tests; `0` failures, `0` errors) |
+| Eval harness dry-run | `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe evals\run_research_evals.py --dry-run` | `0` | **PASS** — `15` prompts validated across `5` categories (`3` each) |
+| Graphify update | `cd d:\Bludai; graphify update .` | `0` | **PASS** — AST graph updated cleanly |
+| `.gitignore` & status audit | `cd d:\Bludai; git status --short; git check-ignore -v backend/.env backend/.bludai_settings.json backend/.bludai_roles.json backend/.bludai_agents.json backend/.bludai_agents_migrated.json backend/eval_results.json web-ui/dist graphify-out` | `0` | **PASS** — Only intended Step 3 files present; all secrets/runtime configs/build outputs ignored |
 
 ### Bugs, Edge Cases & Fix Recommendations
-- *(To be recorded.)*
+- **Edge cases verified & handled proactively in Step 3:**
+  - Verified against `langchain-openai 1.8.7` that passing `reasoning_effort` inside `model_kwargs` emits a `UserWarning` and drops the parameter; passing `reasoning_effort` directly on `ChatOpenAI(**kwargs)` is warning-free and preserves `reasoning_effort` cleanly.
+  - Used deterministic default `run_id = f"root_{bundle.id}"` (or `payload.task_id`) as the `_paused_runtime_state` cache key so LangGraph `Command(resume=...)` re-entry hits the cached pause state without repeating the planning LLM turn or duplicating side effects.
+  - Replaced hardcoded `"create_file"` / `"replace_content"` loop-breaker resets with `is_execution_tool(t_name)` from `tools/registry.py`.
+- **Note for Step 4 (Low / Info):**
+  - `AgentRuntime.run_agent(..., defer_delegation=True)` already exposes `pending_delegations: List[Tuple[str, TaskPayload]]`, allowing Step 4's `graph.py` to keep top-level parallel LangGraph `Send()` fan-out while letting nested sub-supervisors run recursively inside `AgentRuntime.execute_task()`.
+- **No P0/P1/P2 failures observed in Step 3.**
 
 ---
 
