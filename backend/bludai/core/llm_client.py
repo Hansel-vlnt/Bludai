@@ -1,7 +1,8 @@
-import urllib.request
+import inspect
 import json
 import os
-from typing import Any, Callable, List, Optional, Tuple
+import urllib.request
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
 from rich.console import Console
@@ -89,6 +90,41 @@ def get_llm_client(
     return ChatOpenAI(**kwargs)
 
 
+def _call_client_factory(
+    factory: Callable[..., Any],
+    *,
+    role: Optional[str],
+    model_id: str,
+    temperature: Optional[float],
+    reasoning_effort: Optional[str],
+    timeout: Optional[float],
+    max_retries: int,
+) -> Any:
+    """Invoke a client_factory, passing extended kwargs only when accepted by its signature."""
+    kwargs: Dict[str, Any] = {
+        "role": role,
+        "model_id": model_id,
+        "temperature": temperature,
+    }
+    optional: Dict[str, Any] = {
+        "reasoning_effort": reasoning_effort,
+        "timeout": timeout,
+        "max_retries": max_retries,
+    }
+    inspect_target = getattr(factory, "side_effect", None)
+    if not callable(inspect_target):
+        inspect_target = factory
+    try:
+        sig = inspect.signature(inspect_target)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        for key, val in optional.items():
+            if has_var_kw or key in sig.parameters:
+                kwargs[key] = val
+    except (TypeError, ValueError):
+        kwargs.update(optional)
+    return factory(**kwargs)
+
+
 def invoke_with_fallback(
     messages: List[Any],
     *,
@@ -101,10 +137,13 @@ def invoke_with_fallback(
     max_retries_per_task: int = 1,
     tools: Optional[List[Any]] = None,
     client_factory: Optional[Callable[..., Any]] = None,
+    runnable_cache: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Any, str, bool]:
     """
     Invoke an LLM with bounded task-level retries and optional fallback model failover.
     Returns `(response, used_model_id, used_fallback)`.
+    When `runnable_cache` is supplied, healthy primary runnables are reused across turns
+    and discarded automatically on any error so retries build a fresh client.
     """
     factory = client_factory or get_llm_client
     primary_model = (model_id or "").strip() or (
@@ -112,9 +151,11 @@ def invoke_with_fallback(
     )
     attempts = 1 + max(0, int(max_retries_per_task))
     last_err: Optional[Exception] = None
+    cache_key = f"{primary_model}|{','.join(getattr(t, 'name', str(t)) for t in (tools or []))}"
 
     def _build_runnable(target_model: str) -> Any:
-        llm = factory(
+        llm = _call_client_factory(
+            factory,
             role=role,
             model_id=target_model,
             temperature=temperature,
@@ -124,11 +165,19 @@ def invoke_with_fallback(
         )
         return llm.bind_tools(tools) if tools else llm
 
-    for _ in range(attempts):
+    for attempt in range(attempts):
         try:
-            runnable = _build_runnable(primary_model)
-            return runnable.invoke(messages), primary_model, False
+            if attempt == 0 and runnable_cache is not None and cache_key in runnable_cache:
+                runnable = runnable_cache[cache_key]
+            else:
+                runnable = _build_runnable(primary_model)
+            result = runnable.invoke(messages)
+            if runnable_cache is not None:
+                runnable_cache[cache_key] = runnable
+            return result, primary_model, False
         except Exception as err:
+            if runnable_cache is not None:
+                runnable_cache.pop(cache_key, None)
             last_err = err
 
     clean_fallback = (fallback_model or "").strip()

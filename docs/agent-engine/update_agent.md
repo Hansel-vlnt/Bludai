@@ -110,15 +110,45 @@ Chronological log of all changes made during the [plan_agent.md](plan_agent.md) 
 
 ## Step 4 — Graph & Node Cutover + Compatibility Shims
 
-- **Date:** *(pending)*
-- **Status:** Pending
-- **Commit:** *(awaiting user commit message)*
+- **Date:** 2026-12-12
+- **Status:** Complete, Verified & Pushed
+- **Commit:** `graph update`
 
 ### Changes Applied
-- *(To be written by executing agent before commit/push.)*
+- **`backend/bludai/core/llm_client.py` [MODIFIED]:**
+  - Added `_call_client_factory()` using `inspect.signature()` (including `MagicMock.side_effect` inspection) so `invoke_with_fallback()` forwards `reasoning_effort`, `timeout`, and `max_retries` cleanly while staying compatible with legacy 3-argument `(role, model_id, temperature)` client factories.
+  - Added optional `runnable_cache` parameter to `invoke_with_fallback()` so healthy primary runnables (`ChatOpenAI` + bound tools) are reused across ReAct turns inside an agent run and evicted automatically on error retries.
+- **`backend/bludai/engine/runtime.py` & `backend/bludai/engine/__init__.py` [MODIFIED]:**
+  - Added `format_sources_block()`, optional `settings_fn` on `resolve_agent_model()`, and optional `settings_fn`/`emit_event_fn` hooks on `AgentRuntime.__init__()`.
+  - Added `AgentRuntime.run_supervisor_turn()` executing one config-driven Lead Orchestrator turn from `agents/lead_orchestrator/{config.json,prompt.md}` with dynamic `delegate_to_<id>` synthesis, `require_plan_first == "always"` physical tool gating (`[save_plan]` only until plan exists), nullable `temperature`, `reasoning_effort`, fallback failover, native/`<think>` reasoning extraction, fallback XML/JSON tool extraction, and `needs_verification` routing against `loader.get_post_processor()`.
+  - Added `AgentRuntime.run_post_processor()` executing `agents/citation_verifier/{config.json,prompt.md}` with nullable `temperature` (removing forced `0.0`), `verifier_start`/`verifier_done` SSE telemetry, and fail-open behavior on cancel, empty output, or LLM error.
+  - Updated `AgentRuntime.execute_task()` to emit `subagent_done` (`status="error"`) on unknown/disabled targets, avoid emitting `subagent_start` if already cancelled, and cache healthy primary runnables per `run_agent()` invocation.
+- **`agents/citation_verifier/config.json` [MODIFIED]:**
+  - Set `guardrails.max_retries_per_task` from `1` to `0` so the lightweight fail-open citation post-processor avoids redundant latency retries before failing open (still honoring `fallback_model` when configured).
+- **`backend/bludai/core/agent_manager.py` [MODIFIED]:**
+  - Removed hardcoded `DEFAULT_AGENTS`, `LEGACY_V1_DEFAULT_IDS`, `ROLE_ALIASES`, and monolithic `.bludai_agents.json` persistence.
+  - Converted `AgentManager` into a thin compatibility facade over `engine.loader.AgentLoader` (`get_all_agents`, `get_enabled_agents`, `get_agent`, `get_agent_by_name`, `resolve_agent`, `create_agent`, `update_agent`, `delete_agent`, `reset_to_defaults`, `heal_models_against_live_models`), keeping `temperature` nullable (`None` by default).
+- **`backend/bludai/core/models_manager.py` [MODIFIED]:**
+  - Dropped hardcoded `CANONICAL_V2_ROLES`, `LEGACY_V1_ROLE_MAP`, and `.bludai_roles.json` persistence.
+  - Resolved and persisted per-agent model overrides directly on `agents/<id>/config.json` via `AgentLoader` (`normalize_role_name`, `get_model_for_role`, `set_model_for_role`, `clear_model_for_role`, `get_all_roles`, `_heal_roles_against_live_models`) while keeping `roles` property compatibility and live `/v1/models` filtering/self-healing.
+- **`backend/bludai/nodes/supervisor.py`, `worker.py`, `verifier.py` [MODIFIED]:**
+  - Replaced hardcoded prompts, temperatures, and duplicate execution loops with thin compatibility shims delegating directly to `AgentRuntime` & `AgentLoader` (re-exporting shared helpers from `engine.runtime` and preserving `get_llm_client`/`agent_manager`/`settings_manager`/`get_store`/`emit_semantic_event` patch points until Step 7 cleanup).
+- **`backend/bludai/core/graph.py` [MODIFIED]:**
+  - Cut over `lead_agent`, `lead_tools`, `prepare_dispatch`, `subagent_worker`, `collect_reports`, and `citation_verifier` to `AgentLoader` + `AgentRuntime` (with optional `loader` injection on `build_graph()`).
+  - Enabled dynamic `delegate_to_<id>` parallel LangGraph `Send()` fan-out alongside legacy `spawn_subagents`, preserving exact tool names (`delegate_to_<id>` or `spawn_subagents`) on fan-in `ToolMessage`s and propagating `delegation_depth` / `inherited_max_depth` so sub-supervisors recurse cleanly.
+  - Wired `lead_tools_node` to execute any tool allowed by `lead_orchestrator/config.json`, validate `save_plan` against `ExecutionPlan` & `max_plan_steps`, and enforce `require_human_approval` LangGraph `interrupt()` with early `END` routing on rejection.
+- **`backend/bludai/commands.py` [MODIFIED]:**
+  - Updated `/models` and `/ask` to read configured agents dynamically from `AgentLoader`, displaying all agents with execution mode / model inheritance and invoking `/ask <Agent>` with the agent's rendered `prompt.md`, resolved model, nullable `temperature`, and `reasoning_effort`.
+- **`backend/tests/test_graph_cutover.py` [NEW]:**
+  - Added 4 end-to-end Step 4 integration tests covering parallel `delegate_to_*` `Send()` fan-out + nullable-temperature verifier, zero-Python custom sub-supervisor + custom worker recursion with nested source/token rollup, `require_plan_first="always"` + `require_human_approval=True` interrupt/resume, and removal of hardcoded constants + dynamic CLI `/models` & `/ask`.
+- **`backend/tests/test_phase2_orchestrator.py` & `backend/tests/test_phase3_server.py` [MODIFIED]:**
+  - Updated 4 legacy test blocks (`test_phase2_orchestrator.test_09` and `test_phase3_server.test_10`, `test_11` part 6, `test_12` part 1) that previously patched removed `AGENTS_FILE`/`ROLES_FILE` globals to run the exact same migration, role API, and live-model self-healing assertions against isolated `AgentLoader` + `migrate_legacy_configs()` directories.
+- **Knowledge Graph & `.gitignore` Audit:**
+  - Ran `graphify update .` (exit `0`).
+  - Audited `git status --short` and `git check-ignore -v` confirming only Step 4 files + `docs/agent-engine/` are modified and all secrets/runtime configs/build outputs remain excluded.
 
 ### Verification Snapshot
-- *(Brief pass/fail summary linking to [result_agent.md](result_agent.md#step-4--graph--node-cutover--compatibility-shims).)*
+- **PASS** — `test_graph_cutover`: `4/4` passed (`4.371s`); full backend suite: `73/73` passed (`14.183s`); eval `--dry-run`: `15` prompts validated; `graphify update .`: exit `0`. See [result_agent.md](result_agent.md#step-4--graph--node-cutover--compatibility-shims).
 
 ---
 

@@ -92,16 +92,27 @@ Tracks real verification runs, edge-case findings, and fix recommendations for e
 
 ## Step 4 — Graph & Node Cutover + Compatibility Shims
 
-- **Status:** Pending
+- **Status:** PASS (`2026-12-12`)
 
 ### Commands & Observed Results
 | Check | Command | Exit Code | Result |
 | :--- | :--- | :--- | :--- |
-| Full backend regression | `python -m unittest discover -s tests -v` | - | - |
-| Eval harness dry-run | `python evals/run_research_evals.py --dry-run` | - | - |
+| Step 4 Graph Cutover tests | `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest tests.test_graph_cutover -v` | `0` | **PASS** — `Ran 4 tests in 4.371s — OK` (`parallel delegate_to_* + nullable temp verifier`, `custom sub-supervisor + worker zero-Python recursion`, `require_plan_first='always' + plan_approval interrupt/resume`, `no hardcoded constants + dynamic /models & /ask`) |
+| Full backend regression | `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v` | `0` | **PASS** — `Ran 73 tests in 14.183s — OK` (`69` prior + `4` new Step 4 tests; `0` failures, `0` errors) |
+| Eval harness dry-run | `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe evals\run_research_evals.py --dry-run` | `0` | **PASS** — `15` prompts validated across `5` categories (`3` each) |
+| Graphify update | `cd d:\Bludai; graphify update .` | `0` | **PASS** — AST graph updated cleanly |
+| `.gitignore` & status audit | `cd d:\Bludai; git status --short; git check-ignore -v backend/.env backend/.bludai_settings.json backend/.bludai_roles.json backend/.bludai_agents.json backend/.bludai_agents_migrated.json backend/eval_results.json web-ui/dist graphify-out` | `0` | **PASS** — Only intended Step 4 files + `docs/agent-engine/` modified; `.env`, `.bludai*`, `eval_results.json`, `web-ui/dist`, and `graphify-out/` remain excluded |
 
 ### Bugs, Edge Cases & Fix Recommendations
-- *(To be recorded.)*
+- **Real issues caught on first test run and fixed cleanly in Step 4:**
+  1. **`MagicMock(side_effect=fn)` signature inspection in `llm_client._call_client_factory()`:** `inspect.signature(MagicMock)` reports `(*args, **kwargs)` even when `side_effect` only accepts `(role, model_id, temperature)`, causing `TypeError: unexpected keyword argument 'reasoning_effort'` on 4 existing Phase 2/3 tests. Fixed by unwrapping callable `getattr(factory, "side_effect", None)` before `inspect.signature()`.
+  2. **Per-turn `bind_tools()` recreation inside `AgentRuntime` ReAct loops:** Re-instantiating `ChatOpenAI` and calling `bind_tools()` on every turn inside `run_agent()` wasted connection pools and broke stateful `FakeLLM.bind_tools()` mocks (`test_phase1_foundation.test_worker_does_not_double_truncate_read_file`). Fixed by adding `runnable_cache` to `invoke_with_fallback()` (reusing healthy primary runnables across turns within a run while evicting on any error so retries still rebuild fresh clients).
+  3. **Fail-open post-processor retry policy:** Set `agents/citation_verifier/config.json` `guardrails.max_retries_per_task` from `1` to `0` so the lightweight verifier fails open immediately without doubling latency (still allowing `fallback_model` failover if configured).
+  4. **Evolved legacy test mocks updated (documented explicitly per Step 4 spec):** `test_phase2_orchestrator.test_09` and `test_phase3_server.test_10`, `test_11` (part 6), and `test_12` (part 1) previously monkeypatched removed `AGENTS_FILE`/`ROLES_FILE` globals; updated them to test the exact same v1->v2 migration, `/api/roles` sync, and live-model self-healing invariants against isolated `AgentLoader` + `migrate_legacy_configs()` temp directories.
+- **Note for Step 5 (Low / Info):**
+  - `AgentManager.get_all_agents()` now returns all loaded bundles from `agents/` (including `lead_orchestrator` and `citation_verifier`) and exposes hybrid fields alongside legacy keys. In Step 5, `api/agents_router.py` will expose full `AgentConfig` + `prompt_md` CRUD and `/api/agents/validate` with structured 422 issues, and `api/server.py` will simplify `/api/roles` to delegate directly to `AgentLoader` / `ModelsManager`.
+  - Local repo workspace has legacy `backend/.bludai_agents.json` containing 3 custom agents (`sitearchitect`, `stylistengineer`, `scriptmaster`); `AgentManager` intentionally does NOT auto-run `migrate_legacy_configs()` on Python module import so tests and imports never mutate tracked `agents/` files unexpectedly.
+- **No P0/P1/P2 failures observed in Step 4.**
 
 ---
 

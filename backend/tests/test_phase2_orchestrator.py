@@ -585,6 +585,8 @@ class TestPhase2Orchestrator(unittest.TestCase):
 
     def test_09_agent_manager_v1_migration_and_aliases(self):
         from bludai.core import agent_manager as am_mod
+        from bludai.engine.loader import DEFAULT_AGENTS_DIR, AgentLoader
+        from bludai.engine.migrator import migrate_legacy_configs
 
         legacy_agents = [
             {"id": "developer", "name": "Developer", "model": "custom/dev-model", "tools": ["read_file"], "enabled": True},
@@ -595,29 +597,38 @@ class TestPhase2Orchestrator(unittest.TestCase):
         ]
         agents_file = self.tmp / ".bludai_agents.json"
         agents_file.write_text(json.dumps(legacy_agents), encoding="utf-8")
+        iso_agents_dir = self.tmp / "agents_ws"
+        shutil.copytree(DEFAULT_AGENTS_DIR, iso_agents_dir)
+        marker_file = self.tmp / ".migrated_marker.json"
 
-        with mock.patch.object(am_mod, "AGENTS_FILE", str(agents_file)):
-            mgr = am_mod.AgentManager()
-            names = [a["name"] for a in mgr.get_all_agents()]
-            self.assertIn("Researcher", names)
-            self.assertIn("CodebaseExplorer", names)
-            self.assertIn("Coder", names)
-            self.assertIn("CodeReviewer", names)
-            self.assertIn("SiteArchitect", names)  # Custom agent preserved!
-            self.assertEqual(mgr.get_agent("coder")["model"], "custom/dev-model")
-            self.assertEqual(mgr.get_agent("researcher")["model"], "custom/res-model")
+        migrate_legacy_configs(
+            agents_dir=iso_agents_dir,
+            legacy_agents_file=agents_file,
+            legacy_roles_file=self.tmp / ".no_roles.json",
+            marker_file=marker_file,
+        )
 
-            # Legacy role aliases resolve cleanly to Coder
-            self.assertEqual(mgr.resolve_agent("Developer")["name"], "Coder")
-            self.assertEqual(mgr.resolve_agent("Executor")["name"], "Coder")
+        mgr = am_mod.AgentManager(loader=AgentLoader(agents_dir=iso_agents_dir, auto_load=True))
+        names = [a["name"] for a in mgr.get_all_agents()]
+        self.assertIn("Researcher", names)
+        self.assertIn("CodebaseExplorer", names)
+        self.assertIn("Coder", names)
+        self.assertIn("CodeReviewer", names)
+        self.assertIn("SiteArchitect", names)  # Custom agent preserved!
+        self.assertEqual(mgr.get_agent("coder")["model"], "custom/dev-model")
+        self.assertEqual(mgr.get_agent("researcher")["model"], "custom/res-model")
 
-            # Disabled specialist must NOT be resolved or silently escalated to another agent
-            mgr.update_agent("researcher", {"enabled": False})
-            self.assertIsNone(mgr.resolve_agent("Researcher"))
+        # Legacy role aliases resolve cleanly to Coder
+        self.assertEqual(mgr.resolve_agent("Developer")["name"], "Coder")
+        self.assertEqual(mgr.resolve_agent("Executor")["name"], "Coder")
 
-            # Dead files removed
-            self.assertFalse((BACKEND_ROOT / "bludai" / "nodes" / "developer.py").exists())
-            self.assertFalse((BACKEND_ROOT / "bludai" / "nodes" / "executor.py").exists())
+        # Disabled specialist must NOT be resolved or silently escalated to another agent
+        mgr.update_agent("researcher", {"enabled": False})
+        self.assertIsNone(mgr.resolve_agent("Researcher"))
+
+        # Dead files removed
+        self.assertFalse((BACKEND_ROOT / "bludai" / "nodes" / "developer.py").exists())
+        self.assertFalse((BACKEND_ROOT / "bludai" / "nodes" / "executor.py").exists())
 
         from bludai.nodes.worker import subagent_worker_node
         with mock.patch("bludai.nodes.worker.agent_manager.resolve_agent", return_value=None):

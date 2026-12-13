@@ -119,17 +119,19 @@ def cmd_save_skill(args, state_ctx):
         console.print(f"[bold red]Exception saving skill:[/] {e}")
     return True
 
-@registry.register("models", "List or set connected models. Usage: /models [refresh | set <Role|default> <ModelName>]")
+@registry.register("models", "List or set connected models. Usage: /models [refresh | set <Agent|default> <ModelName>]")
 def cmd_models(args, state_ctx):
     from bludai.core.models_manager import models_manager
     from bludai.core.settings_manager import settings_manager
-    
+    from bludai.engine.loader import get_agent_loader
+
     parts = args.strip().split()
     if not parts or parts[0] == "refresh":
         force = (len(parts) > 0 and parts[0] == "refresh")
         console.print("\n[bold cyan]=== Connected Models (from 9Router) ===[/]")
         available = models_manager.get_available_models(force_refresh=force)
         default_model = models_manager.get_best_default_model()
+        subagent_default = (settings_manager.get_settings().get("subagent_model") or "").strip()
         if available:
             for m in available:
                 is_active = (m == default_model)
@@ -137,54 +139,84 @@ def cmd_models(args, state_ctx):
                 console.print(f"  - [green]{m}[/]{suffix}")
         else:
             console.print("  [yellow]No models found or 9Router not reachable.[/]")
-            
-        console.print("\n[bold cyan]=== Current Role Assignments ===[/]")
-        roles = models_manager.get_all_roles()
-        core_roles = ["LeadAgent", "Researcher", "CodebaseExplorer", "Coder", "CodeReviewer", "Verifier"]
-        all_roles_to_display = set(core_roles + list(roles.keys()))
-        
-        for r in sorted(all_roles_to_display):
-            assigned = roles.get(r, f"[dim]{default_model}[/]")
-            console.print(f"  [bold yellow]{r:<20}[/] {assigned}")
+
+        console.print("\n[bold cyan]=== Configured Agents & Model Assignments ===[/]")
+        bundles = get_agent_loader().list_bundles(enabled_only=False)
+        for bundle in bundles:
+            cfg = bundle.config
+            inherited = subagent_default if (cfg.execution_mode != "supervisor" and subagent_default) else default_model
+            assigned = cfg.llm.model if cfg.llm.model else f"[dim]{inherited}[/]"
+            status_tag = "" if cfg.enabled else " [red](disabled)[/]"
+            console.print(f"  [bold yellow]{cfg.name:<20}[/] [dim]({cfg.id}, {cfg.execution_mode})[/] {assigned}{status_tag}")
         console.print()
         return True
-        
+
     if parts[0] == "set" and len(parts) >= 3:
         target = parts[1]
         model_name = parts[2]
-        
+
         if target.lower() == "default":
             settings_manager.update_settings({"default_model": model_name})
             console.print(f"[bold green]Success:[/] Default model updated to '{model_name}'.")
         else:
             models_manager.set_model_for_role(target, model_name)
-            console.print(f"[bold green]Success:[/] Assigned '{model_name}' to role '{target}'.")
+            console.print(f"[bold green]Success:[/] Assigned '{model_name}' to agent '{target}'.")
         return True
-        
-    console.print("[bold red]Usage:[/] /models [refresh | set <Role|default> <ModelName>]")
+
+    console.print("[bold red]Usage:[/] /models [refresh | set <Agent|default> <ModelName>]")
     return True
 
-@registry.register("ask", "Ask a specific role directly (bypasses agent workflow). Usage: /ask <Role> <Message>")
+@registry.register("ask", "Ask a configured agent directly (bypasses orchestration). Usage: /ask <Agent> <Message>")
 def cmd_ask(args, state_ctx):
     parts = args.strip().split(maxsplit=1)
     if len(parts) < 2:
-        console.print("[bold red]Usage:[/] /ask <Role> <Message>")
+        console.print("[bold red]Usage:[/] /ask <Agent> <Message>")
         return True
-        
+
     role = parts[0]
     question = parts[1]
-    
+
+    from langchain_core.messages import HumanMessage, SystemMessage
     from bludai.core.llm_client import get_llm_client
-    from langchain_core.messages import HumanMessage
-    
-    console.print(f"[dim]Calling {role}...[/]")
+    from bludai.engine.loader import get_agent_loader
+    from bludai.engine.runtime import resolve_agent_model
+
+    loader = get_agent_loader()
+    bundle = loader.resolve(role, enabled_only=False)
+
+    display_name = bundle.config.name if bundle is not None else role
+    console.print(f"[dim]Calling {display_name}...[/]")
     try:
-        llm = get_llm_client(role=role)
-        response = llm.invoke([HumanMessage(content=question)])
-        console.print(f"\n[bold magenta][{role}]:[/] {response.content}\n")
+        if bundle is not None:
+            model_id = resolve_agent_model(bundle.config)
+            llm = get_llm_client(
+                role=bundle.config.name,
+                model_id=model_id,
+                temperature=bundle.config.llm.temperature,
+                reasoning_effort=bundle.config.llm.reasoning_effort,
+            )
+            rendered_prompt = bundle.render_prompt(
+                {
+                    "agent_name": bundle.config.name,
+                    "agent_id": bundle.config.id,
+                    "allowed_tools": ", ".join(bundle.config.capabilities.allowed_tools) or "none",
+                    "allowed_subagents": ", ".join(bundle.config.capabilities.allowed_subagents) or "none",
+                }
+            ).strip()
+            msgs = ([SystemMessage(content=rendered_prompt)] if rendered_prompt else []) + [
+                HumanMessage(content=question)
+            ]
+        else:
+            available = ", ".join(b.config.name for b in loader.list_bundles(enabled_only=False))
+            console.print(f"[yellow]Note:[/] Agent '{role}' not found in agents/ (available: {available}). Using default model.")
+            llm = get_llm_client(role=role)
+            msgs = [HumanMessage(content=question)]
+
+        response = llm.invoke(msgs)
+        console.print(f"\n[bold magenta][{display_name}]:[/] {response.content}\n")
     except Exception as e:
-        console.print(f"[bold red]Error communicating with {role}:[/] {e}")
-        
+        console.print(f"[bold red]Error communicating with {display_name}:[/] {e}")
+
     return True
 
 @registry.register("mode", "View the active platform operation mode.")

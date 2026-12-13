@@ -620,6 +620,9 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
         self.assertTrue(mm_mod.is_chat_model("openrouter/eclipse-chat-7b"))
 
         # 2. v1 role migration prunes Supervisor/Developer/Executor & dead ag/gemini-3.8-flash entries
+        from bludai.engine.loader import DEFAULT_AGENTS_DIR, AgentLoader
+        from bludai.engine.migrator import migrate_legacy_configs
+
         roles_file = self.tmp / ".bludai_roles.json"
         roles_file.write_text(
             json.dumps(
@@ -633,48 +636,56 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        with mock.patch.object(mm_mod, "ROLES_FILE", str(roles_file)):
-            mm = mm_mod.ModelsManager()
-            roles = mm.get_all_roles()
-            self.assertNotIn("Supervisor", roles)
-            self.assertNotIn("Developer", roles)
-            self.assertNotIn("Executor", roles)
-            self.assertEqual(roles.get("LeadAgent"), "ag/gemini-4-hydrogen-high")
-            self.assertEqual(roles.get("CodeReviewer"), "ag/claude-sonnet-5-5")
-            self.assertNotIn("Researcher", roles)  # Retired ag/gemini-3.8-flash pruned
-            self.assertEqual(mm.get_model_for_role("Supervisor"), "ag/gemini-4-hydrogen-high")
+        iso_agents_1 = self.tmp / "agents_test10_roles"
+        shutil.copytree(DEFAULT_AGENTS_DIR, iso_agents_1)
+        migrate_legacy_configs(
+            agents_dir=iso_agents_1,
+            legacy_agents_file=self.tmp / ".missing_agents.json",
+            legacy_roles_file=roles_file,
+            marker_file=self.tmp / ".marker_roles.json",
+        )
+        loader_1 = AgentLoader(agents_dir=iso_agents_1, auto_load=True)
+        mm = mm_mod.ModelsManager(loader=loader_1)
+        roles = mm.get_all_roles()
+        self.assertNotIn("Supervisor", roles)
+        self.assertNotIn("Developer", roles)
+        self.assertNotIn("Executor", roles)
+        self.assertEqual(roles.get("LeadAgent"), "ag/gemini-4-hydrogen-high")
+        self.assertEqual(roles.get("CodeReviewer"), "ag/claude-sonnet-5-5")
+        self.assertNotIn("Researcher", roles)  # Retired ag/gemini-3.8-flash pruned
+        self.assertEqual(mm.get_model_for_role("Supervisor"), "ag/gemini-4-hydrogen-high")
 
-            # Live /v1/models fetch filters non-chat models and selects active preferred default
-            fake_payload = {
-                "data": [
-                    {"id": "nvidia/nvclip"},
-                    {"id": "nvidia/parakeet-ctc-1.1b-asr"},
-                    {"id": "nvidia/riva-translate-4b-instruct-v2"},
-                    {"id": "nvidia/meta/llama-guard-4-12b"},
-                    {"id": "ag/gemini-4-hydrogen"},
-                    {"id": "ag/gemini-4-hydrogen-high"},
-                    {"id": "ag/claude-sonnet-5-5"},
-                ]
-            }
+        # Live /v1/models fetch filters non-chat models and selects active preferred default
+        fake_payload = {
+            "data": [
+                {"id": "nvidia/nvclip"},
+                {"id": "nvidia/parakeet-ctc-1.1b-asr"},
+                {"id": "nvidia/riva-translate-4b-instruct-v2"},
+                {"id": "nvidia/meta/llama-guard-4-12b"},
+                {"id": "ag/gemini-4-hydrogen"},
+                {"id": "ag/gemini-4-hydrogen-high"},
+                {"id": "ag/claude-sonnet-5-5"},
+            ]
+        }
 
-            class _FakeResp:
-                status = 200
+        class _FakeResp:
+            status = 200
 
-                def read(self):
-                    return json.dumps(fake_payload).encode("utf-8")
+            def read(self):
+                return json.dumps(fake_payload).encode("utf-8")
 
-                def __enter__(self):
-                    return self
+            def __enter__(self):
+                return self
 
-                def __exit__(self, *args):
-                    return False
+            def __exit__(self, *args):
+                return False
 
-            with mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
-                live_models = mm.get_available_models(force_refresh=True)
-                self.assertEqual(
-                    live_models,
-                    ["ag/gemini-4-hydrogen", "ag/gemini-4-hydrogen-high", "ag/claude-sonnet-5-5"],
-                )
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
+            live_models = mm.get_available_models(force_refresh=True)
+            self.assertEqual(
+                live_models,
+                ["ag/gemini-4-hydrogen", "ag/gemini-4-hydrogen-high", "ag/claude-sonnet-5-5"],
+            )
 
         # 3. SettingsManager self-heals retired default_model / subagent_model on load
         settings_file = self.tmp / ".bludai_settings.json"
@@ -690,7 +701,7 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
             self.assertEqual(sm.get_settings()["default_model"], mm_mod.DEFAULT_CHAT_MODEL)
             self.assertEqual(sm.get_settings()["subagent_model"], "")
 
-        # 4. AgentManager clears retired ag/gemini-3.8-flash overrides while preserving valid custom models
+        # 4. AgentManager + migrator clear retired ag/gemini-3.8-flash overrides while preserving valid custom models
         agents_file = self.tmp / ".bludai_agents.json"
         agents_file.write_text(
             json.dumps(
@@ -701,10 +712,17 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        with mock.patch.object(am_mod, "AGENTS_FILE", str(agents_file)):
-            am = am_mod.AgentManager()
-            self.assertEqual(am.get_agent("researcher")["model"], "")
-            self.assertEqual(am.get_agent("coder")["model"], "ag/claude-sonnet-5-5")
+        iso_agents_2 = self.tmp / "agents_test10_agents"
+        shutil.copytree(DEFAULT_AGENTS_DIR, iso_agents_2)
+        migrate_legacy_configs(
+            agents_dir=iso_agents_2,
+            legacy_agents_file=agents_file,
+            legacy_roles_file=self.tmp / ".missing_roles2.json",
+            marker_file=self.tmp / ".marker_agents2.json",
+        )
+        am = am_mod.AgentManager(loader=AgentLoader(agents_dir=iso_agents_2, auto_load=True))
+        self.assertEqual(am.get_agent("researcher")["model"], "")
+        self.assertEqual(am.get_agent("coder")["model"], "ag/claude-sonnet-5-5")
 
     def test_11_step3_timeout_precedence_mentions_sources_and_lazy_vector_store(self):
         """Step 3: LLM timeout/retries, subagent precedence, role sync, @filepath sources, lazy ChromaDB, SSE model_error."""
@@ -796,29 +814,23 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
         # 6. GET /api/roles returns "" for unpinned agents and POST /api/roles clears on "" / "__default__"
         from bludai.core import agent_manager as am_mod
         from bludai.core import models_manager as mm_mod
+        from bludai.engine.loader import DEFAULT_AGENTS_DIR, AgentLoader
 
-        agents_file = self.tmp / ".roles_agents.json"
-        roles_file = self.tmp / ".roles_map.json"
-        agents_file.write_text(
-            json.dumps([{"id": "researcher", "name": "Researcher", "model": "", "tools": ["web_search"], "enabled": True}]),
-            encoding="utf-8",
-        )
+        iso_roles_dir = self.tmp / "agents_roles_api"
+        shutil.copytree(DEFAULT_AGENTS_DIR / "researcher", iso_roles_dir / "researcher")
+        roles_loader = AgentLoader(agents_dir=iso_roles_dir, auto_load=True)
+        tmp_am = am_mod.AgentManager(loader=roles_loader)
+        tmp_mm = mm_mod.ModelsManager(loader=roles_loader)
         with (
-            mock.patch.object(am_mod, "AGENTS_FILE", str(agents_file)),
-            mock.patch.object(mm_mod, "ROLES_FILE", str(roles_file)),
+            mock.patch.object(srv, "agent_manager", tmp_am),
+            mock.patch.object(srv, "models_manager", tmp_mm),
+            mock.patch.object(srv, "recompile_graph"),
         ):
-            tmp_am = am_mod.AgentManager()
-            tmp_mm = mm_mod.ModelsManager()
-            with (
-                mock.patch.object(srv, "agent_manager", tmp_am),
-                mock.patch.object(srv, "models_manager", tmp_mm),
-                mock.patch.object(srv, "recompile_graph"),
-            ):
-                self.assertEqual(self.client.get("/api/roles").json(), {"Researcher": ""})
-                self.client.post("/api/roles", json={"role": "Researcher", "model_name": "ag/claude-sonnet-5-5"})
-                self.assertEqual(self.client.get("/api/roles").json(), {"Researcher": "ag/claude-sonnet-5-5"})
-                self.client.post("/api/roles", json={"role": "Researcher", "model_name": "__default__"})
-                self.assertEqual(self.client.get("/api/roles").json(), {"Researcher": ""})
+            self.assertEqual(self.client.get("/api/roles").json(), {"Researcher": ""})
+            self.client.post("/api/roles", json={"role": "Researcher", "model_name": "ag/claude-sonnet-5-5"})
+            self.assertEqual(self.client.get("/api/roles").json(), {"Researcher": "ag/claude-sonnet-5-5"})
+            self.client.post("/api/roles", json={"role": "Researcher", "model_name": "__default__"})
+            self.assertEqual(self.client.get("/api/roles").json(), {"Researcher": ""})
 
     def test_12_step4_offline_cache_invalidation_cli_fallback_and_eval_lead_model(self):
         """Step 4: POST /api/settings invalidates model cache, offline router reports router_online=False, CLI falls back without Win32 console, evals accept --lead-model."""
@@ -829,7 +841,6 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
 
         settings_file = self.tmp / ".step4_settings.json"
         env_file = self.tmp / ".step4.env"
-        roles_file = self.tmp / ".step4_roles.json"
 
         class _FakeHTTPResp:
             status = 200
@@ -847,13 +858,19 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
                 return False
 
         # 1. Offline router cache invalidation & honest router_online=False
+        from bludai.core import agent_manager as am_mod
+        from bludai.engine.loader import DEFAULT_AGENTS_DIR, AgentLoader
+
+        iso_step4_agents = self.tmp / "agents_step4_heal"
+        shutil.copytree(DEFAULT_AGENTS_DIR, iso_step4_agents)
+        step4_loader = AgentLoader(agents_dir=iso_step4_agents, auto_load=True)
+
         with (
             mock.patch.object(sm_mod, "SETTINGS_FILE", str(settings_file)),
             mock.patch.object(sm_mod, "ENV_FILE", str(env_file)),
-            mock.patch.object(mm_mod, "ROLES_FILE", str(roles_file)),
         ):
             tmp_sm = sm_mod.SettingsManager()
-            tmp_mm = mm_mod.ModelsManager()
+            tmp_mm = mm_mod.ModelsManager(loader=step4_loader)
             with (
                 mock.patch.object(srv, "settings_manager", tmp_sm),
                 mock.patch.object(sm_mod, "settings_manager", tmp_sm),
@@ -890,28 +907,17 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
                     self.assertEqual(tmp_mm.get_available_models(force_refresh=True), [])
                     self.assertEqual(tmp_mm._cached_models, [])
 
-                # Stale .bludai_agents.json model pins absent from live /v1/models self-heal to ""
-                from bludai.core import agent_manager as am_mod
-
-                step4_agents_file = self.tmp / ".step4_agents.json"
-                step4_agents_file.write_text(
-                    json.dumps(
-                        [
-                            {"id": "researcher", "name": "Researcher", "model": "retired/missing-model", "tools": ["web_search"], "enabled": True},
-                            {"id": "coder", "name": "Coder", "model": "ag/gemini-4-hydrogen", "tools": ["read_file"], "enabled": True},
-                        ]
-                    ),
-                    encoding="utf-8",
-                )
-                with mock.patch.object(am_mod, "AGENTS_FILE", str(step4_agents_file)):
-                    tmp_am = am_mod.AgentManager()
-                    with (
-                        mock.patch.object(am_mod, "agent_manager", tmp_am),
-                        mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResp({"data": [{"id": "ag/gemini-4-hydrogen"}]})),
-                    ):
-                        tmp_mm.get_available_models(force_refresh=True)
-                    self.assertEqual(tmp_am.get_agent("researcher")["model"], "")
-                    self.assertEqual(tmp_am.get_agent("coder")["model"], "ag/gemini-4-hydrogen")
+                # Stale agent config model pins absent from live /v1/models self-heal to ""
+                tmp_am = am_mod.AgentManager(loader=step4_loader)
+                tmp_am.update_agent("researcher", {"model": "retired/missing-model"})
+                tmp_am.update_agent("coder", {"model": "ag/gemini-4-hydrogen"})
+                with (
+                    mock.patch.object(am_mod, "agent_manager", tmp_am),
+                    mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResp({"data": [{"id": "ag/gemini-4-hydrogen"}]})),
+                ):
+                    tmp_mm.get_available_models(force_refresh=True)
+                self.assertEqual(tmp_am.get_agent("researcher")["model"], "")
+                self.assertEqual(tmp_am.get_agent("coder")["model"], "ag/gemini-4-hydrogen")
 
         # 2. CLI _create_prompt_reader gracefully falls back to input() without Win32 console
         from bludai import cli as cli_mod
