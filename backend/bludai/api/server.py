@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.types import Command
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import iterate_in_threadpool
 
 # Ensure backend root is in path
@@ -22,6 +22,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".
 # Load .env variables
 load_dotenv(os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")), ".env"))
 
+from bludai.api.agents_router import router as agents_router
 from bludai.core.agent_manager import agent_manager
 from bludai.core.graph import recompile_graph
 from bludai.core.memory import get_checkpointer
@@ -32,11 +33,14 @@ from bludai.core.session_manager import session_manager
 from bludai.core.settings_manager import is_masked_secret, mask_secret, settings_manager
 from bludai.core.vector_store import vector_store
 from bludai.core.workspace_manager import workspace_manager
-from bludai.nodes.supervisor import extract_think_blocks
-from bludai.nodes.worker import _content_to_text, _dedupe_list, _dedupe_sources
+from bludai.engine.runtime import (
+    content_to_text as _content_to_text,
+    dedupe_list as _dedupe_list,
+    dedupe_sources as _dedupe_sources,
+    extract_think_blocks,
+)
 from bludai.tools.artifact_tools import active_thread_id_ctx, get_thread_artifacts_dir
 from bludai.tools.file_tools import MAX_READ_FILE_BYTES, is_binary_file
-from bludai.tools.registry import list_available_tools
 
 DEFAULT_CORS_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
 MAX_ATTACHED_FILES = 4
@@ -69,6 +73,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(agents_router)
 
 
 class ChatRequest(BaseModel):
@@ -77,9 +82,16 @@ class ChatRequest(BaseModel):
     mode: str = "role"
     lead_model: Optional[str] = None
     basic_model: Optional[str] = None
-    temperature: Optional[float] = None
+    temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     project_path: Optional[str] = None
     verify_citations: Optional[bool] = None
+
+    @field_validator("temperature", mode="before")
+    @classmethod
+    def _normalize_nullable_temperature(cls, value: Any) -> Optional[float]:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        return float(value)
 
 
 class ResumeRequest(BaseModel):
@@ -97,32 +109,6 @@ class StopRequest(BaseModel):
 class RoleAssignmentRequest(BaseModel):
     role: str
     model_name: str
-
-
-class AgentCreateRequest(BaseModel):
-    name: str
-    title: Optional[str] = ""
-    description: Optional[str] = ""
-    system_prompt: Optional[str] = ""
-    model: Optional[str] = ""
-    temperature: Optional[float] = 0.2
-    tools: Optional[List[str]] = []
-    enabled: Optional[bool] = True
-    icon: Optional[str] = "Bot"
-    color: Optional[str] = "#38bdf8"
-
-
-class AgentUpdateRequest(BaseModel):
-    name: Optional[str] = None
-    title: Optional[str] = None
-    description: Optional[str] = None
-    system_prompt: Optional[str] = None
-    model: Optional[str] = None
-    temperature: Optional[float] = None
-    tools: Optional[List[str]] = None
-    enabled: Optional[bool] = None
-    icon: Optional[str] = None
-    color: Optional[str] = None
 
 
 class SettingsRequest(BaseModel):
@@ -1146,81 +1132,35 @@ def get_models(refresh: bool = False):
     }
 
 
-@app.get("/api/agents")
-def get_agents():
-    return {"data": agent_manager.get_all_agents()}
-
-
-@app.post("/api/agents")
-def create_agent(req: AgentCreateRequest):
-    created = agent_manager.create_agent(req.model_dump())
-    recompile_graph()
-    return {"status": "success", "data": created}
-
-
-@app.put("/api/agents/{agent_id}")
-def update_agent(agent_id: str, req: AgentUpdateRequest):
-    updates = {k: v for k, v in req.model_dump().items() if v is not None}
-    updated = agent_manager.update_agent(agent_id, updates)
-    if not updated:
-        raise HTTPException(status_code=404, detail="Agent not found")
-    recompile_graph()
-    return {"status": "success", "data": updated}
-
-
-@app.delete("/api/agents/{agent_id}")
-def delete_agent(agent_id: str):
-    success = agent_manager.delete_agent(agent_id)
-    if not success:
-        raise HTTPException(status_code=404, detail="Agent not found")
-    recompile_graph()
-    return {"status": "success"}
-
-
-@app.post("/api/agents/reset")
-def reset_agents():
-    reset_list = agent_manager.reset_to_defaults()
-    recompile_graph()
-    return {"status": "success", "data": reset_list}
-
-
-@app.get("/api/tools")
-def get_available_tools():
-    return {"data": list_available_tools()}
-
-
 @app.get("/api/roles")
 def get_roles():
-    agents = agent_manager.get_all_agents()
-    current_saved_roles = models_manager.get_all_roles()
-
-    result = {}
-    for a in agents:
-        a_name = a.get("name")
-        if not a_name:
-            continue
-        explicit_model = (current_saved_roles.get(a_name) or a.get("model") or "").strip()
-        result[a_name] = explicit_model
-    return result
+    """Return unified agent display-name -> model-override map straight from `agents/*/config.json`."""
+    return {
+        a["name"]: (a.get("model") or "").strip()
+        for a in agent_manager.get_all_agents()
+        if a.get("name")
+    }
 
 
 @app.post("/api/roles")
 def set_role_model(req: RoleAssignmentRequest):
+    """Update a configured agent's `llm.model` pin directly via unified `AgentLoader` persistence."""
     clean_model = (req.model_name or "").strip()
-    if not clean_model or clean_model == "__default__":
-        models_manager.clear_model_for_role(req.role)
-        matched = agent_manager.get_agent_by_name(req.role)
-        if matched:
-            agent_manager.update_agent(matched["id"], {"model": ""})
-        recompile_graph()
-        return {"status": "success", "role": req.role, "model": ""}
+    target_model = "" if (not clean_model or clean_model == "__default__") else clean_model
 
-    models_manager.set_model_for_role(req.role, clean_model)
+    if not target_model:
+        models_manager.clear_model_for_role(req.role)
+    else:
+        models_manager.set_model_for_role(req.role, target_model)
+
     matched = agent_manager.get_agent_by_name(req.role)
-    if matched:
-        agent_manager.update_agent(matched["id"], {"model": clean_model})
     recompile_graph()
-    return {"status": "success", "role": req.role, "model": clean_model}
+    return {
+        "status": "success",
+        "role": matched["name"] if matched else req.role,
+        "agent_id": matched["id"] if matched else None,
+        "model": target_model,
+    }
 
 
 # ---------------------------------------------------------------------------

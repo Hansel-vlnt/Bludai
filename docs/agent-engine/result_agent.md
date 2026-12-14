@@ -118,15 +118,26 @@ Tracks real verification runs, edge-case findings, and fix recommendations for e
 
 ## Step 5 — Backend-to-UI API Contract (`agents_router.py` & `server.py`)
 
-- **Status:** Pending
+- **Status:** PASS (`2026-12-14`)
 
 ### Commands & Observed Results
 | Check | Command | Exit Code | Result |
 | :--- | :--- | :--- | :--- |
-| Server / API tests | `python -m unittest discover -s tests -v` | - | - |
+| Server / API tests (`test_phase3_server`) | `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest tests.test_phase3_server -v` | `0` | **PASS** — `Ran 14 tests in 9.984s — OK` (`12` prior + `2` new Step 5 tests covering `/api/agents*`, `/api/tools`, `/api/roles`, nullable `temperature`, and SSE stream/resume parity) |
+| Full backend regression | `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v` | `0` | **PASS** — `Ran 75 tests in 15.050s — OK` (`73` prior + `2` new Step 5 tests; `0` failures, `0` errors) |
+| Eval harness dry-run | `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe evals\run_research_evals.py --dry-run` | `0` | **PASS** — `15` prompts validated across `5` categories (`3` each) |
+| Graphify update | `cd d:\Bludai; graphify update .` | `0` | **PASS** — AST graph updated cleanly |
+| `.gitignore` & status audit | `cd d:\Bludai; git status --short; git check-ignore -v backend/.env backend/.bludai_settings.json backend/.bludai_roles.json backend/.bludai_agents.json backend/.bludai_agents_migrated.json backend/eval_results.json web-ui/dist graphify-out` | `0` | **PASS** — Only intended Step 5 files (`agents_router.py`, `server.py`, `state.py`, `test_phase3_server.py`) + `docs/agent-engine/` modified; all secrets/runtime configs/build outputs excluded |
 
 ### Bugs, Edge Cases & Fix Recommendations
-- *(To be recorded.)*
+- **Edge cases verified & handled proactively in Step 5:**
+  - Static routes `POST /api/agents/validate` and `POST /api/agents/reset` are declared ahead of `GET/PUT/DELETE /api/agents/{agent_id}` so FastAPI never misroutes static subpaths into `{agent_id}`.
+  - Payload normalization supports canonical `{config, prompt_md}`, flat hybrid payloads, and legacy pre-Step-6 UI payloads (including partial `PUT` toggles like `{"enabled": false}`), while explicitly preserving `null` values (`temperature: null`, `reasoning_effort: null`, `fallback_model: null`) so users can clear overrides back to upstream defaults.
+  - `GET /api/agents` returns both structured `AgentConfig` sections (`llm`, `planning_policy`, `guardrails`, `capabilities`, `context_policy`, `ui`), `prompt_md`, `allowed_placeholders`, and flat legacy aliases (`system_prompt`, `tools`, `model`, `temperature`, `icon`, `color`, `is_system`) so the existing Web UI continues functioning cleanly until Step 6 upgrades it.
+- **Note for Step 6 (Low / Info):**
+  - `AgentWorkplaceModal.jsx` can now consume `GET /api/agents` (`data` + `allowed_placeholders`), `GET /api/tools` (`privilege`), `GET /api/agents/{id}/files`, real-time `POST /api/agents/validate` (`422` structured `issues`), `POST/PUT/DELETE /api/agents`, and non-destructive `POST /api/agents/reset` directly.
+  - `SettingsModal.jsx` receives `LeadAgent` and `Verifier` automatically from `GET /api/roles` alongside all workers and custom agents.
+- **No P0/P1/P2 failures observed in Step 5.**
 
 ---
 

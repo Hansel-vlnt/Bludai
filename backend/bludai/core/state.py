@@ -37,7 +37,7 @@ class AgentState(TypedDict, total=False):
     checklist: str
     progress: int
     next: str
-    temperature: float
+    temperature: Optional[float]
     lead_model: Optional[str]
     verify_citations: bool
     project_path: str

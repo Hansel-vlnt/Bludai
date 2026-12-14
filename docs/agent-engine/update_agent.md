@@ -154,15 +154,37 @@ Chronological log of all changes made during the [plan_agent.md](plan_agent.md) 
 
 ## Step 5 — Backend-to-UI API Contract (`agents_router.py` & `server.py`)
 
-- **Date:** *(pending)*
-- **Status:** Pending
-- **Commit:** *(awaiting user commit message)*
+- **Date:** 2026-12-14
+- **Status:** Complete, Verified & Pushed
+- **Commit:** `ui update`
 
 ### Changes Applied
-- *(To be written by executing agent before commit/push.)*
+- **`backend/bludai/api/agents_router.py` [NEW]:**
+  - Added dedicated FastAPI `APIRouter(prefix="/api", tags=["agents"])` backed directly by `engine.loader.get_agent_loader()` and `tools.registry.list_available_tools()`:
+    - `GET /api/agents` (supports `?enabled_only=true`, returns full hybrid `AgentConfig` + `prompt_md` fields, legacy flat compatibility aliases for pre-Step-6 UI, and `allowed_placeholders`).
+    - `POST /api/agents/validate` (dry-run workspace DAG validation returning HTTP `200` on valid candidates or HTTP `422` with structured `{"valid": false, "detail": ..., "issues": [...]}` covering `DELEGATION_CYCLE`, `UNKNOWN_TOOL`, `INVALID_PLACEHOLDER`, `SUPERVISOR_EXECUTION_TOOL`, `SCHEMA_ERROR`, and `UNKNOWN_SUBAGENT` without touching disk).
+    - `POST /api/agents` (atomic create with `409 Conflict` duplicate-ID protection, `422` structured errors, nullable `temperature`/`reasoning_effort`, and `recompile_graph()`).
+    - `GET /api/agents/{agent_id}` and `GET /api/agents/{agent_id}/files` (returns raw `config.json` & `prompt.md` safely via `safe_join_and_resolve`).
+    - `PUT /api/agents/{agent_id}` (atomic partial or full hybrid update preserving explicit `null` clears such as `temperature: null` and `reasoning_effort: null`, keeping built-in flags intact, and leaving disk untouched on `422`).
+    - `DELETE /api/agents/{agent_id}` (enforces `BUILTIN_PROTECTED` and `SUBAGENT_DEPENDENCY` guards via HTTP `422`, deletes unreferenced custom bundles cleanly).
+    - `POST /api/agents/reset` (non-destructive built-in restoration preserving custom agents).
+    - `GET /api/tools` (returns all 15 registered tools with `privilege` metadata).
+- **`backend/bludai/api/server.py` [MODIFIED]:**
+  - Mounted `agents_router` via `app.include_router(agents_router)` and removed duplicate inline `/api/agents*`, `/api/tools`, `AgentCreateRequest`, and `AgentUpdateRequest`.
+  - Switched helper imports directly to `bludai.engine.runtime` (`extract_think_blocks`, `content_to_text`, `dedupe_list`, `dedupe_sources`).
+  - Added `@field_validator("temperature", mode="before")` on `ChatRequest` (range `0.0..2.0`, normalizing `null` / empty string `""` cleanly to `None` so unset temperature is never forced).
+  - Simplified `GET /api/roles` and `POST /api/roles` to read/write unified `AgentConfig.llm.model` once via `agent_manager`/`models_manager` (covering `lead_orchestrator`/`LeadAgent`, `citation_verifier`/`Verifier`, workers, and custom agents, returning canonical `role` and `agent_id`).
+- **`backend/bludai/core/state.py` [MODIFIED]:**
+  - Updated `AgentState.temperature` type annotation from `float` to `Optional[float]`.
+- **`backend/tests/test_phase3_server.py` [MODIFIED]:**
+  - Added `test_13_step5_agents_router_validation_crud_and_files` covering `/api/tools` privileges, `/api/agents` hybrid payload + `allowed_placeholders`, `/api/agents/{id}/files`, `/api/agents/validate` 422 structured errors (unknown tool, bad placeholder, supervisor privilege guard, A->B->A cycle), atomic create/409/PUT temperature-to-null/422 rollback, delete guards (`BUILTIN_PROTECTED` & `SUBAGENT_DEPENDENCY`), and non-destructive `/api/agents/reset`.
+  - Added `test_14_step5_roles_sync_nullable_temp_and_sse_resume_parity` covering `/api/roles` sync with `lead_orchestrator` & `citation_verifier`, nullable `"temperature": null` preservation across Lead/Worker/Verifier on `/api/chat/stream`, dynamic `delegate_to_*` SSE parity, and `plan_approval` interrupt + `/api/chat/resume`.
+- **Knowledge Graph & `.gitignore` Audit:**
+  - Ran `graphify update .` (exit `0`).
+  - Audited `git status --short` and `git check-ignore -v` confirming only intended Step 5 files + `docs/agent-engine/` are modified and all secrets/runtime files/build outputs remain excluded.
 
 ### Verification Snapshot
-- *(Brief pass/fail summary linking to [result_agent.md](result_agent.md#step-5--backend-to-ui-api-contract-agents_routerpy--serverpy).)*
+- **PASS** — `test_phase3_server`: `14/14` passed (`9.984s`); full backend suite: `75/75` passed (`15.050s`); eval `--dry-run`: `15` prompts validated; `graphify update .`: exit `0`. See [result_agent.md](result_agent.md#step-5--backend-to-ui-api-contract-agents_routerpy--serverpy).
 
 ---
 

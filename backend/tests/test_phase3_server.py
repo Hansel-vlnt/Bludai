@@ -987,6 +987,344 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
             self.assertEqual(seen_inputs.get("lead_model"), "ag/gemini-4-hydrogen-high")
             self.assertEqual(res["reply_preview"], "ok")
 
+    def test_13_step5_agents_router_validation_crud_and_files(self):
+        """Step 5: /api/tools privilege, /api/agents/validate 422 issues, atomic CRUD/rollback, delete guards & raw files."""
+        from bludai.api import agents_router as ar_mod
+        from bludai.engine.loader import DEFAULT_AGENTS_DIR, AgentLoader
+
+        iso_agents_dir = self.tmp / "step5_agents"
+        shutil.copytree(DEFAULT_AGENTS_DIR, iso_agents_dir)
+        iso_loader = AgentLoader(agents_dir=iso_agents_dir, builtin_seed_dir=DEFAULT_AGENTS_DIR, auto_load=True)
+
+        with (
+            mock.patch.object(ar_mod, "get_agent_loader", return_value=iso_loader),
+            mock.patch.object(ar_mod, "recompile_graph"),
+        ):
+            # 1. GET /api/tools includes privilege classification for every tool
+            r_tools = self.client.get("/api/tools")
+            self.assertEqual(r_tools.status_code, 200)
+            tools_data = r_tools.json()["data"]
+            self.assertGreaterEqual(len(tools_data), 15)
+            by_id = {t["id"]: t for t in tools_data}
+            self.assertEqual(by_id["run_terminal_command"]["privilege"], "execution")
+            self.assertEqual(by_id["read_file"]["privilege"], "read_only")
+            self.assertEqual(by_id["save_plan"]["privilege"], "planning")
+
+            # 2. GET /api/agents returns hybrid fields + allowed_placeholders + nullable temperature
+            r_list = self.client.get("/api/agents")
+            self.assertEqual(r_list.status_code, 200)
+            list_body = r_list.json()
+            self.assertIn("workspace_name", list_body["allowed_placeholders"])
+            agents_by_id = {a["id"]: a for a in list_body["data"]}
+            self.assertIn("lead_orchestrator", agents_by_id)
+            self.assertIn("citation_verifier", agents_by_id)
+            self.assertIsNone(agents_by_id["lead_orchestrator"]["llm"]["temperature"])
+            self.assertIsNone(agents_by_id["lead_orchestrator"]["temperature"])
+
+            # 3. GET /api/agents/{id}/files reads raw config.json & prompt.md
+            r_files = self.client.get("/api/agents/lead_orchestrator/files")
+            self.assertEqual(r_files.status_code, 200)
+            files_body = r_files.json()
+            self.assertEqual(files_body["config_path"], "agents/lead_orchestrator/config.json")
+            self.assertIn('"execution_mode": "supervisor"', files_body["config_json"])
+            self.assertIn("{{active_roster}}", files_body["prompt_md"])
+            self.assertEqual(self.client.get("/api/agents/does_not_exist/files").status_code, 404)
+
+            # 4. POST /api/agents/validate returns structured 422 on bad tool, bad placeholder, supervisor privilege, and cycle
+            r_bad_tool = self.client.post(
+                "/api/agents/validate",
+                json={
+                    "config": {
+                        "id": "bad_tool_agent",
+                        "name": "BadTool",
+                        "execution_mode": "worker",
+                        "capabilities": {"allowed_tools": ["nonexistent_tool"], "allowed_subagents": []},
+                    },
+                    "prompt_md": "You are BadTool.",
+                },
+            )
+            self.assertEqual(r_bad_tool.status_code, 422)
+            self.assertFalse(r_bad_tool.json()["valid"])
+            self.assertIn("UNKNOWN_TOOL", {i["code"] for i in r_bad_tool.json()["issues"]})
+            self.assertIsNone(iso_loader.get("bad_tool_agent"))  # Dry-run never writes!
+
+            r_bad_tpl = self.client.post(
+                "/api/agents/validate",
+                json={
+                    "config": {
+                        "id": "bad_tpl_agent",
+                        "name": "BadTpl",
+                        "execution_mode": "worker",
+                        "capabilities": {"allowed_tools": ["read_file"], "allowed_subagents": []},
+                    },
+                    "prompt_md": "Prompt with {{unknown_var_xyz}} placeholder.",
+                },
+            )
+            self.assertEqual(r_bad_tpl.status_code, 422)
+            self.assertIn("INVALID_PLACEHOLDER", {i["code"] for i in r_bad_tpl.json()["issues"]})
+
+            r_bad_priv = self.client.post(
+                "/api/agents/validate",
+                json={
+                    "config": {
+                        "id": "unsafe_sup",
+                        "name": "UnsafeSup",
+                        "execution_mode": "supervisor",
+                        "guardrails": {"allow_direct_execution": False},
+                        "capabilities": {"allowed_tools": ["run_terminal_command"], "allowed_subagents": ["researcher"]},
+                    },
+                    "prompt_md": "You are UnsafeSup.",
+                },
+            )
+            self.assertEqual(r_bad_priv.status_code, 422)
+            self.assertIn("SUPERVISOR_EXECUTION_TOOL", {i["code"] for i in r_bad_priv.json()["issues"]})
+
+            # Create two custom sub-supervisors and verify cycle A -> B -> A is rejected with 422 DELEGATION_CYCLE
+            r_sup_a = self.client.post(
+                "/api/agents",
+                json={
+                    "config": {
+                        "id": "cycle_a",
+                        "name": "CycleA",
+                        "execution_mode": "supervisor",
+                        "capabilities": {"allowed_tools": ["read_artifact"], "allowed_subagents": ["researcher"]},
+                    },
+                    "prompt_md": "You are CycleA.",
+                },
+            )
+            self.assertEqual(r_sup_a.status_code, 200)
+            self.assertIsNone(r_sup_a.json()["data"]["llm"]["temperature"])
+            # Duplicate ID rejected with 409 Conflict
+            self.assertEqual(
+                self.client.post(
+                    "/api/agents",
+                    json={"config": {"id": "cycle_a", "name": "CycleA"}, "prompt_md": "Duplicate"},
+                ).status_code,
+                409,
+            )
+
+            r_sup_b = self.client.post(
+                "/api/agents",
+                json={
+                    "config": {
+                        "id": "cycle_b",
+                        "name": "CycleB",
+                        "execution_mode": "supervisor",
+                        "capabilities": {"allowed_tools": ["read_artifact"], "allowed_subagents": ["cycle_a"]},
+                    },
+                    "prompt_md": "You are CycleB.",
+                },
+            )
+            self.assertEqual(r_sup_b.status_code, 200)
+
+            r_cycle = self.client.post(
+                "/api/agents/validate",
+                json={
+                    "config": {
+                        "id": "cycle_a",
+                        "name": "CycleA",
+                        "execution_mode": "supervisor",
+                        "capabilities": {"allowed_tools": ["read_artifact"], "allowed_subagents": ["cycle_b"]},
+                    },
+                    "prompt_md": "You are CycleA.",
+                },
+            )
+            self.assertEqual(r_cycle.status_code, 422)
+            self.assertIn("DELEGATION_CYCLE", {i["code"] for i in r_cycle.json()["issues"]})
+
+            # 5. Atomic PUT supports temperature -> 0.4 -> null and leaves disk untouched on 422
+            r_set_temp = self.client.put("/api/agents/cycle_a", json={"llm": {"temperature": 0.4, "reasoning_effort": "low"}})
+            self.assertEqual(r_set_temp.status_code, 200)
+            self.assertEqual(r_set_temp.json()["data"]["llm"]["temperature"], 0.4)
+            self.assertEqual(r_set_temp.json()["data"]["llm"]["reasoning_effort"], "low")
+
+            r_clear_temp = self.client.put("/api/agents/cycle_a", json={"temperature": None, "reasoning_effort": None})
+            self.assertEqual(r_clear_temp.status_code, 200)
+            self.assertIsNone(r_clear_temp.json()["data"]["llm"]["temperature"])
+            self.assertIsNone(r_clear_temp.json()["data"]["llm"]["reasoning_effort"])
+
+            r_bad_put = self.client.put("/api/agents/cycle_a", json={"prompt_md": "Broken {{not_allowed}}"})
+            self.assertEqual(r_bad_put.status_code, 422)
+            self.assertEqual(iso_loader.get("cycle_a").prompt_md, "You are CycleA.")
+
+            # 6. DELETE blocks built-ins & referenced subagents (422), allows deletion once unreferenced
+            r_del_builtin = self.client.delete("/api/agents/researcher")
+            self.assertEqual(r_del_builtin.status_code, 422)
+            self.assertIn("BUILTIN_PROTECTED", {i["code"] for i in r_del_builtin.json()["issues"]})
+
+            r_del_dep = self.client.delete("/api/agents/cycle_a")
+            self.assertEqual(r_del_dep.status_code, 422)
+            self.assertIn("SUBAGENT_DEPENDENCY", {i["code"] for i in r_del_dep.json()["issues"]})
+
+            self.assertEqual(self.client.delete("/api/agents/cycle_b").status_code, 200)
+            self.assertEqual(self.client.delete("/api/agents/cycle_a").status_code, 200)
+            self.assertIsNone(iso_loader.get("cycle_a"))
+
+            # 7. Non-destructive POST /api/agents/reset restores modified built-in while keeping custom agents
+            self.client.post(
+                "/api/agents",
+                json={"config": {"id": "keep_me", "name": "KeepMe", "execution_mode": "worker"}, "prompt_md": "Custom."},
+            )
+            self.client.put("/api/agents/researcher", json={"title": "Edited Title"})
+            self.assertEqual(iso_loader.get("researcher").config.title, "Edited Title")
+
+            r_reset = self.client.post("/api/agents/reset")
+            self.assertEqual(r_reset.status_code, 200)
+            self.assertNotEqual(iso_loader.get("researcher").config.title, "Edited Title")
+            self.assertIsNotNone(iso_loader.get("keep_me"))
+
+    def test_14_step5_roles_sync_nullable_temp_and_sse_resume_parity(self):
+        """Step 5: /api/roles syncs lead_orchestrator & citation_verifier; ChatRequest keeps temperature=None; SSE stream+resume parity."""
+        from bludai.api import server as srv
+        from bludai.core import agent_manager as am_mod
+        from bludai.core import models_manager as mm_mod
+        from bludai.core.graph import build_graph
+        from bludai.engine.loader import DEFAULT_AGENTS_DIR, AgentLoader
+
+        iso_dir = self.tmp / "step5_roles_stream"
+        shutil.copytree(DEFAULT_AGENTS_DIR, iso_dir)
+        iso_loader = AgentLoader(agents_dir=iso_dir, auto_load=True)
+        iso_am = am_mod.AgentManager(loader=iso_loader)
+        iso_mm = mm_mod.ModelsManager(loader=iso_loader)
+
+        # 1. /api/roles reads & writes unified AgentConfig.llm.model for lead_orchestrator & citation_verifier
+        with (
+            mock.patch.object(srv, "agent_manager", iso_am),
+            mock.patch.object(srv, "models_manager", iso_mm),
+            mock.patch.object(srv, "recompile_graph"),
+        ):
+            r_roles = self.client.get("/api/roles")
+            self.assertEqual(r_roles.status_code, 200)
+            roles_map = r_roles.json()
+            self.assertIn("LeadAgent", roles_map)
+            self.assertIn("Verifier", roles_map)
+
+            r_set_lead = self.client.post("/api/roles", json={"role": "lead_orchestrator", "model_name": "ag/gemini-4-hydrogen-high"})
+            self.assertEqual(r_set_lead.status_code, 200)
+            self.assertEqual(r_set_lead.json()["role"], "LeadAgent")
+            self.assertEqual(iso_loader.get("lead_orchestrator").config.llm.model, "ag/gemini-4-hydrogen-high")
+
+            r_set_ver = self.client.post("/api/roles", json={"role": "citation_verifier", "model_name": "ag/gemini-4-hydrogen-low"})
+            self.assertEqual(r_set_ver.status_code, 200)
+            self.assertEqual(r_set_ver.json()["role"], "Verifier")
+            self.assertEqual(iso_loader.get("citation_verifier").config.llm.model, "ag/gemini-4-hydrogen-low")
+
+            updated_roles = self.client.get("/api/roles").json()
+            self.assertEqual(updated_roles["LeadAgent"], "ag/gemini-4-hydrogen-high")
+            self.assertEqual(updated_roles["Verifier"], "ag/gemini-4-hydrogen-low")
+
+            # Reset via __default__
+            self.client.post("/api/roles", json={"role": "LeadAgent", "model_name": "__default__"})
+            self.assertEqual(iso_loader.get("lead_orchestrator").config.llm.model, "")
+
+        # 2. Nullable temperature on ChatRequest + dynamic delegate_to_* SSE stream + plan_approval /api/chat/resume parity
+        lead_bundle = iso_loader.get("lead_orchestrator")
+        iso_loader.save_agent_bundle(
+            lead_bundle.config.model_copy(
+                update={
+                    "planning_policy": lead_bundle.config.planning_policy.model_copy(
+                        update={"require_plan_first": "always", "require_human_approval": True}
+                    )
+                }
+            ),
+            lead_bundle.prompt_md,
+        )
+        compiled = build_graph(checkpointer=self.checkpointer, store=self.store, loader=iso_loader)
+
+        seen_temps = []
+        lead_llm = _ScriptedLLM(
+            [
+                AIMessage(
+                    content="<think>Creating an approval-gated plan.</think>",
+                    tool_calls=[
+                        {
+                            "id": "p5_plan",
+                            "name": "save_plan",
+                            "args": {"steps": [{"id": "s1", "title": "Inspect notes.py", "status": "in_progress"}]},
+                        }
+                    ],
+                ),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "p5_del",
+                            "name": "delegate_to_codebase_explorer",
+                            "args": {"objective": "Read notes.py", "max_tool_calls": 3},
+                        }
+                    ],
+                ),
+                AIMessage(content="Final answer: notes.py defines greet()."),
+            ]
+        )
+        worker_llm = _ScriptedLLM(
+            [
+                AIMessage(content="", tool_calls=[{"id": "p5_rf", "name": "read_file", "args": {"filepath": "notes.py"}}]),
+                AIMessage(content="Found greet() in notes.py."),
+            ]
+        )
+        verifier_llm = _ScriptedLLM([AIMessage(content="Verified: `notes.py:L1-L3` defines `greet()`.")])
+
+        def _capture_lead(role=None, model_id=None, temperature=None, **kwargs):
+            seen_temps.append(("lead", temperature))
+            return lead_llm
+
+        def _capture_worker(role=None, model_id=None, temperature=None, **kwargs):
+            seen_temps.append(("worker", temperature))
+            return worker_llm
+
+        def _capture_verifier(role=None, model_id=None, temperature=None, **kwargs):
+            seen_temps.append(("verifier", temperature))
+            return verifier_llm
+
+        with (
+            mock.patch("bludai.core.graph.app", compiled),
+            mock.patch("bludai.api.server.get_checkpointer", return_value=self.checkpointer),
+            mock.patch("bludai.api.server.session_manager", self.session_mgr),
+            mock.patch("bludai.nodes.supervisor.get_llm_client", side_effect=_capture_lead),
+            mock.patch("bludai.nodes.worker.get_llm_client", side_effect=_capture_worker),
+            mock.patch("bludai.nodes.verifier.get_llm_client", side_effect=_capture_verifier),
+            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
+            mock.patch("bludai.nodes.worker.emit_semantic_event"),
+            mock.patch("bludai.nodes.verifier.emit_semantic_event"),
+        ):
+            r_stream = self.client.post(
+                "/api/chat/stream",
+                json={
+                    "thread_id": "p5_stream_hitl",
+                    "message": "Inspect notes.py with approval",
+                    "temperature": None,
+                    "project_path": str(self.ws),
+                    "verify_citations": True,
+                },
+            )
+            self.assertEqual(r_stream.status_code, 200)
+            evs1 = _parse_sse_events(r_stream.text)
+            int_ev = next((e for e in evs1 if e.get("type") == "interrupt"), None)
+            self.assertIsNotNone(int_ev)
+            self.assertEqual(int_ev["interrupt"]["type"], "plan_approval")
+
+            r_res = self.client.post(
+                "/api/chat/resume",
+                json={"thread_id": "p5_stream_hitl", "approved": True, "scope": "plan_approval"},
+            )
+            self.assertEqual(r_res.status_code, 200)
+            evs2 = _parse_sse_events(r_res.text)
+            ev_names = [e.get("event") or e.get("type") for e in evs2]
+            self.assertIn("plan_updated", ev_names)
+            self.assertIn("packet_transfer", ev_names)
+            self.assertIn("subagent_start", ev_names)
+            self.assertIn("subagent_tool", ev_names)
+            self.assertIn("subagent_done", ev_names)
+            self.assertIn("verifier_start", ev_names)
+            self.assertIn("verifier_done", ev_names)
+            done_ev = next(e for e in evs2 if e.get("type") == "done")
+            self.assertIn("notes.py:L1-L3", done_ev["reply"])
+
+        # Temperature stayed None across lead, worker, and verifier (never forced to 0.2 or 0.0)
+        self.assertTrue(len(seen_temps) >= 3)
+        self.assertTrue(all(t is None for _, t in seen_temps), f"Expected all nullable temps, got {seen_temps}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
