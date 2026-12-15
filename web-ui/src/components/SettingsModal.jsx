@@ -61,7 +61,7 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
   const [baseUrl, setBaseUrl] = useState('http://localhost:20128/v1');
   const [defaultModel, setDefaultModel] = useState('ag/gemini-4-hydrogen');
   const [subagentModel, setSubagentModel] = useState('');
-  const [defaultTemperature, setDefaultTemperature] = useState(0.5);
+  const [defaultTemperature, setDefaultTemperature] = useState(null);
   const [maxTokens, setMaxTokens] = useState(4096);
   const [systemInstructions, setSystemInstructions] = useState('');
   const [executionMode, setExecutionMode] = useState('supervised');
@@ -81,6 +81,7 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
   const [testingConnection, setTestingConnection] = useState(false);
   const [testResult, setTestResult] = useState(null);
   const [modelsList, setModelsList] = useState([]);
+  const [agentsList, setAgentsList] = useState([]);
   const [roleAssignments, setRoleAssignments] = useState({});
   const [dirtyRoles, setDirtyRoles] = useState({});
 
@@ -95,9 +96,10 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
 
   const fetchModelsAndRoles = async (force = false) => {
     try {
-      const [modelsRes, rolesRes] = await Promise.all([
+      const [modelsRes, rolesRes, agentsRes] = await Promise.all([
         fetch(`${API_BASE}/models${force ? '?refresh=true' : ''}`),
         fetch(`${API_BASE}/roles`),
+        fetch(`${API_BASE}/agents`),
       ]);
       const modelsData = await modelsRes.json();
       const models = Array.isArray(modelsData?.data) ? modelsData.data : [];
@@ -106,6 +108,12 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
       const rolesData = await rolesRes.json();
       if (rolesData) {
         setRoleAssignments(rolesData);
+      }
+      if (agentsRes.ok) {
+        const agentsData = await agentsRes.json();
+        if (Array.isArray(agentsData?.data)) {
+          setAgentsList(agentsData.data);
+        }
       }
     } catch (err) {
       console.error('Failed to fetch models/roles in settings', err);
@@ -138,7 +146,9 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
         if (data.nine_router_base_url) setBaseUrl(data.nine_router_base_url);
         if (data.default_model) setDefaultModel(data.default_model);
         if (data.subagent_model !== undefined) setSubagentModel(data.subagent_model || '');
-        if (data.default_temperature !== undefined) setDefaultTemperature(data.default_temperature);
+        if (data.default_temperature !== undefined) {
+          setDefaultTemperature(data.default_temperature === null || data.default_temperature === '' ? null : Number(data.default_temperature));
+        }
         if (data.max_tokens !== undefined) setMaxTokens(data.max_tokens);
         if (data.system_instructions !== undefined) setSystemInstructions(data.system_instructions);
         if (data.execution_mode) setExecutionMode(data.execution_mode);
@@ -153,15 +163,22 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
       })
       .catch((err) => console.error('Failed to fetch settings', err));
 
-    Promise.all([fetch(`${API_BASE}/models`), fetch(`${API_BASE}/roles`)])
-      .then(async ([modelsRes, rolesRes]) => {
-        const [modelsData, rolesData] = await Promise.all([modelsRes.json(), rolesRes.json()]);
+    Promise.all([fetch(`${API_BASE}/models`), fetch(`${API_BASE}/roles`), fetch(`${API_BASE}/agents`)])
+      .then(async ([modelsRes, rolesRes, agentsRes]) => {
+        const [modelsData, rolesData, agentsData] = await Promise.all([
+          modelsRes.json(),
+          rolesRes.json(),
+          agentsRes.ok ? agentsRes.json() : Promise.resolve({ data: [] }),
+        ]);
         if (cancelled) return;
         const models = Array.isArray(modelsData?.data) ? modelsData.data : [];
         const isOnline = modelsData?.router_online !== undefined ? Boolean(modelsData.router_online) : models.length > 0;
         setModelsList(isOnline ? models : []);
         if (rolesData) {
           setRoleAssignments(rolesData);
+        }
+        if (Array.isArray(agentsData?.data)) {
+          setAgentsList(agentsData.data);
         }
       })
       .catch((err) => {
@@ -209,7 +226,8 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
         nine_router_base_url: baseUrl,
         default_model: defaultModel,
         subagent_model: subagentModel.trim(),
-        default_temperature: parseFloat(defaultTemperature),
+        default_temperature:
+          defaultTemperature === null || defaultTemperature === '' ? null : parseFloat(defaultTemperature),
         max_tokens: parseInt(maxTokens, 10),
         system_instructions: systemInstructions,
         execution_mode: executionMode,
@@ -475,69 +493,145 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
                   />
                 </div>
 
-                {/* Role Model Assignments */}
-                <div className="space-y-2 pt-4 border-t border-white/[0.08]">
-                  <div className="text-xs font-medium text-zinc-300 uppercase tracking-wider flex items-center justify-between">
-                    <span>Specialist Role Models</span>
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/5 text-zinc-300 border border-white/[0.08] uppercase font-mono tracking-wider">
-                      Active Models
+                {/* Unified Role Model Assignments (Lead, Workers, Post-Processors & Custom Agents) */}
+                <div className="space-y-2 pt-4 border-t border-white/[0.08]" data-testid="unified-role-assignments">
+                  <div className="text-xs font-medium text-zinc-200 uppercase tracking-wider flex items-center justify-between">
+                    <span>Unified Agent Model Assignments</span>
+                    <span className="text-[10px] px-2 py-0.5 rounded bg-white/5 text-zinc-300 border border-white/[0.08] uppercase font-mono tracking-wider">
+                      agents/*/config.json
                     </span>
                   </div>
                   <p className="text-xs text-zinc-400 mt-1 mb-3">
-                    Assign specific 9Router models to individual specialist roles.
+                    Pin specific 9Router models to any configured agent (supervisors, workers, post-processors, or custom bundles).
                   </p>
-                  <div className="grid grid-cols-[repeat(auto-fit,minmax(200px,1fr))] gap-3">
-                    {(Object.keys(roleAssignments).length > 0
-                      ? Object.keys(roleAssignments)
-                      : ['Researcher', 'CodebaseExplorer', 'Coder', 'CodeReviewer']
-                    ).map((role) => {
-                      const assigned = roleAssignments[role] || '';
-                      const selectedRoleKey = assigned || DEFAULT_ROLE_KEY;
-                      const showSavedFallback = Boolean(assigned && !modelsList.some((m) => m.id === assigned));
-                      return (
-                        <div key={role} className="bg-[#14161d] p-3 rounded-xl border border-white/[0.08]">
-                          <div className="text-xs font-semibold text-zinc-200 mb-2">{role}</div>
-                          <Select
-                            selectedKey={selectedRoleKey}
-                            onSelectionChange={(key) => {
-                              const nextVal = key === DEFAULT_ROLE_KEY ? '' : String(key);
-                              setRoleAssignments((prev) => ({ ...prev, [role]: nextVal }));
-                              setDirtyRoles((prev) => ({ ...prev, [role]: true }));
-                            }}
-                            aria-label={`${role} Model`}
-                            className="w-full"
-                            renderValue={(items) => items[0]?.textValue}
+                  <div className="grid grid-cols-[repeat(auto-fit,minmax(220px,1fr))] gap-3">
+                    {(() => {
+                      const modeOrder = { supervisor: 0, worker: 1, post_processor: 2 };
+                      const byName = new Map();
+                      for (const agent of agentsList) {
+                        if (!agent?.name) continue;
+                        const tempVal =
+                          agent.llm && 'temperature' in agent.llm ? agent.llm.temperature : agent.temperature;
+                        byName.set(agent.name, {
+                          name: agent.name,
+                          id: agent.id || agent.name,
+                          mode: agent.execution_mode || 'worker',
+                          enabled: agent.enabled !== false,
+                          temperature: tempVal === undefined ? null : tempVal,
+                          model: roleAssignments[agent.name] ?? agent.llm?.model ?? agent.model ?? '',
+                        });
+                      }
+                      for (const [role, model] of Object.entries(roleAssignments || {})) {
+                        if (!byName.has(role)) {
+                          byName.set(role, {
+                            name: role,
+                            id: role.toLowerCase(),
+                            mode: role === 'LeadAgent' ? 'supervisor' : role === 'Verifier' ? 'post_processor' : 'worker',
+                            enabled: true,
+                            temperature: null,
+                            model: model || '',
+                          });
+                        }
+                      }
+                      const entries =
+                        byName.size > 0
+                          ? Array.from(byName.values()).sort(
+                              (a, b) =>
+                                (modeOrder[a.mode] ?? 1) - (modeOrder[b.mode] ?? 1) ||
+                                a.name.localeCompare(b.name)
+                            )
+                          : [
+                              { name: 'LeadAgent', id: 'lead_orchestrator', mode: 'supervisor', enabled: true, temperature: null, model: '' },
+                              { name: 'Researcher', id: 'researcher', mode: 'worker', enabled: true, temperature: null, model: '' },
+                              { name: 'CodebaseExplorer', id: 'codebase_explorer', mode: 'worker', enabled: true, temperature: null, model: '' },
+                              { name: 'Coder', id: 'coder', mode: 'worker', enabled: true, temperature: null, model: '' },
+                              { name: 'CodeReviewer', id: 'code_reviewer', mode: 'worker', enabled: true, temperature: null, model: '' },
+                              { name: 'Verifier', id: 'citation_verifier', mode: 'post_processor', enabled: true, temperature: null, model: '' },
+                            ];
+
+                      return entries.map((entry) => {
+                        const assigned = roleAssignments[entry.name] !== undefined ? roleAssignments[entry.name] : entry.model;
+                        const selectedRoleKey = assigned || DEFAULT_ROLE_KEY;
+                        const showSavedFallback = Boolean(assigned && !modelsList.some((m) => m.id === assigned));
+                        const inheritBase =
+                          entry.mode === 'supervisor'
+                            ? defaultModel.split('/').pop()
+                            : (subagentModel || defaultModel).split('/').pop();
+                        const inheritLabel =
+                          entry.mode === 'supervisor'
+                            ? `Inherit Lead Default (${inheritBase})`
+                            : `Inherit Subagent Default (${inheritBase})`;
+                        const modeBadgeClass =
+                          entry.mode === 'supervisor'
+                            ? 'border-cyan-500/35 bg-cyan-500/10 text-cyan-300'
+                            : entry.mode === 'post_processor'
+                              ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                              : 'border-white/15 bg-white/[0.05] text-zinc-300';
+
+                        return (
+                          <div
+                            key={entry.name}
+                            data-testid={`role-assignment-${entry.name}`}
+                            className={`bg-[#14161d] p-3 rounded-xl border border-white/[0.08] space-y-2 ${
+                              entry.enabled ? '' : 'opacity-65'
+                            }`}
                           >
-                            <SelectItem
-                              key={DEFAULT_ROLE_KEY}
-                              id={DEFAULT_ROLE_KEY}
-                              textValue={`Inherit Default (${(subagentModel || defaultModel).split('/').pop()})`}
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-zinc-100 truncate">{entry.name}</span>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {!entry.enabled && (
+                                  <span className="text-[9px] font-mono px-1.5 py-0.5 rounded border border-amber-500/35 bg-amber-500/10 text-amber-300">
+                                    off
+                                  </span>
+                                )}
+                                <span className={`text-[9px] font-mono px-1.5 py-0.5 rounded border ${modeBadgeClass}`}>
+                                  {entry.mode === 'post_processor' ? 'post-processor' : entry.mode}
+                                </span>
+                              </div>
+                            </div>
+                            <Select
+                              selectedKey={selectedRoleKey}
+                              onSelectionChange={(key) => {
+                                const nextVal = key === DEFAULT_ROLE_KEY ? '' : String(key);
+                                setRoleAssignments((prev) => ({ ...prev, [entry.name]: nextVal }));
+                                setDirtyRoles((prev) => ({ ...prev, [entry.name]: true }));
+                              }}
+                              aria-label={`${entry.name} Model`}
+                              className="w-full"
+                              renderValue={(items) => items[0]?.textValue}
                             >
-                              Inherit Default ({(subagentModel || defaultModel).split('/').pop()})
-                            </SelectItem>
-                            {showSavedFallback && (
-                              <SelectItem
-                                key={`saved:${assigned}`}
-                                id={assigned}
-                                textValue={`${assigned.split('/').pop()} (saved)`}
-                              >
-                                {assigned.split('/').pop()} <span className="text-zinc-500 ml-2">(saved)</span>
+                              <SelectItem key={DEFAULT_ROLE_KEY} id={DEFAULT_ROLE_KEY} textValue={inheritLabel}>
+                                {inheritLabel}
                               </SelectItem>
-                            )}
-                            {modelsList.map((m) => (
-                              <SelectItem
-                                key={m.id}
-                                id={m.id}
-                                textValue={`${m.name || m.id.split('/').pop()} (${m.tag || 'Fast'})`}
-                              >
-                                {m.name || m.id.split('/').pop()}{' '}
-                                <span className="text-zinc-500 ml-2">({m.tag || 'Fast'})</span>
-                              </SelectItem>
-                            ))}
-                          </Select>
-                        </div>
-                      );
-                    })}
+                              {showSavedFallback && (
+                                <SelectItem
+                                  key={`saved:${assigned}`}
+                                  id={assigned}
+                                  textValue={`${assigned.split('/').pop()} (saved)`}
+                                >
+                                  {assigned.split('/').pop()} <span className="text-zinc-400 ml-2">(saved)</span>
+                                </SelectItem>
+                              )}
+                              {modelsList.map((m) => (
+                                <SelectItem
+                                  key={m.id}
+                                  id={m.id}
+                                  textValue={`${m.name || m.id.split('/').pop()} (${m.tag || 'Fast'})`}
+                                >
+                                  {m.name || m.id.split('/').pop()}{' '}
+                                  <span className="text-zinc-400 ml-2">({m.tag || 'Fast'})</span>
+                                </SelectItem>
+                              ))}
+                            </Select>
+                            <div className="text-[10px] font-mono text-zinc-400">
+                              {entry.temperature === null || entry.temperature === undefined
+                                ? 'temp: model default (null)'
+                                : `temp: ${Number(entry.temperature).toFixed(2)}`}
+                            </div>
+                          </div>
+                        );
+                      });
+                    })()}
                   </div>
                 </div>
               </div>
@@ -886,32 +980,57 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
                   </p>
                 </div>
 
-                {/* Temperature */}
-                <div className="space-y-2">
-                  <label
-                    htmlFor="setting-temperature"
-                    className="text-xs font-medium text-zinc-300 uppercase tracking-wider flex items-center justify-between"
-                  >
-                    <span>
+                {/* Temperature (Nullable Override + Agent Bundle Note) */}
+                <div className="space-y-3 rounded-xl bg-[#14161d] border border-white/[0.08] p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="setting-temperature"
+                      className="text-xs font-medium text-zinc-200 uppercase tracking-wider"
+                    >
                       Default Generation Temperature:{' '}
-                      <strong className="font-mono text-zinc-200">{parseFloat(defaultTemperature).toFixed(2)}</strong>
-                    </span>
-                  </label>
-                  <input
-                    id="setting-temperature"
-                    type="range"
-                    min="0.0"
-                    max="1.5"
-                    step="0.05"
-                    value={defaultTemperature}
-                    onChange={(e) => setDefaultTemperature(e.target.value)}
-                    className="w-full h-1.5 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-zinc-200"
-                  />
-                  <div className="flex justify-between text-[11px] text-zinc-500">
-                    <span>0.0 (Deterministic)</span>
-                    <span>0.7 (Balanced)</span>
-                    <span>1.5 (Creative)</span>
+                      <strong className="font-mono text-zinc-100">
+                        {defaultTemperature === null ? 'Model Default (null)' : Number(defaultTemperature).toFixed(2)}
+                      </strong>
+                    </label>
+                    <label className="inline-flex items-center gap-2 text-xs text-zinc-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        data-testid="settings-temperature-null-toggle"
+                        checked={defaultTemperature === null}
+                        onChange={(e) => setDefaultTemperature(e.target.checked ? null : 0.5)}
+                        className="accent-cyan-400"
+                      />
+                      <span>Use agent / model default (null)</span>
+                    </label>
                   </div>
+
+                  {defaultTemperature !== null && (
+                    <>
+                      <input
+                        id="setting-temperature"
+                        type="range"
+                        min="0.0"
+                        max="2.0"
+                        step="0.05"
+                        value={defaultTemperature}
+                        onChange={(e) => setDefaultTemperature(parseFloat(e.target.value))}
+                        className="w-full h-1.5 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-zinc-200"
+                      />
+                      <div className="flex justify-between text-[11px] text-zinc-400">
+                        <span>0.0 (Deterministic)</span>
+                        <span>0.7 (Balanced)</span>
+                        <span>2.0 (Creative)</span>
+                      </div>
+                    </>
+                  )}
+
+                  <p
+                    data-testid="nullable-temperature-note"
+                    className="text-xs text-zinc-400 leading-relaxed pt-2 border-t border-white/[0.08]"
+                  >
+                    Agent bundles under <code className="font-mono text-zinc-300">agents/&lt;id&gt;/config.json</code> default{' '}
+                    <code className="font-mono text-zinc-300">llm.temperature</code> to <code className="font-mono text-zinc-300">null</code> so 9Router reasoning and effort models use upstream defaults without HTTP 400 errors. Configure per-agent overrides in the Agent Workplace Editor.
+                  </p>
                 </div>
 
                 {/* Max Completion Tokens */}

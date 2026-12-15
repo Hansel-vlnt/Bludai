@@ -159,7 +159,7 @@ function App() {
   const [lastDuration, setLastDuration] = useState(null);
   const [agents, setAgents] = useState([]);
   const [selectedModel, setSelectedModel] = useState('');
-  const [temperature, setTemperature] = useState(0.5);
+  const [temperature, setTemperature] = useState(null);
   const [availableModels, setAvailableModels] = useState([]);
   const [isRefreshingModels, setIsRefreshingModels] = useState(false);
 
@@ -264,7 +264,7 @@ function App() {
         document.documentElement.setAttribute('data-theme', data.theme_accent);
       }
       if (data.default_temperature !== undefined) {
-        setTemperature(data.default_temperature);
+        setTemperature(data.default_temperature === '' ? null : data.default_temperature);
       }
       if (data.default_model) {
         setSelectedModel(data.default_model);
@@ -1166,7 +1166,7 @@ function App() {
                 document.documentElement.setAttribute('data-theme', updated.theme_accent);
               }
               if (updated.default_temperature !== undefined) {
-                setTemperature(updated.default_temperature);
+                setTemperature(updated.default_temperature === '' ? null : updated.default_temperature);
               }
               if (updated.default_model) {
                 setSelectedModel(updated.default_model);
@@ -1175,6 +1175,7 @@ function App() {
                 setShowThinking(Boolean(updated.show_thinking));
               }
               fetchModels(true);
+              fetchAgents();
             }}
           />
         </Suspense>
@@ -1457,7 +1458,7 @@ function App() {
                           View Live Graph &rarr;
                         </button>
                       </div>
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                         {(agents.length > 0
                           ? agents
                           : [
@@ -1468,25 +1469,34 @@ function App() {
                             ]
                         )
                           .filter((a) => a.enabled)
-                          .slice(0, 4)
-                          .map((a) => (
-                            <div
-                              key={a.id}
-                              className="bg-[#0d0e12]/60 border border-white/[0.08] rounded-lg p-2.5 flex flex-col"
-                            >
-                              <div className="flex items-center gap-1.5 mb-1 min-w-0">
-                                <span
-                                  className="w-1.5 h-1.5 rounded-full shrink-0"
-                                  style={{ backgroundColor: a.color || '#a1a1aa' }}
-                                  aria-hidden="true"
-                                />
-                                <span className="text-xs font-medium text-zinc-200 truncate">{a.name}</span>
+                          .slice(0, 6)
+                          .map((a) => {
+                            const mode = a.execution_mode || 'worker';
+                            const subCount = (a.capabilities?.allowed_subagents || a.allowed_subagents || []).length;
+                            const toolCount = (a.capabilities?.allowed_tools || a.tools || []).length;
+                            const summary =
+                              mode === 'supervisor'
+                                ? `${subCount} subagents · ${toolCount} tools`
+                                : mode === 'post_processor'
+                                  ? 'citation post-processor'
+                                  : `${toolCount} tools active`;
+                            return (
+                              <div
+                                key={a.id}
+                                className="bg-[#0d0e12]/60 border border-white/[0.08] rounded-lg p-2.5 flex flex-col"
+                              >
+                                <div className="flex items-center gap-1.5 mb-1 min-w-0">
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                                    style={{ backgroundColor: a.color || '#a1a1aa' }}
+                                    aria-hidden="true"
+                                  />
+                                  <span className="text-xs font-medium text-zinc-200 truncate">{a.name}</span>
+                                </div>
+                                <span className="text-[10px] text-zinc-400 truncate font-mono">{summary}</span>
                               </div>
-                              <span className="text-[10px] text-zinc-400 truncate font-mono">
-                                {a.tools?.length || 0} tools active
-                              </span>
-                            </div>
-                          ))}
+                            );
+                          })}
                       </div>
                     </div>
 

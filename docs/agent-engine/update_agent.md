@@ -190,15 +190,41 @@ Chronological log of all changes made during the [plan_agent.md](plan_agent.md) 
 
 ## Step 6 — Web UI Hybrid Agent Editor, Hierarchy Graph & Nullable Temperature
 
-- **Date:** *(pending)*
-- **Status:** Pending
-- **Commit:** *(awaiting user commit message)*
+- **Date:** 2026-12-15
+- **Status:** Complete, Verified & Pushed
+- **Commit:** `ui update and graph`
 
 ### Changes Applied
-- *(To be written by executing agent before commit/push.)*
+- **`web-ui/src/components/AgentWorkplaceModal.jsx` [MODIFIED]:**
+  - Replaced the flat legacy specialist editor with a full structured hybrid bundle editor (`normalizeAgentToDraft`, `buildBundlePayload`, `slugifyAgentId`) backing `agents/<id>/{config.json,prompt.md}`:
+    - Identity & mode controls: Display Name, CamelCase-aware auto-slugified `id` (editable on create, immutable on edit), Role Title, Aliases, Delegation Directive, `Enabled` switch, and visible 3-option `execution_mode` radio group (`supervisor` | `worker` | `post_processor`).
+    - Dynamic delegation multi-select (`capabilities.allowed_subagents`) exposing `delegate_to_<id>` checkboxes for supervisors while preventing circular chains via backend DAG validation.
+    - LLM controls: Primary `model`, `fallback_model`, explicit nullable `temperature` toggle (`Use model default (null)` checked by default for new agents and presets; unchecking opens `0.00..2.00` slider + numeric input), and 4-option `reasoning_effort` radio group (`Default (null)` | `low` | `medium` | `high`).
+    - Structured `planning_policy` (`require_plan_first`: `always` | `adaptive` | `never`, `require_human_approval`, `max_plan_steps`), `guardrails` (`max_steps`, `max_retries_per_task`, `timeout_seconds`, `max_delegation_depth`, `allow_direct_execution`), and `context_policy` (`pass_full_history`, `offload_raw_outputs_to_artifacts`, `offload_threshold_chars`).
+    - Permitted tool cards populated from `GET /api/tools` with functional privilege tags (`read_only`, `planning`, `artifact`, `execution`, `system`), `save_plan` auto-bind indicator, and supervisor privilege locks disabling unchecked `execution` tools unless `allow_direct_execution` is enabled (while flagging any already-bound execution tool for removal or override).
+    - Markdown `prompt.md` editor (`resize-y`) with clickable `{{placeholder}}` chips loaded from `GET /api/agents`'s `allowed_placeholders` that insert variables at the textarea cursor position.
+    - Read-only `Raw Files` inspector (`GET /api/agents/{id}/files`) displaying `agents/<id>/config.json` and `agents/<id>/prompt.md` with Copy buttons.
+    - Live debounced (320ms) + explicit `Validate` + pre-save `POST /api/agents/validate` dry-run displaying structured HTTP `422` `issues` (`[code]`, `field`, `message`) in a focusable `role="alert"` summary (`cancelPendingValidation` aborts pending timers/fetches during submit/delete so stale debounced responses never overwrite save/delete errors).
+    - Inline two-step custom agent deletion (`DELETE /api/agents/{id}`) surfacing `422 SUBAGENT_DEPENDENCY` / `BUILTIN_PROTECTED` errors cleanly, built-in protection notice, Escape dismissal, and non-destructive `Reset Built-ins` (`POST /api/agents/reset`) inline confirmation clearly stating custom agents are preserved.
+    - Added semantic Configured Agent Bundles directory beneath the topology graph with quick `Enabled` switches and `Edit` buttons, plus explicit loading, error+Retry, and empty states.
+- **`web-ui/src/components/AgentWorkplaceGraph.jsx` [MODIFIED]:**
+  - Added `buildHierarchicalTopology()` and `buildEdgePath()` to render a deterministic multi-tier hierarchy DAG derived from `execution_mode` and `capabilities.allowed_subagents`: `LeadOrchestrator` (Tier 0) -> Sub-Supervisors -> Workers (with cycle-safe DFS layering and `unlinked` badges for unassigned workers) plus a dedicated `post-processor` verification branch (`CitationVerifier`) with directed SVG arrows.
+  - Preserved live parallel trace mode (`showLiveSubagentMode`), live subagent nodes (`graph-subagent-node-*`), animated packet edges during active execution, and Escape-dismissible `subagent-inspector-popover` while upgrading muted labels to WCAG AA contrast (`#a1a1aa` / `text-zinc-400` >= 7.05:1 on `#14161d`).
+- **`web-ui/src/components/SettingsModal.jsx` [MODIFIED]:**
+  - Upgraded Tab 1 (`Agent & Rules`) to fetch `GET /api/agents` alongside `/api/models` and `/api/roles`, displaying the unified agent model assignment list across supervisors (`LeadAgent`), workers, custom agents, and post-processors (`Verifier`), with accurate `Inherit Lead Default` / `Inherit Subagent Default` labels, mode/disabled indicators, and per-agent temperature visibility.
+  - Upgraded Tab 3 (`Defaults & Models`) with a nullable `default_temperature` toggle (`Use agent / model default (null)`) and an explicit `nullable-temperature-note` documenting that `agents/<id>/config.json` defaults `llm.temperature` to `null` for 9Router reasoning/effort model compatibility.
+- **`web-ui/src/components/Sidebar.jsx` & `web-ui/src/App.jsx` [MODIFIED]:**
+  - Updated `Sidebar.jsx` fleet roster items to semantic keyboard-operable `<button>` elements with compact `SUP` / `POST` mode markers and removed dead `ICON_MAP` / unused icon imports.
+  - Updated `App.jsx` initial `temperature` state from `0.5` to `null` (preserving nullable backend defaults unless explicitly set), added `fetchAgents()` inside `SettingsModal`'s `onSettingsUpdated` callback so role-model updates sync immediately, and expanded welcome-screen `Active Fleet Capabilities` to reflect up to 6 enabled agents with mode-accurate summaries.
+- **`web-ui/tests/e2e_phase4.mjs` [MODIFIED]:**
+  - Upgraded mock backend to the full Step 5 hybrid agent CRUD/validation/files/reset API contract and added Playwright E2E Scenarios 8 and 9 covering hierarchical topology rendering, nullable temperature toggle, supervisor execution-tool lock, placeholder chip insertion, `INVALID_PLACEHOLDER` & `DELEGATION_CYCLE` 422 dry-run banners, Raw Files inspection, `SUBAGENT_DEPENDENCY` delete guard, non-destructive `Reset Built-ins`, Settings unified role list (`LeadAgent` + `Verifier`), and nullable temperature save.
+- **Standards, Knowledge Graph & `.gitignore` Audit:**
+  - Applied `modern-web-guidance` (`forms`, `accessibility`, `dialog`, `accessible-error-announcement`): visible `<fieldset>`/`<legend>` groups, native radio buttons for 2 to 4 exclusive choices, `spellCheck={false}`/`autoCapitalize="none"`/`autoCorrect="off"` on identifier inputs, keeping submit clickable while shifting keyboard focus to the `role="alert"` validation summary on failure, and semantic roster cards complementing the SVG topology graph.
+  - Verified WCAG AA contrast with `antislop-human/contrast-check.py` (replaced `#71717a` `3.74:1` labels with `#a1a1aa` `7.05:1`+ across edited views) and confirmed `0` em dashes (`U+2014`) across all edited UI files.
+  - Ran `graphify update .` (exit `0`) and audited `git status` + `git check-ignore -v`.
 
 ### Verification Snapshot
-- *(Brief pass/fail summary linking to [result_agent.md](result_agent.md#step-6--web-ui-hybrid-agent-editor-hierarchy-graph--nullable-temperature).)*
+- **PASS** — `npm run lint`: `0` warnings, `0` errors (`100ms`); `npm run build`: `0` warnings (`454ms`); `thinkingParser.test.mjs`: `9/9` passed; `e2e_phase4.mjs`: `9/9` Playwright E2E scenarios passed with `0` page/console errors; `graphify update .`: exit `0`. See [result_agent.md](result_agent.md#step-6--web-ui-hybrid-agent-editor-hierarchy-graph--nullable-temperature).
 
 ---
 

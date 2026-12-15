@@ -143,18 +143,28 @@ Tracks real verification runs, edge-case findings, and fix recommendations for e
 
 ## Step 6 — Web UI Hybrid Agent Editor, Hierarchy Graph & Nullable Temperature
 
-- **Status:** Pending
+- **Status:** PASS (`2026-12-15`)
 
 ### Commands & Observed Results
 | Check | Command | Exit Code | Result |
 | :--- | :--- | :--- | :--- |
-| Frontend lint | `npm run lint` | - | - |
-| Frontend build | `npm run build` | - | - |
-| Frontend unit tests | `node --test tests/thinkingParser.test.mjs` | - | - |
-| Frontend E2E tests | `node tests/e2e_phase4.mjs` | - | - |
+| Frontend lint | `Set-Location d:\Bludai\web-ui; npm run lint` | `0` | **PASS** — `oxlint`: `Found 0 warnings and 0 errors` (`100ms` across `31` files, `104` rules) |
+| Frontend production build | `Set-Location d:\Bludai\web-ui; npm run build` | `0` | **PASS** — `vite v8.4.1`: `3720 modules transformed`, `0` warnings (`built in 454ms`; `AgentWorkplaceGraph` `28.07 kB`, `AgentWorkplaceModal` `61.22 kB`, `SettingsModal` `75.80 kB`) |
+| Frontend unit tests | `Set-Location d:\Bludai\web-ui; node --test tests/thinkingParser.test.mjs` | `0` | **PASS** — `9/9` passed (`65.85ms`, `0` failures) |
+| Frontend Playwright E2E | `Set-Location d:\Bludai\web-ui; node tests/e2e_phase4.mjs` | `0` | **PASS** — `ALL 9 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!` (Scenarios `1..7` existing + Scenario `8` hybrid editor/validate/cycle/nullable temp/raw files/delete guard/non-destructive reset/hierarchy graph + Scenario `9` Settings unified roles & nullable temp note) |
+| Contrast & copy hygiene audit | `contrast-check.py` (11 color pairs) + UTF-8 em-dash scan across 5 edited UI files | `0` | **PASS** — All edited foreground/background pairings >= `7.05:1` (`#71717a` `3.74:1` avoided); `EM_DASH_HITS=0` |
+| Graphify update | `Set-Location d:\Bludai; graphify update .` | `0` | **PASS** — AST graph updated cleanly |
+| `.gitignore` & status audit | `Set-Location d:\Bludai; git status --short; git check-ignore -v backend/.env backend/.bludai_settings.json backend/.bludai_roles.json backend/.bludai_agents.json backend/.bludai_agents_migrated.json backend/eval_results.json web-ui/dist graphify-out` | `0` | **PASS** — Only the 6 intended Step 6 `web-ui/` files + `docs/agent-engine/` modified; all secrets, runtime configs, `eval_results.json`, `web-ui/dist`, and `graphify-out/` remain excluded |
 
 ### Bugs, Edge Cases & Fix Recommendations
-- *(To be recorded.)*
+- **Real issues caught during Step 6 verification and fixed before completion:**
+  1. **`oxlint` `react(set-state-in-effect)` warning in `AgentWorkplaceModal.jsx`:** Initial `loadWorkplaceData()` helper invoked `setIsLoading(true)` synchronously inside `useEffect`. Refactored initial load into a cancellable `Promise.all` effect driven by a `reloadTick` counter while moving `setIsLoading(true)` into the explicit `handleRetryLoad` click handler (`0` lint warnings).
+  2. **CamelCase auto-slugification in `slugifyAgentId()`:** Initial regex only lowercased before replacing separators, turning `"SubLead"` into `"sublead"` instead of `"sub_lead"`. Added CamelCase boundary splitting prior to `.toLowerCase()` so `"SubLead"` -> `"sub_lead"` and `"SecurityAuditor"` -> `"security_auditor"`.
+  3. **Debounced validation race condition against `DELETE` / `POST` / `PUT` errors in `AgentEditorForm`:** Changing a field and clicking `Delete` or `Save` within 320ms allowed a pending debounced `/api/agents/validate` call to resolve after the mutation's HTTP `422` response (`SUBAGENT_DEPENDENCY`) and overwrite `validationState` back to `valid`. Fixed via `cancelPendingValidation()` clearing both `validateTimerRef` and `validateAbortRef` on submit, delete, manual validate, and unmount, plus clearing stale validation state prior to `DELETE`.
+  4. **WCAG AA contrast failure on `#71717a` (`text-zinc-500`) over `#14161d`:** `contrast-check.py` measured `3.74:1` (FAIL for normal text). Upgraded readable labels/hints in edited components to `text-zinc-400` (`#a1a1aa`, `7.05:1` PASS) or brighter.
+- **Note for Step 7 (Low / Info):**
+  - `web-ui/tests/e2e_phase4.mjs` validates the frontend against a deterministic mock API implementing the Step 5 contract; Step 7 will execute the live end-to-end check against running 9Router (`localhost:20128`) + FastAPI (`localhost:8000`) + Vite (`localhost:5173`) verifying custom UI-created agent persistence and delegation with zero Python edits.
+- **No P0/P1/P2 failures observed in Step 6.**
 
 ---
 

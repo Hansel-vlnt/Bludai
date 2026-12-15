@@ -1,13 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Cpu, Plus, Power, Settings, Users, MessageSquare, Bot, Code, Terminal, ShieldCheck, Search, Pencil, Trash2, Check, X, Folder, FolderGit2 } from 'lucide-react';
-
-const ICON_MAP = {
-  Code: Code,
-  Terminal: Terminal,
-  ShieldCheck: ShieldCheck,
-  Search: Search,
-  Bot: Bot
-};
+import { Cpu, Plus, Power, Settings, Users, MessageSquare, Pencil, Trash2, Check, X, Folder, FolderGit2 } from 'lucide-react';
 
 const Sidebar = ({ 
   sessions = [], 
@@ -180,41 +172,53 @@ const Sidebar = ({
 
         <div className="space-y-1 max-h-48 overflow-y-auto custom-scrollbar pr-1">
           {agents.length === 0 ? (
-            <div className="text-[11px] text-zinc-500 text-center py-2 italic">Loading fleet...</div>
+            <div className="text-[11px] text-zinc-400 text-center py-2 italic">Loading fleet...</div>
           ) : (
-            agents.map(a => {
-              const _IconComp = ICON_MAP[a.icon] || Bot;
+            agents.map((a) => {
+              const mode = a.execution_mode || 'worker';
+              const modeShort = mode === 'supervisor' ? 'SUP' : mode === 'post_processor' ? 'POST' : null;
               return (
-                <div 
+                <button
                   key={a.id}
-                  onClick={() => onSelectAgent ? onSelectAgent(a) : setShowWorkplace(true)}
+                  type="button"
+                  onClick={() => (onSelectAgent ? onSelectAgent(a) : setShowWorkplace(true))}
                   title={`Configure ${a.name}`}
-                  className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg border transition-all cursor-pointer ${
-                    a.enabled 
-                      ? 'bg-white/[0.02] border-white/[0.08] hover:border-white/20' 
-                      : 'bg-transparent border-transparent opacity-40 hover:opacity-80'
+                  className={`w-full text-left flex items-center justify-between px-2.5 py-1.5 rounded-lg border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400 ${
+                    a.enabled
+                      ? 'bg-white/[0.02] border-white/[0.08] hover:border-white/20'
+                      : 'bg-transparent border-transparent opacity-50 hover:opacity-85'
                   }`}
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <span 
-                      className="w-1.5 h-1.5 rounded-full shrink-0" 
-                      style={{ 
-                        backgroundColor: a.enabled ? (a.color || '#a1a1aa') : '#52525b'
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{
+                        backgroundColor: a.enabled ? a.color || '#a1a1aa' : '#52525b',
                       }}
+                      aria-hidden="true"
                     />
                     <div className="flex flex-col min-w-0">
-                      <span className="text-xs font-medium text-zinc-200 truncate">{a.name}</span>
+                      <span className="text-xs font-medium text-zinc-200 truncate flex items-center gap-1.5">
+                        <span className="truncate">{a.name}</span>
+                        {modeShort && (
+                          <span className="text-[9px] font-mono px-1 py-0.2 rounded border border-white/15 bg-white/[0.06] text-zinc-300 shrink-0">
+                            {modeShort}
+                          </span>
+                        )}
+                      </span>
                       <span className="text-[11px] text-zinc-400 truncate">{a.title || 'Specialist'}</span>
                     </div>
                   </div>
-                  <span className={`text-[9px] font-mono uppercase px-1.5 py-0.5 rounded border shrink-0 ${
-                    a.enabled 
-                      ? 'bg-white/5 text-zinc-300 border-white/[0.08]' 
-                      : 'bg-transparent text-zinc-500 border-white/[0.05]'
-                  }`}>
+                  <span
+                    className={`text-[9px] font-mono uppercase px-1.5 py-0.5 rounded border shrink-0 ${
+                      a.enabled
+                        ? 'bg-white/5 text-zinc-300 border-white/[0.08]'
+                        : 'bg-transparent text-zinc-400 border-white/[0.08]'
+                    }`}
+                  >
                     {a.enabled ? 'ON' : 'OFF'}
                   </span>
-                </div>
+                </button>
               );
             })
           )}

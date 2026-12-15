@@ -13,7 +13,275 @@ const recorded = {
   resumeRequests: [],
   settingsSaves: [],
   artifactRequests: [],
+  agentCreates: [],
+  agentUpdates: [],
+  agentDeletes: [],
+  agentValidations: [],
+  agentResets: 0,
 };
+
+const ALLOWED_PLACEHOLDERS = [
+  'active_roster',
+  'agent_id',
+  'agent_name',
+  'allowed_subagents',
+  'allowed_tools',
+  'objective',
+  'sources_block',
+  'workspace_name',
+  'workspace_path',
+];
+
+const MOCK_TOOLS = [
+  { id: 'list_dir', name: 'List Directory', category: 'File Operations', privilege: 'read_only', description: 'List directory' },
+  { id: 'grep_search', name: 'Grep Code Search', category: 'Codebase Search', privilege: 'read_only', description: 'Grep search' },
+  { id: 'read_file', name: 'Read File', category: 'File Operations', privilege: 'read_only', description: 'Read file' },
+  { id: 'create_file', name: 'Create File', category: 'File Operations', privilege: 'execution', description: 'Create file' },
+  { id: 'replace_content', name: 'Edit / Replace File', category: 'File Operations', privilege: 'execution', description: 'Replace content' },
+  { id: 'run_terminal_command', name: 'Terminal Command Execution', category: 'Terminal', privilege: 'execution', description: 'Run shell commands' },
+  { id: 'web_search', name: 'Live Web Search', category: 'Internet Search', privilege: 'read_only', description: 'Web search' },
+  { id: 'web_fetch', name: 'Fetch Web Page', category: 'Internet Search', privilege: 'read_only', description: 'Fetch web page' },
+  { id: 'write_artifact', name: 'Write Artifact', category: 'Artifacts', privilege: 'artifact', description: 'Write artifact' },
+  { id: 'read_artifact', name: 'Read Artifact', category: 'Artifacts', privilege: 'artifact', description: 'Read artifact' },
+  { id: 'list_artifacts', name: 'List Artifacts', category: 'Artifacts', privilege: 'artifact', description: 'List artifacts' },
+  { id: 'save_plan', name: 'Save Execution Plan', category: 'Planning', privilege: 'planning', description: 'Save plan' },
+];
+
+const EXECUTION_TOOL_IDS = new Set(MOCK_TOOLS.filter((t) => t.privilege === 'execution').map((t) => t.id));
+const KNOWN_TOOL_IDS = new Set(MOCK_TOOLS.map((t) => t.id));
+
+function makeAgentBundle(cfg, promptMd) {
+  return {
+    ...cfg,
+    prompt_md: promptMd,
+    system_prompt: promptMd,
+    model: cfg.llm.model,
+    temperature: cfg.llm.temperature,
+    reasoning_effort: cfg.llm.reasoning_effort,
+    fallback_model: cfg.llm.fallback_model,
+    tools: [...cfg.capabilities.allowed_tools],
+    allowed_subagents: [...cfg.capabilities.allowed_subagents],
+    icon: cfg.ui.icon,
+    color: cfg.ui.color,
+    is_system: cfg.is_builtin,
+  };
+}
+
+function createInitialMockAgents() {
+  return [
+    makeAgentBundle(
+      {
+        id: 'lead_orchestrator',
+        version: '1.0.0',
+        name: 'LeadAgent',
+        title: 'Lead Orchestrator',
+        description: 'Plans workflows and delegates to specialists.',
+        execution_mode: 'supervisor',
+        aliases: ['Supervisor'],
+        enabled: true,
+        is_builtin: true,
+        ui: { icon: 'Cpu', color: '#00E5FF' },
+        llm: { provider: '9router', model: '', temperature: null, reasoning_effort: null, fallback_model: null },
+        planning_policy: { require_plan_first: 'adaptive', require_human_approval: false, max_plan_steps: 6 },
+        guardrails: { max_steps: 12, max_retries_per_task: 2, timeout_seconds: 120, allow_direct_execution: false, max_delegation_depth: 2 },
+        capabilities: { allowed_tools: ['read_artifact', 'list_artifacts'], allowed_subagents: ['researcher', 'codebase_explorer', 'coder', 'code_reviewer'] },
+        context_policy: { pass_full_history: true, offload_raw_outputs_to_artifacts: true, offload_threshold_chars: 6000 },
+      },
+      'You are LeadAgent inside {{workspace_name}}.'
+    ),
+    makeAgentBundle(
+      {
+        id: 'researcher',
+        version: '1.0.0',
+        name: 'Researcher',
+        title: 'Web Research Specialist',
+        description: 'Web research specialist.',
+        execution_mode: 'worker',
+        aliases: [],
+        enabled: true,
+        is_builtin: true,
+        ui: { icon: 'Search', color: '#D500F9' },
+        llm: { provider: '9router', model: 'ag/gemini-4-hydrogen-low', temperature: null, reasoning_effort: null, fallback_model: null },
+        planning_policy: { require_plan_first: 'never', require_human_approval: false, max_plan_steps: 6 },
+        guardrails: { max_steps: 10, max_retries_per_task: 2, timeout_seconds: 120, allow_direct_execution: false, max_delegation_depth: 0 },
+        capabilities: { allowed_tools: ['web_search', 'web_fetch', 'write_artifact'], allowed_subagents: [] },
+        context_policy: { pass_full_history: false, offload_raw_outputs_to_artifacts: true, offload_threshold_chars: 6000 },
+      },
+      'You are Researcher for {{objective}}.'
+    ),
+    makeAgentBundle(
+      {
+        id: 'codebase_explorer',
+        version: '1.0.0',
+        name: 'CodebaseExplorer',
+        title: 'Codebase Analysis Specialist',
+        description: 'Inspects workspace files.',
+        execution_mode: 'worker',
+        aliases: ['Explorer'],
+        enabled: true,
+        is_builtin: true,
+        ui: { icon: 'Search', color: '#00E5FF' },
+        llm: { provider: '9router', model: 'ag/gemini-4-hydrogen-low', temperature: null, reasoning_effort: null, fallback_model: null },
+        planning_policy: { require_plan_first: 'never', require_human_approval: false, max_plan_steps: 6 },
+        guardrails: { max_steps: 10, max_retries_per_task: 2, timeout_seconds: 120, allow_direct_execution: false, max_delegation_depth: 0 },
+        capabilities: { allowed_tools: ['list_dir', 'grep_search', 'read_file'], allowed_subagents: [] },
+        context_policy: { pass_full_history: false, offload_raw_outputs_to_artifacts: true, offload_threshold_chars: 6000 },
+      },
+      'You are CodebaseExplorer inside {{workspace_name}}.'
+    ),
+    makeAgentBundle(
+      {
+        id: 'coder',
+        version: '1.0.0',
+        name: 'Coder',
+        title: 'Implementation Engineer',
+        description: 'Edits code and runs verification tests.',
+        execution_mode: 'worker',
+        aliases: [],
+        enabled: true,
+        is_builtin: true,
+        ui: { icon: 'Code', color: '#00E676' },
+        llm: { provider: '9router', model: '', temperature: null, reasoning_effort: null, fallback_model: null },
+        planning_policy: { require_plan_first: 'never', require_human_approval: false, max_plan_steps: 6 },
+        guardrails: { max_steps: 15, max_retries_per_task: 2, timeout_seconds: 180, allow_direct_execution: true, max_delegation_depth: 0 },
+        capabilities: { allowed_tools: ['read_file', 'replace_content', 'run_terminal_command'], allowed_subagents: [] },
+        context_policy: { pass_full_history: false, offload_raw_outputs_to_artifacts: true, offload_threshold_chars: 6000 },
+      },
+      'You are Coder inside {{workspace_name}}.'
+    ),
+    makeAgentBundle(
+      {
+        id: 'code_reviewer',
+        version: '1.0.0',
+        name: 'CodeReviewer',
+        title: 'Quality & Security Reviewer',
+        description: 'Reviews diffs and code quality.',
+        execution_mode: 'worker',
+        aliases: [],
+        enabled: true,
+        is_builtin: true,
+        ui: { icon: 'ShieldCheck', color: '#FFB300' },
+        llm: { provider: '9router', model: '', temperature: null, reasoning_effort: null, fallback_model: null },
+        planning_policy: { require_plan_first: 'never', require_human_approval: false, max_plan_steps: 6 },
+        guardrails: { max_steps: 10, max_retries_per_task: 2, timeout_seconds: 120, allow_direct_execution: false, max_delegation_depth: 0 },
+        capabilities: { allowed_tools: ['grep_search', 'read_file'], allowed_subagents: [] },
+        context_policy: { pass_full_history: false, offload_raw_outputs_to_artifacts: true, offload_threshold_chars: 6000 },
+      },
+      'You are CodeReviewer inside {{workspace_name}}.'
+    ),
+    makeAgentBundle(
+      {
+        id: 'citation_verifier',
+        version: '1.0.0',
+        name: 'Verifier',
+        title: 'Citation & Grounding Verifier',
+        description: 'Verifies draft answers against tool sources.',
+        execution_mode: 'post_processor',
+        aliases: ['CitationVerifier'],
+        enabled: true,
+        is_builtin: true,
+        ui: { icon: 'CheckCircle2', color: '#10b981' },
+        llm: { provider: '9router', model: '', temperature: null, reasoning_effort: null, fallback_model: null },
+        planning_policy: { require_plan_first: 'never', require_human_approval: false, max_plan_steps: 1 },
+        guardrails: { max_steps: 2, max_retries_per_task: 0, timeout_seconds: 60, allow_direct_execution: false, max_delegation_depth: 0 },
+        capabilities: { allowed_tools: [], allowed_subagents: [] },
+        context_policy: { pass_full_history: false, offload_raw_outputs_to_artifacts: false, offload_threshold_chars: 6000 },
+      },
+      'Verify citations strictly against {{sources_block}}.'
+    ),
+  ];
+}
+
+let mockAgents = createInitialMockAgents();
+
+function validateMockCandidate(payload, existingId = null) {
+  const cfg = payload?.config ? { ...payload.config } : { ...payload };
+  const promptMd = payload?.prompt_md ?? payload?.system_prompt ?? '';
+  const id = String(existingId || cfg.id || '').trim();
+  const issues = [];
+
+  if (!/^[a-z][a-z0-9_]{1,51}$/.test(id)) {
+    issues.push({ code: 'SCHEMA_ERROR', field: 'id', agent_id: id, message: `Invalid agent id '${id}'.` });
+  }
+  if (!String(cfg.name || '').trim()) {
+    issues.push({ code: 'SCHEMA_ERROR', field: 'name', agent_id: id, message: 'Agent name is required.' });
+  }
+  if (!String(promptMd || '').trim()) {
+    issues.push({ code: 'EMPTY_PROMPT', field: 'prompt_md', agent_id: id, message: 'Agent prompt.md must not be empty.' });
+  }
+
+  // Check placeholders outside code fences/spans
+  const stripped = String(promptMd).replace(/(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)/g, '');
+  const phRegex = /\{\{\s*([^{}]+?)\s*\}\}/g;
+  let m;
+  while ((m = phRegex.exec(stripped)) !== null) {
+    const token = m[1].trim();
+    if (!ALLOWED_PLACEHOLDERS.includes(token)) {
+      issues.push({
+        code: 'INVALID_PLACEHOLDER',
+        field: 'prompt_md',
+        agent_id: id,
+        message: `Unsupported prompt placeholder '{{${token}}}'.`,
+      });
+    }
+  }
+
+  const tools = cfg.capabilities?.allowed_tools || cfg.tools || [];
+  const subagents = cfg.capabilities?.allowed_subagents || cfg.allowed_subagents || [];
+  const mode = cfg.execution_mode || 'worker';
+  const allowDirect = Boolean(cfg.guardrails?.allow_direct_execution);
+
+  for (const tid of tools) {
+    if (!KNOWN_TOOL_IDS.has(tid)) {
+      issues.push({ code: 'UNKNOWN_TOOL', field: 'capabilities.allowed_tools', agent_id: id, message: `Unknown tool '${tid}'.` });
+    } else if (mode === 'supervisor' && !allowDirect && EXECUTION_TOOL_IDS.has(tid)) {
+      issues.push({
+        code: 'SUPERVISOR_EXECUTION_TOOL',
+        field: 'capabilities.allowed_tools',
+        agent_id: id,
+        message: `Supervisor '${id}' cannot bind execution tool '${tid}' unless allow_direct_execution is true.`,
+      });
+    }
+  }
+
+  // Cycle detection across candidate workspace graph
+  const graph = new Map();
+  for (const a of mockAgents) {
+    graph.set(a.id, [...(a.capabilities?.allowed_subagents || [])]);
+  }
+  if (id) {
+    graph.set(id, [...subagents]);
+  }
+  const color = new Map();
+  for (const k of graph.keys()) color.set(k, 0);
+  const stack = [];
+  const dfs = (node) => {
+    color.set(node, 1);
+    stack.push(node);
+    for (const nxt of graph.get(node) || []) {
+      if (!graph.has(nxt)) continue;
+      if (color.get(nxt) === 1) {
+        const idx = stack.indexOf(nxt);
+        const chain = [...stack.slice(idx), nxt].join(' -> ');
+        issues.push({
+          code: 'DELEGATION_CYCLE',
+          field: 'capabilities.allowed_subagents',
+          agent_id: stack[idx],
+          message: `Circular delegation cycle detected: ${chain}.`,
+        });
+      } else if (color.get(nxt) === 0) {
+        dfs(nxt);
+      }
+    }
+    stack.pop();
+    color.set(node, 2);
+  };
+  for (const k of [...graph.keys()].sort()) {
+    if (color.get(k) === 0) dfs(k);
+  }
+
+  return { issues, normalizedConfig: { ...cfg, id }, promptMd };
+}
 
 // Controllable gates for pausing chunked SSE streams mid-flight
 let releaseParallelStream = null;
@@ -161,29 +429,126 @@ function createMockBackend() {
       });
     }
     if (url.pathname === '/api/roles') {
-      if (req.method === 'POST') return json({ status: 'success' });
-      return json({ Researcher: 'ag/gemini-4-hydrogen-low', CodebaseExplorer: 'ag/gemini-4-hydrogen-low' });
+      if (req.method === 'POST') {
+        const body = await readJsonBody(req);
+        mockAgents = mockAgents.map((a) =>
+          a.name === body.role || a.id === body.role
+            ? makeAgentBundle({ ...a, llm: { ...a.llm, model: body.model_name || '' } }, a.prompt_md)
+            : a
+        );
+        return json({ status: 'success', role: body.role, model: body.model_name || '' });
+      }
+      const rolesMap = {};
+      for (const a of mockAgents) {
+        rolesMap[a.name] = a.llm?.model || '';
+      }
+      return json(rolesMap);
     }
     if (url.pathname === '/api/agents' && req.method === 'GET') {
       return json({
-        data: [
-          { id: 'researcher', name: 'Researcher', role: 'search', tools: ['web_search', 'web_fetch'], enabled: true },
-          { id: 'explorer', name: 'CodebaseExplorer', role: 'explore', tools: ['list_dir', 'grep_search', 'read_file'], enabled: true },
-          { id: 'coder', name: 'Coder', role: 'code', tools: ['read_file', 'replace_content', 'run_terminal_command'], enabled: true },
-          { id: 'reviewer', name: 'CodeReviewer', role: 'review', tools: ['grep_search', 'read_file'], enabled: true },
-        ],
+        data: mockAgents,
+        allowed_placeholders: ALLOWED_PLACEHOLDERS,
       });
     }
-    if (url.pathname === '/api/tools') {
+    if (url.pathname === '/api/agents/validate' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      recorded.agentValidations.push(body);
+      const { issues, normalizedConfig } = validateMockCandidate(body);
+      if (issues.length > 0) {
+        return json({ valid: false, detail: `Validation failed with ${issues.length} issue(s).`, issues }, 422);
+      }
+      return json({ valid: true, issues: [], config: normalizedConfig });
+    }
+    if (url.pathname === '/api/agents/reset' && req.method === 'POST') {
+      recorded.agentResets += 1;
+      const customAgents = mockAgents.filter((a) => !a.is_builtin);
+      mockAgents = [...createInitialMockAgents(), ...customAgents];
+      return json({ status: 'success', data: mockAgents });
+    }
+    if (url.pathname === '/api/agents' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const { issues, normalizedConfig, promptMd } = validateMockCandidate(body);
+      if (issues.length > 0) {
+        return json({ valid: false, detail: `Validation failed with ${issues.length} issue(s).`, issues }, 422);
+      }
+      if (mockAgents.some((a) => a.id === normalizedConfig.id)) {
+        return json({ detail: `Agent '${normalizedConfig.id}' already exists.` }, 409);
+      }
+      const saved = makeAgentBundle({ ...normalizedConfig, is_builtin: false }, promptMd);
+      mockAgents = [...mockAgents, saved];
+      recorded.agentCreates.push(saved);
+      return json({ status: 'success', data: saved });
+    }
+    if (url.pathname.match(/^\/api\/agents\/[^/]+\/files$/) && req.method === 'GET') {
+      const aid = decodeURIComponent(url.pathname.split('/')[3]);
+      const found = mockAgents.find((a) => a.id === aid);
+      if (!found) return json({ detail: `Agent '${aid}' not found.` }, 404);
+      const cfgOnly = {
+        id: found.id,
+        name: found.name,
+        execution_mode: found.execution_mode,
+        llm: found.llm,
+        capabilities: found.capabilities,
+      };
       return json({
-        data: [
-          { id: 'list_dir', name: 'List Directory', category: 'filesystem', description: 'List directory' },
-          { id: 'grep_search', name: 'Grep Code Search', category: 'code', description: 'Grep search' },
-          { id: 'read_file', name: 'Read File', category: 'filesystem', description: 'Read file' },
-          { id: 'web_fetch', name: 'Web Fetch', category: 'network', description: 'Fetch web page' },
-          { id: 'write_artifact', name: 'Write Artifact', category: 'artifact', description: 'Write artifact' },
-        ],
+        id: found.id,
+        config_path: `agents/${found.id}/config.json`,
+        prompt_path: `agents/${found.id}/prompt.md`,
+        config_json: JSON.stringify(cfgOnly, null, 2),
+        prompt_md: found.prompt_md,
       });
+    }
+    if (url.pathname.match(/^\/api\/agents\/[^/]+$/) && req.method === 'PUT') {
+      const aid = decodeURIComponent(url.pathname.split('/')[3]);
+      const existing = mockAgents.find((a) => a.id === aid);
+      if (!existing) return json({ detail: `Agent '${aid}' not found.` }, 404);
+      const body = await readJsonBody(req);
+      if (!body.config && Object.keys(body).length === 1 && 'enabled' in body) {
+        const updated = { ...existing, enabled: Boolean(body.enabled) };
+        mockAgents = mockAgents.map((a) => (a.id === aid ? updated : a));
+        recorded.agentUpdates.push(updated);
+        return json({ status: 'success', data: updated });
+      }
+      const { issues, normalizedConfig, promptMd } = validateMockCandidate(body, aid);
+      if (issues.length > 0) {
+        return json({ valid: false, detail: `Validation failed with ${issues.length} issue(s).`, issues }, 422);
+      }
+      const saved = makeAgentBundle({ ...normalizedConfig, is_builtin: existing.is_builtin }, promptMd);
+      mockAgents = mockAgents.map((a) => (a.id === aid ? saved : a));
+      recorded.agentUpdates.push(saved);
+      return json({ status: 'success', data: saved });
+    }
+    if (url.pathname.match(/^\/api\/agents\/[^/]+$/) && req.method === 'DELETE') {
+      const aid = decodeURIComponent(url.pathname.split('/')[3]);
+      const existing = mockAgents.find((a) => a.id === aid);
+      if (!existing) return json({ detail: `Agent '${aid}' not found.` }, 404);
+      if (existing.is_builtin) {
+        return json(
+          {
+            valid: false,
+            detail: `Built-in agent '${aid}' cannot be deleted.`,
+            issues: [{ code: 'BUILTIN_PROTECTED', field: 'id', agent_id: aid, message: `Built-in agent '${aid}' cannot be deleted.` }],
+          },
+          422
+        );
+      }
+      const refs = mockAgents.filter((a) => a.id !== aid && (a.capabilities?.allowed_subagents || []).includes(aid)).map((a) => a.id);
+      if (refs.length > 0) {
+        return json(
+          {
+            valid: false,
+            detail: `Cannot delete '${aid}': still referenced by ${refs.join(', ')}.`,
+            issues: [{ code: 'SUBAGENT_DEPENDENCY', field: 'capabilities.allowed_subagents', agent_id: aid, message: `Still referenced by: ${refs.join(', ')}.` }],
+          },
+          422
+        );
+      }
+      mockAgents = mockAgents.filter((a) => a.id !== aid);
+      recorded.agentDeletes.push(aid);
+      return json({ status: 'success', id: aid });
+    }
+    if (url.pathname === '/api/tools') {
+      return json({ data: MOCK_TOOLS });
     }
     if (url.pathname === '/api/sessions' && req.method === 'GET') {
       return json([{ thread_id: 'hist_thread_1', title: 'Persisted Research Session', mode: 'role' }]);
@@ -564,6 +929,7 @@ async function main() {
   const pageErrors = [];
   const consoleErrors = [];
   let allowExpectedStreamErrorLog = false;
+  let allowExpected422Log = false;
 
   try {
     await waitForHttp(`http://127.0.0.1:${WEB_PORT}/`);
@@ -575,6 +941,7 @@ async function main() {
       if (msg.type() === 'error') {
         const txt = msg.text();
         if (allowExpectedStreamErrorLog && txt.includes('Streaming request failed:')) return;
+        if (allowExpected422Log && txt.includes('status of 422 (Unprocessable Entity)')) return;
         consoleErrors.push(txt);
       }
     });
@@ -588,7 +955,7 @@ async function main() {
     assert.equal(await page.locator('[data-testid="thinking-block"]').count(), 0, 'Direct fast-path must NOT render ThinkingBlock');
     assert.equal(recorded.streamRequests[0].lead_model, 'ag/gemini-4-hydrogen-high', 'Stream request must send active lead_model');
     assert.ok((await page.locator('[data-testid="router-status-badge"]').textContent()).includes('3 Models'), 'Online router badge must show live model count');
-    console.log('PASS [1/7]: Direct fast-path renders without fake ThinkingBlock and sends lead_model');
+    console.log('PASS [1/9]: Direct fast-path renders without fake ThinkingBlock and sends lead_model');
 
     // --- Scenario 2: Parallel multi-subagent stream + Constellation Graph + Telemetry + Artifact Preview ---
     const startedPromise = new Promise((resolve) => {
@@ -661,7 +1028,7 @@ async function main() {
     await page.waitForSelector('[data-testid="artifact-preview-content"]', { state: 'detached' });
     // Close TelemetryPanel
     await page.keyboard.press('Control+b');
-    console.log('PASS [2/7]: Parallel lanes, Constellation Graph live nodes/popover, collapsed ThinkingBlock, Telemetry & Artifact Preview modal');
+    console.log('PASS [2/9]: Parallel lanes, Constellation Graph live nodes/popover, collapsed ThinkingBlock, Telemetry & Artifact Preview modal');
 
     // --- Scenario 3: Reload session restores ThinkingBlock from /history & filters system role ---
     await page.goto(`http://127.0.0.1:${WEB_PORT}/?thread=hist_thread_1`, { waitUntil: 'networkidle' });
@@ -673,7 +1040,7 @@ async function main() {
     const histBlock = page.locator('[data-testid="thinking-block"]').first();
     await histBlock.waitFor();
     assert.equal(await histBlock.locator('button[aria-expanded]').first().getAttribute('aria-expanded'), 'false');
-    console.log('PASS [3/7]: Session reload restores ThinkingBlock from /history, preserves code <think>, avoids <pre>-in-<p>, and filters system bubbles');
+    console.log('PASS [3/9]: Session reload restores ThinkingBlock from /history, preserves code <think>, avoids <pre>-in-<p>, and filters system bubbles');
 
     // --- Scenario 4: Settings v2 fields + masked secret preservation + show_thinking = false ---
     await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
@@ -702,7 +1069,7 @@ async function main() {
     assert.equal(savedPayload.tavily_api_key, undefined, 'Untouched masked tavily_api_key must NOT be sent');
     // ThinkingBlock must now be hidden
     assert.equal(await page.locator('[data-testid="thinking-block"]').count(), 0, 'ThinkingBlock must hide when show_thinking=false');
-    console.log('PASS [4/7]: Settings v2 fields, masked secret preservation, and show_thinking=false hides ThinkingBlock');
+    console.log('PASS [4/9]: Settings v2 fields, masked secret preservation, and show_thinking=false hides ThinkingBlock');
 
     // --- Scenario 5: Stop button aborts stream, sends POST /api/chat/stop, and hides ThinkingIndicator when show_thinking=false ---
     await page.fill('textarea', 'Start long running task');
@@ -724,7 +1091,7 @@ async function main() {
     await page.waitForSelector('[data-testid="send-button"]');
     assert.equal(await page.locator('textarea').isDisabled(), false, 'New Orchestration must unlock textarea immediately');
     assert.equal(await page.locator('text=Execution stopped by user.').count(), 0, 'Aborted prior run must not bleed into new chat');
-    console.log('PASS [5/7]: Stop button and New Orchestration abort cleanly, post /api/chat/stop, unlock textarea, and hide ThinkingIndicator');
+    console.log('PASS [5/9]: Stop button and New Orchestration abort cleanly, post /api/chat/stop, unlock textarea, and hide ThinkingIndicator');
 
     // --- Scenario 6: Interrupt approval [2] Yes, don't ask again sends always_allow + scope ---
     await page.fill('textarea', 'Please run pytest now');
@@ -752,9 +1119,10 @@ async function main() {
       'Workplace modal must expose both display titles and v2 tool IDs'
     );
     await page.click('button:has-text("Cancel")');
+    await page.waitForSelector('[data-testid="agent-workplace-modal"]');
     await page.keyboard.press('Escape');
-    await page.locator('button[aria-label="Close"], button:has(svg.lucide-x)').first().click().catch(() => {});
-    console.log('PASS [6/7]: [2] Yes, dont ask again sends always_allow+scope to /api/chat/resume, and Workplace Modal exposes v2 tools');
+    await page.waitForSelector('[data-testid="agent-workplace-modal"]', { state: 'detached' });
+    console.log('PASS [6/9]: [2] Yes, dont ask again sends always_allow+scope to /api/chat/resume, and Workplace Modal exposes v2 tools');
 
     // --- Scenario 7: Offline Router Badge & SSE Error Retry Recovery (TS-14) ---
     // Point settings to unreachable port -> top-bar badge must switch to Offline
@@ -782,11 +1150,144 @@ async function main() {
     await page.click('[data-testid="retry-button"]');
     await page.waitForSelector('text=Recovered after retry!');
     assert.equal(await page.locator('[data-testid="stream-error-banner"]').count(), 0, 'Error banner must clear after successful retry');
-    console.log('PASS [7/7]: Offline router badge switches to Offline immediately and SSE error renders clickable Retry button');
+    console.log('PASS [7/9]: Offline router badge switches to Offline immediately and SSE error renders clickable Retry button');
+
+    // --- Scenario 8: Step 6 Hybrid Agent Editor, Hierarchy Graph, Nullable Temp, Validation (Placeholder + Cycle), Raw Files, Delete Guard & Reset Built-ins ---
+    await page.getByRole('button', { name: /Edit Roster/i }).click();
+    await page.waitForSelector('[data-testid="agent-workplace-modal"]');
+
+    // Verify hierarchical topology renders LeadOrchestrator, Workers, and CitationVerifier
+    await page.waitForSelector('[data-testid="graph-agent-node-lead_orchestrator"]');
+    await page.waitForSelector('[data-testid="graph-agent-node-researcher"]');
+    await page.waitForSelector('[data-testid="graph-agent-node-citation_verifier"]');
+
+    // Create a new custom sub-supervisor
+    await page.click('[data-testid="new-agent-button"]');
+    await page.waitForSelector('[data-testid="agent-editor-drawer"]');
+
+    // Nullable temperature defaults to checked (null), toggles override cleanly, and restores null
+    const tempNullToggle = page.locator('[data-testid="temperature-null-toggle"]');
+    assert.equal(await tempNullToggle.isChecked(), true, 'New agent must default to nullable temperature (null)');
+    assert.equal(await page.locator('[data-testid="temperature-override-input"]').count(), 0);
+    await tempNullToggle.uncheck();
+    await page.waitForSelector('[data-testid="temperature-override-input"]');
+    await tempNullToggle.check();
+    assert.equal(await page.locator('[data-testid="temperature-override-input"]').count(), 0);
+
+    // Fill identity and switch mode to supervisor -> verify execution tool lock
+    await page.fill('#agent-name', 'SubLead');
+    assert.equal(await page.locator('#agent-id').inputValue(), 'sub_lead', 'Bundle ID must auto-slugify from Display Name');
+    await page.click('[data-testid="execution-mode-supervisor"]');
+    const termCardText = await page.locator('[data-testid="tool-card-run_terminal_command"]').textContent();
+    assert.ok(termCardText.includes('execution') && termCardText.includes('Locked for supervisor'), 'Supervisor must lock execution tools when direct execution is disabled');
+
+    // Insert placeholder chip + inject invalid placeholder -> verify /api/agents/validate 422 display
+    allowExpected422Log = true;
+    await page.locator('[data-testid="placeholder-chips"] button:has-text("{{workspace_name}}")').click();
+    const promptArea = page.locator('[data-testid="agent-prompt-textarea"]');
+    const currentPrompt = await promptArea.inputValue();
+    assert.ok(currentPrompt.includes('{{workspace_name}}'), 'Clicking placeholder chip must insert {{workspace_name}}');
+    await promptArea.fill('Delegate cleanly in {{workspace_name}} using {{bad_placeholder}}.');
+    await page.click('[data-testid="validate-agent-button"]');
+    await page.waitForSelector('[data-testid="agent-validation-banner"]');
+    assert.ok(
+      (await page.locator('[data-testid="agent-validation-banner"]').textContent()).includes('INVALID_PLACEHOLDER'),
+      'Validation banner must surface INVALID_PLACEHOLDER from /api/agents/validate'
+    );
+    allowExpected422Log = false;
+
+    // Fix prompt, assign worker `researcher`, and save cleanly with temperature: null
+    await promptArea.fill('Delegate cleanly in {{workspace_name}}.');
+    await page.click('[data-testid="subagent-option-researcher"]');
+    await page.click('[data-testid="save-agent-button"]');
+    await page.waitForSelector('[data-testid="agent-workplace-modal"]');
+    assert.equal(recorded.agentCreates.length, 1, 'New custom agent must POST to /api/agents');
+    assert.equal(recorded.agentCreates[0].llm.temperature, null, 'Saved custom agent must preserve temperature: null');
+    await page.waitForSelector('[data-testid="graph-agent-node-sub_lead"]');
+
+    // Wire lead_orchestrator -> sub_lead, then attempt sub_lead -> lead_orchestrator to trigger DELEGATION_CYCLE 422
+    await page.click('[data-testid="edit-agent-lead_orchestrator"]');
+    await page.waitForSelector('[data-testid="agent-editor-drawer"]');
+    await page.click('[data-testid="subagent-option-sub_lead"]');
+    await page.click('[data-testid="save-agent-button"]');
+    await page.waitForSelector('[data-testid="agent-workplace-modal"]');
+
+    await page.click('[data-testid="edit-agent-sub_lead"]');
+    await page.waitForSelector('[data-testid="agent-editor-drawer"]');
+    allowExpected422Log = true;
+    await page.click('[data-testid="subagent-option-lead_orchestrator"]');
+    await page.click('[data-testid="validate-agent-button"]');
+    await page.waitForSelector('[data-testid="agent-validation-banner"]');
+    assert.ok(
+      (await page.locator('[data-testid="agent-validation-banner"]').textContent()).includes('DELEGATION_CYCLE'),
+      'Circular subagent link must display DELEGATION_CYCLE error'
+    );
+    allowExpected422Log = false;
+    // Uncheck cycle target, inspect Raw Files, test delete dependency block
+    await page.click('[data-testid="subagent-option-lead_orchestrator"]');
+    await page.click('[data-testid="toggle-raw-files-button"]');
+    await page.waitForSelector('[data-testid="raw-config-json"]');
+    assert.ok((await page.locator('[data-testid="raw-config-json"]').textContent()).includes('"sub_lead"'));
+    await page.click('[data-testid="toggle-raw-files-button"]');
+
+    // Attempt delete while lead_orchestrator references sub_lead -> must show SUBAGENT_DEPENDENCY
+    allowExpected422Log = true;
+    await page.click('[data-testid="delete-agent-button"]');
+    await page.click('[data-testid="confirm-delete-agent-button"]');
+    await page.locator('[data-testid="agent-validation-banner"]', { hasText: 'SUBAGENT_DEPENDENCY' }).waitFor();
+    allowExpected422Log = false;
+
+    // Close drawer, test non-destructive Reset Built-ins (restores lead_orchestrator while keeping sub_lead), then delete sub_lead
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-testid="agent-workplace-modal"]');
+    await page.click('[data-testid="reset-builtins-button"]');
+    await page.waitForSelector('[data-testid="reset-builtins-confirm"]');
+    assert.ok(
+      (await page.locator('[data-testid="reset-builtins-confirm"]').textContent()).includes('Custom agents will be preserved'),
+      'Reset Built-ins confirmation must clearly state custom agents are preserved'
+    );
+    await page.click('[data-testid="confirm-reset-builtins-button"]');
+    await page.waitForSelector('[data-testid="roster-card-sub_lead"]');
+    assert.equal(recorded.agentResets, 1);
+
+    // Now delete unreferenced custom agent sub_lead
+    await page.click('[data-testid="edit-agent-sub_lead"]');
+    await page.click('[data-testid="delete-agent-button"]');
+    await page.click('[data-testid="confirm-delete-agent-button"]');
+    await page.waitForSelector('[data-testid="agent-workplace-modal"]');
+    assert.equal(await page.locator('[data-testid="roster-card-sub_lead"]').count(), 0);
+    assert.deepEqual(recorded.agentDeletes, ['sub_lead']);
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-testid="agent-workplace-modal"]', { state: 'detached' });
+    console.log('PASS [8/9]: Hybrid editor create/validate (placeholder + cycle)/nullable temp/raw files/dependency delete guard/non-destructive reset + hierarchy graph');
+
+    // --- Scenario 9: SettingsModal Unified Role Assignments (LeadAgent + Verifier + Workers) & Nullable Temperature Note ---
+    await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
+    await page.waitForSelector('[data-testid="settings-modal"]');
+    await page.waitForSelector('[data-testid="unified-role-assignments"]');
+    await page.waitForSelector('[data-testid="role-assignment-LeadAgent"]');
+    await page.waitForSelector('[data-testid="role-assignment-Verifier"]');
+    await page.waitForSelector('[data-testid="role-assignment-Researcher"]');
+
+    await page.getByRole('button', { name: /Defaults & Models/i }).click();
+    await page.waitForSelector('[data-testid="nullable-temperature-note"]');
+    assert.ok(
+      (await page.locator('[data-testid="nullable-temperature-note"]').textContent()).includes('llm.temperature'),
+      'Defaults & Models tab must display nullable temperature note'
+    );
+    const settingsNullTemp = page.locator('[data-testid="settings-temperature-null-toggle"]');
+    if (!(await settingsNullTemp.isChecked())) {
+      await settingsNullTemp.check();
+    }
+    await page.click('[data-testid="settings-save-button"]');
+    await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached', timeout: 5000 });
+    const lastSettingsSave = recorded.settingsSaves[recorded.settingsSaves.length - 1];
+    assert.equal(lastSettingsSave.default_temperature, null, 'Nullable temperature toggle in Settings must save default_temperature: null');
+    console.log('PASS [9/9]: SettingsModal unified role assignments (LeadAgent + Verifier + Workers) and nullable temperature toggle/note');
 
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
-    console.log('ALL 7 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!');
+    console.log('ALL 9 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!');
   } finally {
     if (browser) await browser.close();
     if (typeof backend.closeAllConnections === 'function') {
