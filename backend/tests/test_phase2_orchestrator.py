@@ -86,8 +86,8 @@ class TestPhase2Orchestrator(unittest.TestCase):
         lead_llm = _ScriptedLLM([AIMessage(content="Hello! Current workspace looks ready.")])
 
         with (
-            mock.patch("bludai.nodes.supervisor.get_llm_client", return_value=lead_llm),
-            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
+            mock.patch("bludai.engine.runtime.get_llm_client", return_value=lead_llm),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
         ):
             res = app.invoke(
                 {
@@ -147,14 +147,18 @@ class TestPhase2Orchestrator(unittest.TestCase):
 
         verifier_llm = _ScriptedLLM([AIMessage(content="Verified findings across `mod_1.py:L1-L3`, `mod_2.py:L1-L3`, and `mod_3.py:L1-L3`.")])
         custom_events = []
+
+        def _dispatch_llm(role=None, model_id=None, temperature=None, **kw):
+            if role == "LeadAgent":
+                return lead_llm
+            if role == "Verifier":
+                return verifier_llm
+            return make_worker_llm(role=role, model_id=model_id, temperature=temperature)
+
         with (
-            mock.patch("bludai.nodes.supervisor.get_llm_client", return_value=lead_llm),
-            mock.patch("bludai.nodes.worker.get_llm_client", side_effect=make_worker_llm),
-            mock.patch("bludai.nodes.verifier.get_llm_client", return_value=verifier_llm),
+            mock.patch("bludai.engine.runtime.get_llm_client", side_effect=_dispatch_llm),
             mock.patch("bludai.core.models_manager.models_manager.get_best_default_model", return_value="test/default"),
-            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
-            mock.patch("bludai.nodes.worker.emit_semantic_event"),
-            mock.patch("bludai.nodes.verifier.emit_semantic_event"),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
         ):
             t0 = time.monotonic()
             for mode, payload in app.stream(
@@ -207,7 +211,7 @@ class TestPhase2Orchestrator(unittest.TestCase):
 
     def test_03_multi_file_reads_not_stripped_and_budget_wrap_up(self):
         """A single subagent can read >3 files cleanly, and hitting max_tool_calls triggers no-tool wrap-up."""
-        from bludai.nodes.worker import subagent_worker_node
+        from bludai.core.graph import subagent_worker_node
 
         # Part A: 4 sequential read_file calls succeed without stripping read_file
         four_reads_llm = _ScriptedLLM(
@@ -220,8 +224,8 @@ class TestPhase2Orchestrator(unittest.TestCase):
             ]
         )
         with (
-            mock.patch("bludai.nodes.worker.get_llm_client", return_value=four_reads_llm),
-            mock.patch("bludai.nodes.worker.emit_semantic_event"),
+            mock.patch("bludai.engine.runtime.get_llm_client", return_value=four_reads_llm),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
         ):
             out = subagent_worker_node(
                 {
@@ -266,8 +270,8 @@ class TestPhase2Orchestrator(unittest.TestCase):
                 )
 
         with (
-            mock.patch("bludai.nodes.worker.get_llm_client", return_value=_LoopingLLM()),
-            mock.patch("bludai.nodes.worker.emit_semantic_event"),
+            mock.patch("bludai.engine.runtime.get_llm_client", return_value=_LoopingLLM()),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
         ):
             out_b = subagent_worker_node(
                 {
@@ -286,7 +290,7 @@ class TestPhase2Orchestrator(unittest.TestCase):
         self.assertIn("Graceful wrap-up summary", rep_b["summary"])
 
     def test_04_duplicate_loop_breaker_and_mutation_reset(self):
-        from bludai.nodes.worker import subagent_worker_node
+        from bludai.core.graph import subagent_worker_node
 
         recorded = []
         dup_llm = _ScriptedLLM(
@@ -310,8 +314,8 @@ class TestPhase2Orchestrator(unittest.TestCase):
             recorder=recorded,
         )
         with (
-            mock.patch("bludai.nodes.worker.get_llm_client", return_value=dup_llm),
-            mock.patch("bludai.nodes.worker.emit_semantic_event"),
+            mock.patch("bludai.engine.runtime.get_llm_client", return_value=dup_llm),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
         ):
             out = subagent_worker_node(
                 {
@@ -331,13 +335,13 @@ class TestPhase2Orchestrator(unittest.TestCase):
         self.assertIn("VALUE_1 = 99", tool_msgs[3].content)
 
     def test_05_cancel_event_stops_lead_and_subagent_cleanly(self):
-        from bludai.nodes.worker import subagent_worker_node
+        from bludai.core.graph import subagent_worker_node
 
         ev = threading.Event()
         ev.set()
 
         # Subagent cancels immediately before invoking LLM
-        with mock.patch("bludai.nodes.worker.get_llm_client", return_value=_ScriptedLLM([])):
+        with mock.patch("bludai.engine.runtime.get_llm_client", return_value=_ScriptedLLM([])):
             out = subagent_worker_node(
                 {
                     "subagent_id": "sub_cancel",
@@ -422,11 +426,12 @@ class TestPhase2Orchestrator(unittest.TestCase):
         with (
             mock.patch.object(artifact_tools, "ARTIFACTS_ROOT", str(self.art_tmp)),
             mock.patch("bludai.core.graph.get_store", return_value=mem_store),
-            mock.patch("bludai.nodes.supervisor.get_store", return_value=mem_store),
-            mock.patch("bludai.nodes.supervisor.get_llm_client", return_value=lead_llm),
-            mock.patch("bludai.nodes.worker.get_llm_client", return_value=worker_llm),
-            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
-            mock.patch("bludai.nodes.worker.emit_semantic_event"),
+            mock.patch("bludai.core.memory.get_store", return_value=mem_store),
+            mock.patch(
+                "bludai.engine.runtime.get_llm_client",
+                side_effect=lambda role=None, model_id=None, temperature=None, **kw: lead_llm if role == "LeadAgent" else worker_llm,
+            ),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
         ):
             for mode, payload in app.stream(
                 {
@@ -457,7 +462,7 @@ class TestPhase2Orchestrator(unittest.TestCase):
         self.assertIn("Detailed findings line 1", read_art_msg.content)
 
     def test_07_fallback_tool_parser_nested_json_and_no_package_json_false_positive(self):
-        from bludai.nodes.worker import extract_fallback_tool_calls
+        from bludai.engine.runtime import extract_fallback_tool_calls
 
         pkg_json = '{"name": "my-app", "version": "1.0.0", "dependencies": {"react": "19"}}'
         self.assertEqual(extract_fallback_tool_calls(pkg_json), [])
@@ -542,25 +547,17 @@ class TestPhase2Orchestrator(unittest.TestCase):
             "default_subagent_budget": 8,
             "verify_citations": False,
         }
-        coder_agent = {
-            "id": "coder",
-            "name": "Coder",
-            "tools": ["read_file", "run_terminal_command"],
-            "model": "",
-            "temperature": 0.1,
-            "enabled": True,
-        }
+        def _tier_dispatch(role=None, model_id=None, temperature=None, **kw):
+            if role == "LeadAgent":
+                return fake_lead_client(role=role, model_id=model_id, temperature=temperature)
+            return fake_worker_client(role=role, model_id=model_id, temperature=temperature)
 
         with (
-            mock.patch("bludai.nodes.supervisor.get_llm_client", side_effect=fake_lead_client),
-            mock.patch("bludai.nodes.worker.get_llm_client", side_effect=fake_worker_client),
-            mock.patch("bludai.nodes.worker.agent_manager.resolve_agent", return_value=coder_agent),
-            mock.patch("bludai.nodes.worker.settings_manager.get_settings", return_value=base_settings),
+            mock.patch("bludai.engine.runtime.get_llm_client", side_effect=_tier_dispatch),
+            mock.patch("bludai.engine.runtime.settings_manager.get_settings", return_value=base_settings),
             mock.patch("bludai.tools.shell_tools.settings_manager.get_settings", return_value=base_settings),
             mock.patch("bludai.core.graph.settings_manager.get_settings", return_value=base_settings),
-            mock.patch("bludai.nodes.supervisor.settings_manager.get_settings", return_value=base_settings),
-            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
-            mock.patch("bludai.nodes.worker.emit_semantic_event"),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
             mock.patch.object(ft.read_file, "func", side_effect=counting_read),
         ):
             r1 = app.invoke(
@@ -626,23 +623,23 @@ class TestPhase2Orchestrator(unittest.TestCase):
         mgr.update_agent("researcher", {"enabled": False})
         self.assertIsNone(mgr.resolve_agent("Researcher"))
 
-        # Dead files removed
-        self.assertFalse((BACKEND_ROOT / "bludai" / "nodes" / "developer.py").exists())
-        self.assertFalse((BACKEND_ROOT / "bludai" / "nodes" / "executor.py").exists())
+        # Dead files removed (v1 developer/executor + Step 7 supervisor/worker/verifier shims)
+        for dead_node in ("developer.py", "executor.py", "supervisor.py", "worker.py", "verifier.py"):
+            self.assertFalse((BACKEND_ROOT / "bludai" / "nodes" / dead_node).exists())
 
-        from bludai.nodes.worker import subagent_worker_node
-        with mock.patch("bludai.nodes.worker.agent_manager.resolve_agent", return_value=None):
-            err_out = subagent_worker_node(
-                {
-                    "subagent_id": "sub_disabled",
-                    "role": "Researcher",
-                    "objective": "Should fail safely",
-                    "project_path": str(self.tmp),
-                    "thread_id": "t_disabled",
-                }
-            )
-            self.assertEqual(err_out["subagent_reports"][0]["status"], "error")
-            self.assertIn("unknown or disabled", err_out["subagent_reports"][0]["summary"])
+        from bludai.core.graph import subagent_worker_node
+        err_out = subagent_worker_node(
+            {
+                "subagent_id": "sub_disabled",
+                "role": "Researcher",
+                "objective": "Should fail safely",
+                "project_path": str(self.tmp),
+                "thread_id": "t_disabled",
+            },
+            loader=mgr._loader,
+        )
+        self.assertEqual(err_out["subagent_reports"][0]["status"], "error")
+        self.assertIn("unknown or disabled", err_out["subagent_reports"][0]["summary"])
 
 
 if __name__ == "__main__":

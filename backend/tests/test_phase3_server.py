@@ -217,8 +217,8 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
             mock.patch("bludai.core.graph.app", compiled),
             mock.patch("bludai.api.server.get_checkpointer", return_value=self.checkpointer),
             mock.patch("bludai.api.server.session_manager", self.session_mgr),
-            mock.patch("bludai.nodes.supervisor.get_llm_client", return_value=lead_llm),
-            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
+            mock.patch("bludai.engine.runtime.get_llm_client", return_value=lead_llm),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
         ):
             resp = self.client.post(
                 "/api/chat/stream",
@@ -336,19 +336,22 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
             ]
         )
 
+        def _p3_dispatch(role=None, model_id=None, temperature=None, **kw):
+            if role == "LeadAgent":
+                return lead_llm
+            if role == "Verifier":
+                return verifier_llm
+            return make_worker_llm(role=role, model_id=model_id, temperature=temperature)
+
         with (
             mock.patch.object(artifact_tools, "ARTIFACTS_ROOT", str(self.art_dir)),
             mock.patch("bludai.core.graph.app", compiled),
             mock.patch("bludai.core.graph.get_store", return_value=self.store),
-            mock.patch("bludai.nodes.supervisor.get_store", return_value=self.store),
+            mock.patch("bludai.core.memory.get_store", return_value=self.store),
             mock.patch("bludai.api.server.get_checkpointer", return_value=self.checkpointer),
             mock.patch("bludai.api.server.session_manager", self.session_mgr),
-            mock.patch("bludai.nodes.supervisor.get_llm_client", return_value=lead_llm),
-            mock.patch("bludai.nodes.worker.get_llm_client", side_effect=make_worker_llm),
-            mock.patch("bludai.nodes.verifier.get_llm_client", return_value=verifier_llm),
-            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
-            mock.patch("bludai.nodes.worker.emit_semantic_event"),
-            mock.patch("bludai.nodes.verifier.emit_semantic_event"),
+            mock.patch("bludai.engine.runtime.get_llm_client", side_effect=_p3_dispatch),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
         ):
             resp = self.client.post(
                 "/api/chat/stream",
@@ -421,12 +424,12 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
             self.assertEqual(self.session_mgr.get_turn_traces("p3_parallel"), [])
 
     def test_07_citation_verifier_fails_open_on_llm_error(self):
-        from bludai.nodes.verifier import citation_verifier_node
+        from bludai.core.graph import citation_verifier_node
 
         failing_llm = _ScriptedLLM([RuntimeError("Gateway timeout")])
         with (
-            mock.patch("bludai.nodes.verifier.get_llm_client", return_value=failing_llm),
-            mock.patch("bludai.nodes.verifier.emit_semantic_event"),
+            mock.patch("bludai.engine.runtime.get_llm_client", return_value=failing_llm),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
         ):
             res = citation_verifier_node(
                 {
@@ -515,28 +518,20 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
             "verify_citations": False,
             "max_steps": 25,
         }
-        coder_agent = {
-            "id": "coder",
-            "name": "Coder",
-            "tools": ["run_terminal_command"],
-            "model": "",
-            "temperature": 0.1,
-            "enabled": True,
-        }
+        def _resume_dispatch(role=None, model_id=None, temperature=None, **kw):
+            if role == "LeadAgent":
+                return lead_llm
+            return make_coder_llm(role=role, model_id=model_id, temperature=temperature)
 
         with (
             mock.patch("bludai.core.graph.app", compiled),
             mock.patch("bludai.api.server.get_checkpointer", return_value=self.checkpointer),
             mock.patch("bludai.api.server.session_manager", self.session_mgr),
-            mock.patch("bludai.nodes.supervisor.get_llm_client", return_value=lead_llm),
-            mock.patch("bludai.nodes.worker.get_llm_client", side_effect=make_coder_llm),
-            mock.patch("bludai.nodes.worker.agent_manager.resolve_agent", return_value=coder_agent),
+            mock.patch("bludai.engine.runtime.get_llm_client", side_effect=_resume_dispatch),
             mock.patch("bludai.tools.shell_tools.settings_manager.get_settings", return_value=base_settings),
-            mock.patch("bludai.nodes.worker.settings_manager.get_settings", return_value=base_settings),
-            mock.patch("bludai.nodes.supervisor.settings_manager.get_settings", return_value=base_settings),
+            mock.patch("bludai.engine.runtime.settings_manager.get_settings", return_value=base_settings),
             mock.patch("bludai.core.graph.settings_manager.get_settings", return_value=base_settings),
-            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
-            mock.patch("bludai.nodes.worker.emit_semantic_event"),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
         ):
             # Turn 1 pauses on supervised terminal interrupt
             r1 = self.client.post(
@@ -581,8 +576,8 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
             mock.patch("bludai.core.graph.app", compiled),
             mock.patch("bludai.api.server.get_checkpointer", return_value=self.checkpointer),
             mock.patch("bludai.api.server.session_manager", self.session_mgr),
-            mock.patch("bludai.nodes.supervisor.get_llm_client", return_value=lead_llm),
-            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
+            mock.patch("bludai.engine.runtime.get_llm_client", return_value=lead_llm),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
         ):
             r = self.client.post(
                 "/api/chat",
@@ -728,8 +723,10 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
         """Step 3: LLM timeout/retries, subagent precedence, role sync, @filepath sources, lazy ChromaDB, SSE model_error."""
         from bludai.api import server as srv
         from bludai.core import llm_client as lc_mod
+        from bludai.core import models_manager as mm_mod
         from bludai.core import vector_store as vs_mod
-        from bludai.nodes import worker as wk_mod
+        from bludai.engine.runtime import resolve_agent_model
+        from bludai.schemas.agent_config import AgentConfig, LLMConfig
 
         # 1. get_llm_client passes explicit timeout & max_retries
         captured_kwargs = {}
@@ -743,26 +740,28 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
         self.assertGreater(captured_kwargs["timeout"], 0)
         self.assertLessEqual(captured_kwargs["max_retries"], 2)
 
-        # 2. _resolve_subagent_model precedence: explicit role -> agent["model"] -> subagent_model -> best_default
+        # 2. resolve_agent_model precedence: explicit override -> agent.llm.model (ignoring deprecated) -> subagent_model -> best_default
         with (
-            mock.patch.object(wk_mod.models_manager, "roles", {"Researcher": "ag/claude-sonnet-5-5"}),
-            mock.patch.object(wk_mod.settings_manager, "get_settings", return_value={"subagent_model": "ag/gemini-4-hydrogen-low"}),
-            mock.patch.object(wk_mod.models_manager, "get_best_default_model", return_value="ag/gemini-4-hydrogen"),
+            mock.patch.object(mm_mod.models_manager, "get_best_default_model", return_value="ag/gemini-4-hydrogen"),
         ):
+            cfg_fn = lambda: {"subagent_model": "ag/gemini-4-hydrogen-low"}
+            res_cfg = AgentConfig(id="researcher", name="Researcher", llm=LLMConfig(model="ag/gemini-4-hydrogen-high"))
             self.assertEqual(
-                wk_mod._resolve_subagent_model({"name": "Researcher", "model": "ag/gemini-4-hydrogen-high"}),
+                resolve_agent_model(res_cfg, override_model="ag/claude-sonnet-5-5", settings_fn=cfg_fn),
                 "ag/claude-sonnet-5-5",
             )
             self.assertEqual(
-                wk_mod._resolve_subagent_model({"name": "Coder", "model": "ag/gemini-4-hydrogen-high"}),
+                resolve_agent_model(res_cfg, settings_fn=cfg_fn),
                 "ag/gemini-4-hydrogen-high",
             )
+            dep_cfg = AgentConfig(id="coder", name="Coder", llm=LLMConfig(model="ag/gemini-3.8-flash"))
             self.assertEqual(
-                wk_mod._resolve_subagent_model({"name": "Coder", "model": "ag/gemini-3.8-flash"}),
+                resolve_agent_model(dep_cfg, settings_fn=cfg_fn),
                 "ag/gemini-4-hydrogen-low",
             )
+            empty_cfg = AgentConfig(id="coder", name="Coder", llm=LLMConfig(model=""))
             self.assertEqual(
-                wk_mod._resolve_subagent_model({"name": "Coder", "model": ""}),
+                resolve_agent_model(empty_cfg, settings_fn=cfg_fn),
                 "ag/gemini-4-hydrogen-low",
             )
 
@@ -797,8 +796,8 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
             mock.patch("bludai.core.graph.app", compiled),
             mock.patch("bludai.api.server.get_checkpointer", return_value=self.checkpointer),
             mock.patch("bludai.api.server.session_manager", self.session_mgr),
-            mock.patch("bludai.nodes.supervisor.get_llm_client", return_value=_FailingLLM()),
-            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
+            mock.patch("bludai.engine.runtime.get_llm_client", return_value=_FailingLLM()),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
         ):
             r = self.client.post(
                 "/api/chat/stream",
@@ -1277,16 +1276,19 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
             seen_temps.append(("verifier", temperature))
             return verifier_llm
 
+        def _capture_any(role=None, model_id=None, temperature=None, **kwargs):
+            if role == "LeadAgent":
+                return _capture_lead(role=role, model_id=model_id, temperature=temperature, **kwargs)
+            if role == "Verifier":
+                return _capture_verifier(role=role, model_id=model_id, temperature=temperature, **kwargs)
+            return _capture_worker(role=role, model_id=model_id, temperature=temperature, **kwargs)
+
         with (
             mock.patch("bludai.core.graph.app", compiled),
             mock.patch("bludai.api.server.get_checkpointer", return_value=self.checkpointer),
             mock.patch("bludai.api.server.session_manager", self.session_mgr),
-            mock.patch("bludai.nodes.supervisor.get_llm_client", side_effect=_capture_lead),
-            mock.patch("bludai.nodes.worker.get_llm_client", side_effect=_capture_worker),
-            mock.patch("bludai.nodes.verifier.get_llm_client", side_effect=_capture_verifier),
-            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
-            mock.patch("bludai.nodes.worker.emit_semantic_event"),
-            mock.patch("bludai.nodes.verifier.emit_semantic_event"),
+            mock.patch("bludai.engine.runtime.get_llm_client", side_effect=_capture_any),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
         ):
             r_stream = self.client.post(
                 "/api/chat/stream",

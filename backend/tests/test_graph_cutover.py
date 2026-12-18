@@ -144,24 +144,21 @@ class TestStep4GraphCutover(unittest.TestCase):
             )
         ]
 
+        def _client_dispatch(role=None, model_id=None, temperature=None, **kw):
+            if role == "LeadAgent":
+                return _RecordingLLM(
+                    lead_queue, recorder=lead_rec, role=role or "", model_id=model_id or "", temperature=temperature
+                )
+            if role == "Verifier":
+                return _RecordingLLM(
+                    verifier_queue, recorder=verifier_rec, role=role or "", model_id=model_id or "", temperature=temperature
+                )
+            return worker_factory(role=role, model_id=model_id, temperature=temperature, **kw)
+
         custom_events: List[Dict[str, Any]] = []
         with (
-            mock.patch(
-                "bludai.nodes.supervisor.get_llm_client",
-                side_effect=lambda role=None, model_id=None, temperature=None, **kw: _RecordingLLM(
-                    lead_queue, recorder=lead_rec, role=role or "", model_id=model_id or "", temperature=temperature
-                ),
-            ),
-            mock.patch("bludai.nodes.worker.get_llm_client", side_effect=worker_factory),
-            mock.patch(
-                "bludai.nodes.verifier.get_llm_client",
-                side_effect=lambda role=None, model_id=None, temperature=None, **kw: _RecordingLLM(
-                    verifier_queue, recorder=verifier_rec, role=role or "", model_id=model_id or "", temperature=temperature
-                ),
-            ),
-            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
-            mock.patch("bludai.nodes.worker.emit_semantic_event"),
-            mock.patch("bludai.nodes.verifier.emit_semantic_event"),
+            mock.patch("bludai.engine.runtime.get_llm_client", side_effect=_client_dispatch),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
         ):
             for mode, payload in compiled.stream(
                 {
@@ -277,21 +274,14 @@ class TestStep4GraphCutover(unittest.TestCase):
         }
         lead_rec: List[Dict[str, Any]] = []
 
+        def _sub_sup_dispatch(role=None, model_id=None, temperature=None, **kw):
+            if role == "LeadAgent":
+                return _RecordingLLM(lead_queue, recorder=lead_rec, role=role or "")
+            return _RecordingLLM(role_queues[role], role=role or "")
+
         with (
-            mock.patch(
-                "bludai.nodes.supervisor.get_llm_client",
-                side_effect=lambda role=None, model_id=None, temperature=None, **kw: _RecordingLLM(
-                    lead_queue, recorder=lead_rec, role=role or ""
-                ),
-            ),
-            mock.patch(
-                "bludai.nodes.worker.get_llm_client",
-                side_effect=lambda role=None, model_id=None, temperature=None, **kw: _RecordingLLM(
-                    role_queues[role], role=role or ""
-                ),
-            ),
-            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
-            mock.patch("bludai.nodes.worker.emit_semantic_event"),
+            mock.patch("bludai.engine.runtime.get_llm_client", side_effect=_sub_sup_dispatch),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
         ):
             res = compiled.invoke(
                 {
@@ -343,12 +333,12 @@ class TestStep4GraphCutover(unittest.TestCase):
         cfg = {"configurable": {"thread_id": "s4_hitl_plan"}}
         with (
             mock.patch(
-                "bludai.nodes.supervisor.get_llm_client",
+                "bludai.engine.runtime.get_llm_client",
                 side_effect=lambda role=None, model_id=None, temperature=None, **kw: _RecordingLLM(
                     lead_queue, recorder=lead_rec, role=role or ""
                 ),
             ),
-            mock.patch("bludai.nodes.supervisor.emit_semantic_event"),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
         ):
             r1 = compiled.invoke(
                 {
@@ -376,6 +366,9 @@ class TestStep4GraphCutover(unittest.TestCase):
         self.assertFalse(hasattr(am_mod, "ROLE_ALIASES"))
         self.assertFalse(hasattr(mm_mod, "CANONICAL_V2_ROLES"))
         self.assertFalse(hasattr(mm_mod, "LEGACY_V1_ROLE_MAP"))
+        # Legacy hardcoded node shims removed in Step 7
+        for dead_node in ("supervisor.py", "worker.py", "verifier.py"):
+            self.assertFalse((BACKEND_ROOT / "bludai" / "nodes" / dead_node).exists())
 
         # Custom agent saved to loader is immediately visible in ModelsManager and /models + /ask
         self.loader.save_agent_bundle(

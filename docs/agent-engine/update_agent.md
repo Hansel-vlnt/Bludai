@@ -230,12 +230,26 @@ Chronological log of all changes made during the [plan_agent.md](plan_agent.md) 
 
 ## Step 7 — Legacy Cleanup, Live Integration Check & Doc/Graph Sync
 
-- **Date:** *(pending)*
-- **Status:** Pending
-- **Commit:** *(awaiting user commit message)*
+- **Date:** 2026-12-18
+- **Status:** Complete, Verified & Pushed
+- **Commit:** `clean legacy`
 
 ### Changes Applied
-- *(To be written by executing agent before commit/push.)*
+- **Removed Deprecated Legacy Node Shims [DELETED — 3 files]:**
+  - Deleted `backend/bludai/nodes/supervisor.py`, `backend/bludai/nodes/worker.py`, and `backend/bludai/nodes/verifier.py` (preserving `backend/bludai/nodes/extractor.py`, which remains used by CLI `/save_skill`).
+- **`backend/bludai/core/graph.py` [MODIFIED]:**
+  - Removed all `bludai.nodes.{supervisor,worker,verifier}` imports and wired `lead_agent_node`, `subagent_worker_node`, and `citation_verifier_node` directly onto `AgentRuntime` + `AgentLoader` + `build_task_payload` inside `graph.py`.
+- **Migrated Backend Test Mocks Directly to `engine/runtime.py` & `core/graph.py` [MODIFIED — 4 files]:**
+  - `backend/tests/test_graph_cutover.py`: replaced `bludai.nodes.{supervisor,worker,verifier}.*` patches with unified `bludai.engine.runtime.get_llm_client` / `emit_semantic_event` patches and added assertions verifying `supervisor.py`, `worker.py`, and `verifier.py` are deleted.
+  - `backend/tests/test_phase1_foundation.py`: migrated `test_worker_does_not_double_truncate_read_file` to import `subagent_worker_node` from `bludai.core.graph` using an isolated `AgentLoader` bundle with `offload_raw_outputs_to_artifacts=False`.
+  - `backend/tests/test_phase2_orchestrator.py`: migrated all `subagent_worker_node`, `extract_fallback_tool_calls`, `get_llm_client`, `emit_semantic_event`, and `get_store` patches to `bludai.core.graph`, `bludai.engine.runtime`, and `bludai.core.memory`; tested disabled `Researcher` directly via `AgentLoader` and verified all 5 removed node files (`developer.py`, `executor.py`, `supervisor.py`, `worker.py`, `verifier.py`).
+  - `backend/tests/test_phase3_server.py`: migrated all `citation_verifier_node` and runtime mock patches to `bludai.core.graph`, `bludai.engine.runtime`, and `bludai.core.memory`; migrated `test_11` model-precedence check directly onto `bludai.engine.runtime.resolve_agent_model(AgentConfig, ...)`.
+- **Documentation & Knowledge Graph Sync [MODIFIED — 2 files + graph]:**
+  - `README.md`: documented the `agents/<id>/{config.json,prompt.md}` hybrid bundle architecture, dynamic `delegate_to_<id>` handoffs, fail-fast `/api/agents/validate` guardrails, nullable `temperature`/`reasoning_effort`, updated repository layout (`agents/`, `engine/`, `schemas/`, `agents_router.py`, `docs/agent-engine/`), and corrected `node --test tests/thinkingParser.test.mjs`.
+  - `docs/testing/TESTING_SCENARIOS.md`: updated Pre-Live Automated Suites (all 8 backend test modules + 9 Playwright E2E scenarios) and upgraded `TS-16` to cover hybrid bundle creation, nullable temperature, `/api/agents/validate` 422 guardrails, live `delegate_to_<id>` delegation with zero Python edits, `SUBAGENT_DEPENDENCY` delete guard, and non-destructive `Reset Built-ins`.
+  - Ran `graphify update .` from `d:\Bludai` (exit `0`) so `graphify-out/graph.json` matches the final post-cleanup modules.
+- **Live Integration Verification & Cleanup:**
+  - Verified live end-to-end execution across running 9Router (`localhost:20128`), FastAPI (`localhost:8000`), and Vite (`localhost:5173`): created `LiveEchoInspector` (`agents/live_echo_inspector/{config.json,prompt.md}`, `llm.temperature: null`) purely in the Web UI, wired it under `lead_orchestrator` via the UI, executed a live multi-agent chat turn where `LeadAgent` delegated via `delegate_to_live_echo_inspector` -> `read_file("README.md")` -> `Citation Verifier` with zero Python edits and zero page/console errors, and cleanly reset/deleted the temporary custom bundle, session, and background processes.
 
 ### Verification Snapshot
-- *(Brief pass/fail summary linking to [result_agent.md](result_agent.md#step-7--legacy-cleanup-live-integration-check--docgraph-sync).)*
+- **PASS** — Full backend suite: `75/75` passed (`12.085s`); eval `--dry-run`: `15` prompts validated; frontend: `oxlint` `0` warnings/errors, `vite build` `0` warnings, `thinkingParser.test.mjs` `9/9`, Playwright `e2e_phase4.mjs` `9/9`; live 9Router + FastAPI + Vite UI custom-agent delegation smoke test: **PASS** (`17.06s`, `19,746` tokens, `0` errors); `graphify update .`: exit `0`. See [result_agent.md](result_agent.md#step-7--legacy-cleanup-live-integration-check--docgraph-sync).

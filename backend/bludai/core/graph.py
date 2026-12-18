@@ -16,11 +16,9 @@ from bludai.core.memory import get_checkpointer, get_store
 from bludai.core.settings_manager import settings_manager
 from bludai.core.state import AgentState, SubagentReport
 from bludai.core.workspace_manager import workspace_manager
+from bludai.engine.context_manager import build_task_payload
 from bludai.engine.loader import AgentBundle, AgentLoader, get_agent_loader
-from bludai.engine.runtime import emit_stream, get_stream_writer_safe
-from bludai.nodes.supervisor import supervisor_node
-from bludai.nodes.verifier import citation_verifier_node
-from bludai.nodes.worker import subagent_worker_node
+from bludai.engine.runtime import AgentRuntime, emit_stream, get_stream_writer_safe
 from bludai.schemas.contracts import ExecutionPlan, PlanStepContract
 from bludai.tools.artifact_tools import active_thread_id_ctx
 from bludai.tools.handoff_factory import HANDOFF_TOOL_PREFIX, parse_handoff_tool_calls
@@ -600,6 +598,97 @@ def route_dispatch(state: AgentState) -> Union[List[Send], str]:
     return [Send("subagent_worker", task) for task in tasks]
 
 
+def lead_agent_node(
+    state: AgentState,
+    config: Optional[RunnableConfig] = None,
+    *,
+    loader: Optional[AgentLoader] = None,
+) -> Dict[str, Any]:
+    """Execute one config-driven Lead Orchestrator turn directly via `AgentRuntime`."""
+    runtime = AgentRuntime(loader=loader or get_agent_loader())
+    return runtime.run_supervisor_turn(state, config=config)
+
+
+def subagent_worker_node(
+    task_input: Dict[str, Any],
+    config: Optional[RunnableConfig] = None,
+    *,
+    loader: Optional[AgentLoader] = None,
+) -> Dict[str, Any]:
+    """Execute one isolated subagent (worker or sub-supervisor) directly via `AgentRuntime`."""
+    cfg_configurable = (config or {}).get("configurable", {}) if isinstance(config, dict) else {}
+    thread_id = str(task_input.get("thread_id") or cfg_configurable.get("thread_id") or "default")
+    subagent_id = str(task_input.get("subagent_id") or task_input.get("task_id") or f"sub_{uuid.uuid4().hex[:8]}")
+    target_ref = str(task_input.get("target_agent_id") or task_input.get("role") or "codebase_explorer").strip()
+    parent_id = str(task_input.get("parent_agent_id") or "lead_orchestrator").strip()
+    objective = str(task_input.get("objective") or "").strip() or "Complete assigned task."
+    boundaries = str(task_input.get("boundaries") or "").strip()
+    expected_output = str(
+        task_input.get("expected_output")
+        or task_input.get("output_format")
+        or "Concise structured summary with exact URLs or file:line citations"
+    ).strip()
+
+    settings = settings_manager.get_settings()
+    settings_cap = max(1, int(settings.get("default_subagent_budget", 8)))
+    try:
+        requested_budget = int(task_input.get("max_tool_calls") or settings_cap)
+    except (TypeError, ValueError):
+        requested_budget = settings_cap
+    budget = max(1, min(requested_budget, settings_cap))
+
+    delegation_depth = max(1, int(task_input.get("delegation_depth") or 1))
+    inherited_max_depth = task_input.get("inherited_max_depth")
+    if inherited_max_depth is not None:
+        inherited_max_depth = int(inherited_max_depth)
+
+    payload = build_task_payload(
+        task_id=subagent_id,
+        parent_agent_id=parent_id,
+        target_agent_id=target_ref,
+        objective=objective,
+        boundaries=boundaries,
+        expected_output=expected_output,
+        context_artifacts=list(task_input.get("context_artifacts") or []),
+        context_notes=str(task_input.get("context_notes") or ""),
+        max_tool_calls=budget,
+        delegation_depth=delegation_depth,
+    )
+
+    runtime = AgentRuntime(loader=loader or get_agent_loader())
+    outcome = runtime.execute_task(
+        payload,
+        config=config,
+        project_path=task_input.get("project_path"),
+        project_name=task_input.get("project_name"),
+        project_rules=str(task_input.get("project_rules") or ""),
+        thread_id=thread_id,
+        inherited_max_depth=inherited_max_depth,
+        override_temperature=task_input.get("temperature"),
+    )
+    return {
+        "subagent_reports": [outcome.task_result.to_subagent_report()],
+        "collected_sources": [s.model_dump() for s in outcome.task_result.sources],
+        "artifacts": list(outcome.task_result.artifacts),
+        "subagent_tokens": [dict(outcome.task_result.tokens)] + list(outcome.child_tokens),
+    }
+
+
+def citation_verifier_node(
+    state: AgentState,
+    config: Optional[RunnableConfig] = None,
+    *,
+    loader: Optional[AgentLoader] = None,
+) -> Dict[str, Any]:
+    """Execute the configured `citation_verifier` post-processor directly via `AgentRuntime`."""
+    runtime = AgentRuntime(loader=loader or get_agent_loader())
+    return runtime.run_post_processor(
+        state,
+        config=config,
+        agent_id="citation_verifier",
+    )
+
+
 def build_graph(
     checkpointer: Any = None,
     store: Any = None,
@@ -611,7 +700,7 @@ def build_graph(
       lead_agent -> (lead_tools | prepare_dispatch -> Send(subagent_worker)* -> collect_reports | citation_verifier -> END | END)
     Active agents, sub-supervisors, tools, and prompts are resolved live from `AgentLoader` (`agents/`).
     """
-    lead_fn = functools.partial(supervisor_node, loader=loader) if loader is not None else supervisor_node
+    lead_fn = functools.partial(lead_agent_node, loader=loader) if loader is not None else lead_agent_node
     tools_fn = functools.partial(lead_tools_node, loader=loader) if loader is not None else lead_tools_node
     dispatch_fn = functools.partial(prepare_dispatch_node, loader=loader) if loader is not None else prepare_dispatch_node
     worker_fn = functools.partial(subagent_worker_node, loader=loader) if loader is not None else subagent_worker_node

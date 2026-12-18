@@ -11,11 +11,15 @@ The repository includes automated checks covering offline logic and mocked brows
   - `backend/tests/test_phase1_foundation.py`
   - `backend/tests/test_phase2_orchestrator.py`
   - `backend/tests/test_phase3_server.py`
+  - `backend/tests/test_engine_schemas.py`
+  - `backend/tests/test_engine_loader.py`
+  - `backend/tests/test_agent_runtime.py`
+  - `backend/tests/test_graph_cutover.py`
   - Run from `backend/`: `python -m unittest discover -s tests -v`
 - **Frontend Unit & Mocked Playwright E2E (`web-ui/tests/`):**
   - `web-ui/tests/thinkingParser.test.mjs` — trace parsing, code-block `<think>` preservation, and tool label formatting
-  - `web-ui/tests/e2e_phase4.mjs` — 6 Playwright scenarios against Vite preview (`127.0.0.1:4173`) and a mock HTTP/SSE backend (`8000`)
-  - Run from `web-ui/`: `npm run lint`, `npm run build`, `node tests/thinkingParser.test.mjs`, `node tests/e2e_phase4.mjs`
+  - `web-ui/tests/e2e_phase4.mjs` — 9 Playwright scenarios against Vite preview (`127.0.0.1:4173`) and a mock HTTP/SSE backend (`8000`), including hybrid agent CRUD, `/api/agents/validate` 422 guardrails, hierarchical topology, nullable temperature controls, and unified Settings role assignments
+  - Run from `web-ui/`: `npm run lint`, `npm run build`, `node --test tests/thinkingParser.test.mjs`, `node tests/e2e_phase4.mjs`
 - **Live 15-Prompt Research & Engineering Benchmark (`backend/evals/`):**
   - `backend/evals/run_research_evals.py` — evaluates 5 categories (`direct_fast_path`, `single_lookup`, `parallel_web_research`, `codebase_audit`, `coder_edit_verify`) with `--dry-run`, `--category`, and `--limit`.
   - *(Note: old v1 simulation scripts live under `backend/evals/legacy/` and do not test the v2 engine.)*
@@ -220,14 +224,18 @@ The repository includes automated checks covering offline logic and mocked brows
   - `/reset` resets conversation state and clears thread approvals.
 - **Failure Indicators:** Interrupt loop errors on `Command(resume=...)` or stale approvals surviving `/reset`.
 
-### TS-16: Dynamic Specialist Roster Editing & Reset
-- **Preconditions:** Web UI connected to backend.
+### TS-16: Hybrid `agents/<id>/{config.json,prompt.md}` Creation, Guardrails, Delegation & Non-Destructive Reset
+- **Preconditions:** Web UI (`http://localhost:5173`), FastAPI (`http://localhost:8000`), and 9Router (`http://localhost:20128`) running.
 - **Action:**
-  1. Click `Edit Roster` -> `New Specialist`.
-  2. Verify v2 tools (`grep_search`, `list_dir`, `read_file`, etc.) are available, create a specialist, reload page, and test reset (`POST /api/agents/reset`).
+  1. Open `Edit Roster` -> verify the hierarchical Fleet Graph renders `LeadAgent` (`supervisor`) delegating to built-in workers (`Researcher`, `CodebaseExplorer`, `Coder`, `CodeReviewer`) and feeding `Verifier` (`post-processor`).
+  2. Click `New Specialist` -> verify `Use model default (null)` temperature toggle is checked by default, switch mode to `supervisor`, confirm `execution` tools (`create_file`, `replace_content`, `run_terminal_command`) are locked until `allow_direct_execution` is enabled, insert `{{workspace_name}}` via placeholder chip, test an invalid placeholder `{{unknown_var}}`, and click `Validate` to verify HTTP `422 INVALID_PLACEHOLDER` renders inline.
+  3. Create a custom worker bundle (e.g., `echo_specialist` with `read_file` and `llm.temperature: null`), inspect its `Raw Files` (`GET /api/agents/echo_specialist/files`), and wire `echo_specialist` into `lead_orchestrator`'s `allowed_subagents`.
+  4. Send a chat prompt asking `LeadAgent` to delegate a focused file read to `echo_specialist` — verify delegation executes live via `delegate_to_echo_specialist` with zero Python edits.
+  5. Test cycle detection (`A -> B -> A` triggers HTTP `422 DELEGATION_CYCLE`), delete dependency guard (`DELETE /api/agents/echo_specialist` blocked with `422 SUBAGENT_DEPENDENCY` while linked to `lead_orchestrator`), non-destructive `Reset Built-ins` (`POST /api/agents/reset` restores `lead_orchestrator` while preserving custom `echo_specialist`), and clean deletion once unlinked.
 - **Expected Result:**
-  - Custom specialists persist via `/api/agents`, appear in fleet summaries, and resetting restores default v2 roles (`Researcher`, `CodebaseExplorer`, `Coder`, `CodeReviewer`).
-- **Failure Indicators:** Legacy removed tool names injected or roster changes ignored by the orchestrator.
+  - Custom bundle writes atomically to `agents/<id>/{config.json,prompt.md}` with `llm.temperature: null`, appears immediately in the hierarchical graph and `Settings -> Unified Agent Model Assignments`, and executes via dynamic `delegate_to_<id>` handoff without restarting or modifying Python code.
+  - Built-in bundles (`lead_orchestrator`, `researcher`, `codebase_explorer`, `coder`, `code_reviewer`, `citation_verifier`) remain protected from deletion, and `Reset Built-ins` never destroys custom bundles.
+- **Failure Indicators:** Stale hardcoded role defaults override `agents/<id>/`, circular delegation saves to disk, forced non-null temperature breaks 9Router reasoning models, or `Reset Built-ins` wipes custom agents.
 
 ---
 

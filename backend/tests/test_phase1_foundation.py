@@ -226,7 +226,8 @@ class TestFileTools(unittest.TestCase):
     def test_worker_does_not_double_truncate_read_file(self):
         """P0 #3: subagent_worker_node must preserve full read_file output without destroying middle lines."""
         from langchain_core.messages import AIMessage, ToolMessage
-        from bludai.nodes.worker import subagent_worker_node
+        from bludai.core.graph import subagent_worker_node
+        from bludai.engine.loader import AgentLoader
         from bludai.tools.file_tools import read_file
 
         # Create a 160-line file whose read_file output is ~12,050 chars (over 12,000 with header/footer)
@@ -262,11 +263,26 @@ class TestFileTools(unittest.TestCase):
             def invoke(self, messages):
                 return AIMessage(content="Wrap-up.")
 
-        fake_agent = {"name": "Coder", "tools": ["read_file"], "temperature": 0.1, "model": "test-model"}
+        iso_agents_dir = self.tmp / "_agents_trunc"
+        iso_agents_dir.mkdir(parents=True, exist_ok=True)
+        test_loader = AgentLoader(agents_dir=iso_agents_dir, auto_load=False)
+        test_loader.save_agent_bundle(
+            {
+                "id": "coder",
+                "name": "Coder",
+                "title": "Coder",
+                "description": "Reads files cleanly.",
+                "execution_mode": "worker",
+                "llm": {"model": "test-model", "temperature": 0.1},
+                "capabilities": {"allowed_tools": ["read_file"], "allowed_subagents": []},
+                "context_policy": {"offload_raw_outputs_to_artifacts": False},
+            },
+            "You are Coder. Read requested files.",
+        )
+
         with (
-            mock.patch("bludai.nodes.worker.agent_manager.resolve_agent", return_value=fake_agent),
-            mock.patch("bludai.nodes.worker.get_llm_client", return_value=FakeLLM()),
-            mock.patch("bludai.nodes.worker.emit_semantic_event"),
+            mock.patch("bludai.engine.runtime.get_llm_client", return_value=FakeLLM()),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
         ):
             subagent_worker_node(
                 {
@@ -278,6 +294,7 @@ class TestFileTools(unittest.TestCase):
                     "thread_id": "t_trunc",
                 },
                 config={"configurable": {"thread_id": "t_trunc"}},
+                loader=test_loader,
             )
             self.assertEqual(len(captured_tool_outputs), 1)
             self.assertEqual(captured_tool_outputs[0], direct_output)

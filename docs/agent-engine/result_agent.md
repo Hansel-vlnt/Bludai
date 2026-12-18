@@ -170,15 +170,23 @@ Tracks real verification runs, edge-case findings, and fix recommendations for e
 
 ## Step 7 — Legacy Cleanup, Live Integration Check & Doc/Graph Sync
 
-- **Status:** Pending
+- **Status:** PASS (`2026-12-18`)
 
 ### Commands & Observed Results
 | Check | Command | Exit Code | Result |
 | :--- | :--- | :--- | :--- |
-| Full backend suite | `python -m unittest discover -s tests -v` | - | - |
-| Frontend full suite | `npm run lint && npm run build && node --test tests/thinkingParser.test.mjs && node tests/e2e_phase4.mjs` | - | - |
-| Live 9Router + UI custom-agent E2E | *(pending)* | - | - |
-| Graphify update | `graphify update .` | - | - |
+| Residual legacy import scan | `Get-ChildItem -Path backend -Recurse -Include *.py \| Select-String -Pattern "bludai\.nodes\.(supervisor\|worker\|verifier)\|from \.\.nodes\.(supervisor\|worker\|verifier)"` | `0` | **PASS** — `0` residual references; `backend/bludai/nodes/` retains only `extractor.py` |
+| Full backend suite | `Set-Location d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v` | `0` | **PASS** — `Ran 75 tests in 12.085s — OK` (`0` failures, `0` errors across all 8 test modules) |
+| Eval harness dry-run | `Set-Location d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe evals\run_research_evals.py --dry-run` | `0` | **PASS** — `15` prompts validated across `5` categories (`3` each) |
+| Frontend full suite | `Set-Location d:\Bludai\web-ui; npm run lint; npm run build; node --test tests/thinkingParser.test.mjs; node tests/e2e_phase4.mjs` | `0` | **PASS** — `oxlint`: `0` warnings / `0` errors (`122ms`); `vite build`: `0` warnings (`788ms`, `3720` modules); `thinkingParser.test.mjs`: `9/9` (`72.6ms`); `e2e_phase4.mjs`: `9/9` Playwright E2E scenarios passed with `0` page/console errors |
+| Graphify update | `Set-Location d:\Bludai; graphify update .` | `0` | **PASS** — AST knowledge graph synchronized after deleting `nodes/{supervisor,worker,verifier}.py` |
+| Live 9Router + FastAPI + Vite UI custom-agent E2E | `Set-Location d:\Bludai\web-ui; node ".../scratch/live_step7_smoke.mjs"` (starts live `9router --no-browser --skip-update --port 20128`, `uvicorn bludai.api.server:app --port 8000`, `vite --port 5173`, drives Chromium at `http://localhost:5173/`) | `0` | **PASS** — 9Router loaded `76` raw models (`72` chat models exposed, `active_model=ag/gemini-4-hydrogen-high`); UI badge displayed `"72 Models"`; created `LiveEchoInspector` (`agents/live_echo_inspector/{config.json,prompt.md}`, `temperature: null`) purely in UI; wired under `lead_orchestrator`; live chat turn delegated to `sub_1_live_echo_inspector_6bba59` via `delegate_to_live_echo_inspector`, invoked `read_file` on `README.md:L1-L5`, returned `# Bludai AI Ecosystem` + `LIVE_CUSTOM_AGENT_OK` with Citation Verifier footer (`17.06s`, `19,746` total tokens, `0` page/console errors); restored built-ins, deleted temp bundle & session, and stopped all processes cleanly |
+| `.gitignore` & status audit | `Set-Location d:\Bludai; git status --short; git check-ignore -v backend/.env backend/.bludai_settings.json backend/.bludai_roles.json backend/.bludai_agents.json backend/.bludai_agents_migrated.json backend/eval_results.json web-ui/dist graphify-out` | `0` | **PASS** — Only intended Step 7 cleanup/doc files modified (`README.md`, `docs/testing/TESTING_SCENARIOS.md`, `backend/bludai/core/graph.py`, deleted `nodes/{supervisor,worker,verifier}.py`, 4 test files, and `docs/agent-engine/`); `agents/` clean (`6` built-in bundles); all secrets/runtime configs/build outputs/graphify-out excluded |
 
 ### Final Audit & Fix Recommendations
-- *(To be recorded.)*
+- **Real issues caught & fixed during Step 7:**
+  1. **Store patch target after removing `nodes/supervisor.py`:** `AgentRuntime._gather_lead_context()` imports `get_store` lazily from `bludai.core.memory` rather than binding a top-level attribute on `bludai.engine.runtime`. Updated `test_phase2_orchestrator.test_06` and `test_phase3_server.test_06` to patch `bludai.core.memory.get_store` alongside `bludai.core.graph.get_store` (`75/75` passed).
+- **Low-priority follow-up observations (P2 / non-blocking):**
+  1. **Windows CRLF normalization on `POST /api/agents/reset`:** When `reset_builtin_agents()` falls back to `git show HEAD:agents/<id>/<file>`, Git emits LF bytes, which can show CRLF-only `M` diffs in `git status` on Windows checkouts with `core.autocrlf=true` (zero semantic diff). Adding a `.gitattributes` rule (`agents/** text eol=lf`) or preserving OS newline style in `loader.py` would prevent noisy line-ending diffs on Windows after invoking Reset Built-ins.
+  2. **Legacy local runtime file (`backend/.bludai_agents.json`):** Remains safely gitignored on disk; users who want to import legacy custom v1 agents (`sitearchitect`, `stylistengineer`, `scriptmaster`) into `agents/` can run `bludai.engine.migrator.migrate_legacy_configs()` explicitly.
+- **Migration Complete:** All 7 steps of [plan_agent.md](plan_agent.md) verified PASS with zero P0/P1 failures.
