@@ -237,9 +237,9 @@ class ModelsManager:
 
     def get_available_models(self, force_refresh: bool = False) -> List[str]:
         """Query 9Router / configured proxy for available chat-capable models with caching."""
-        from bludai.core.settings_manager import settings_manager
+        from bludai.core.settings_manager import normalize_local_url, settings_manager
 
-        base_url = settings_manager.get_base_url().rstrip("/")
+        base_url = normalize_local_url(settings_manager.get_base_url().rstrip("/"))
         if self._cached_base_url and self._cached_base_url != base_url:
             self.invalidate_cache()
         self._cached_base_url = base_url
@@ -266,7 +266,7 @@ class ModelsManager:
             if api_key:
                 req.add_header("Authorization", f"Bearer {api_key}")
 
-            with urllib.request.urlopen(req, timeout=3.5) as response:
+            with urllib.request.urlopen(req, timeout=5.0) as response:
                 if response.status == 200:
                     data = json.loads(response.read().decode("utf-8"))
                     raw_items: List[Any] = []

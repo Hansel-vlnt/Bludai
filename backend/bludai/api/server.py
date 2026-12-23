@@ -4,6 +4,7 @@ import re
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -137,6 +138,19 @@ class TestConnectionRequest(BaseModel):
     api_key: Optional[str] = None
 
 
+def _clean_model_id(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("model must be a non-empty string")
+    clean = value.strip()
+    if not clean:
+        raise ValueError("model must not be empty")
+    if len(clean) > 200:
+        raise ValueError("model must be at most 200 characters")
+    if any(ch in clean for ch in ("\r", "\n", "\x00")):
+        raise ValueError("model contains invalid characters")
+    return clean
+
+
 class ModelTestRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -145,14 +159,31 @@ class ModelTestRequest(BaseModel):
     @field_validator("model", mode="before")
     @classmethod
     def _validate_model(cls, value: Any) -> str:
-        if not isinstance(value, str):
-            raise ValueError("model must be a non-empty string")
-        clean = value.strip()
-        if not clean:
-            raise ValueError("model must not be empty")
-        if any(ch in clean for ch in ("\r", "\n", "\x00")):
-            raise ValueError("model contains invalid characters")
-        return clean
+        return _clean_model_id(value)
+
+
+class ModelBatchTestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    models: List[str] = Field(..., min_length=1, max_length=10)
+
+    @field_validator("models", mode="before")
+    @classmethod
+    def _validate_models(cls, value: Any) -> List[str]:
+        if not isinstance(value, list) or not value:
+            raise ValueError("models must be a non-empty list")
+        cleaned: List[str] = []
+        seen = set()
+        for item in value:
+            mid = _clean_model_id(item)
+            if mid not in seen:
+                seen.add(mid)
+                cleaned.append(mid)
+        if not cleaned:
+            raise ValueError("models must contain at least one valid model id")
+        if len(cleaned) > 10:
+            raise ValueError("models supports at most 10 models per batch")
+        return cleaned
 
 
 class SessionUpdateRequest(BaseModel):
@@ -1155,11 +1186,9 @@ def get_models(refresh: bool = False):
     }
 
 
-@app.post("/api/models/test")
-def test_model_endpoint(req: ModelTestRequest):
-    """Probe live inference for a single model against the configured 9Router endpoint."""
+def _probe_single_model(model: str) -> Dict[str, Any]:
     start_time = time.time()
-    raw = settings_manager.test_model_inference(model=req.model)
+    raw = settings_manager.test_model_inference(model=model)
     elapsed_ms = int((time.time() - start_time) * 1000)
 
     raw_status = str(raw.get("status", "")).lower()
@@ -1186,11 +1215,32 @@ def test_model_endpoint(req: ModelTestRequest):
     message = sanitize_error_message(raw.get("message") or fallback_msg, known_secrets) or fallback_msg
 
     return {
-        "model": req.model,
+        "model": model,
         "status": status,
         "latency_ms": latency_ms,
         "http_status": http_status,
         "message": message,
+    }
+
+
+@app.post("/api/models/test")
+def test_model_endpoint(req: ModelTestRequest):
+    """Probe live inference for a single model against the configured 9Router endpoint."""
+    return _probe_single_model(req.model)
+
+
+@app.post("/api/models/test-batch")
+def test_models_batch_endpoint(req: ModelBatchTestRequest):
+    """Probe up to 10 models with bounded concurrency (max 3 workers) against the configured 9Router endpoint."""
+    workers = max(1, min(3, len(req.models)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(_probe_single_model, req.models))
+    ok_count = sum(1 for r in results if r["status"] == "ok")
+    return {
+        "results": results,
+        "total": len(results),
+        "ok_count": ok_count,
+        "error_count": len(results) - ok_count,
     }
 
 

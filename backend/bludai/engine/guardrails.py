@@ -116,6 +116,7 @@ def validate_agent_config(
     prompt_md: str,
     *,
     all_agent_ids: Optional[Set[str]] = None,
+    all_agent_modes: Optional[Mapping[str, str]] = None,
     allowed_placeholders: FrozenSet[str] = ALLOWED_PROMPT_PLACEHOLDERS,
 ) -> List[ValidationIssue]:
     """Validate a single agent's tool registry membership, privilege rules, subagent refs, and prompt."""
@@ -162,7 +163,7 @@ def validate_agent_config(
             )
         )
 
-    # 3. Subagent existence checks against workspace set
+    # 3. Subagent existence & target-mode checks against workspace set
     if all_agent_ids is not None:
         for sub_id in config.capabilities.allowed_subagents:
             if sub_id not in all_agent_ids:
@@ -172,6 +173,18 @@ def validate_agent_config(
                         field="capabilities.allowed_subagents",
                         agent_id=config.id,
                         message=f"Referenced subagent '{sub_id}' does not exist in the agent registry.",
+                    )
+                )
+            elif all_agent_modes and all_agent_modes.get(sub_id) == "post_processor":
+                issues.append(
+                    ValidationIssue(
+                        code="INVALID_SUBAGENT_TARGET",
+                        field="capabilities.allowed_subagents",
+                        agent_id=config.id,
+                        message=(
+                            f"Cannot delegate to post-processor agent '{sub_id}'; "
+                            "post-processors run automatically after the lead turn."
+                        ),
                     )
                 )
 
@@ -246,6 +259,7 @@ def validate_workspace_agents(
     """Validate every agent bundle and verify the global delegation graph is an acyclic DAG."""
     issues: List[ValidationIssue] = []
     all_ids = set(bundles.keys())
+    all_modes = {aid: cfg.execution_mode for aid, (cfg, _) in bundles.items()}
 
     for aid in sorted(all_ids):
         cfg, prompt_md = bundles[aid]
@@ -263,6 +277,7 @@ def validate_workspace_agents(
                 cfg,
                 prompt_md,
                 all_agent_ids=all_ids,
+                all_agent_modes=all_modes,
                 allowed_placeholders=allowed_placeholders,
             )
         )

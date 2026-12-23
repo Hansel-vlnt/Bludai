@@ -243,10 +243,19 @@ class AgentLoader:
             return dict(self._bundles)
 
     def list_bundles(self, *, enabled_only: bool = False) -> List[AgentBundle]:
+        mode_rank = {"supervisor": 0, "worker": 1, "post_processor": 2}
         with self._lock:
             items = list(self._bundles.values())
             if enabled_only:
                 items = [b for b in items if b.config.enabled]
+            items.sort(
+                key=lambda b: (
+                    mode_rank.get(b.config.execution_mode, 1),
+                    0 if b.config.id == "lead_orchestrator" else 1,
+                    b.config.name.lower(),
+                    b.config.id,
+                )
+            )
             return items
 
     def list_configs(self, *, enabled_only: bool = False) -> List[AgentConfig]:

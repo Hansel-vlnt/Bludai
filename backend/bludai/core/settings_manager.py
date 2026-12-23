@@ -4,6 +4,7 @@ import re
 import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Dict, Any, Optional
 
@@ -76,6 +77,28 @@ def sanitize_error_message(message: Any, secrets: Optional[list] = None, max_len
     if len(text) > max_len:
         text = text[: max_len - 3].rstrip() + "..."
     return text
+
+
+def normalize_local_url(url: str) -> str:
+    """Rewrite http(s)://localhost to 127.0.0.1 to avoid Windows IPv6 ::1 loopback stalls."""
+    raw = str(url or "").strip()
+    if not raw:
+        return raw
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.hostname and parsed.hostname.lower() == "localhost":
+            auth = ""
+            if parsed.username is not None:
+                auth = parsed.username
+                if parsed.password is not None:
+                    auth += f":{parsed.password}"
+                auth += "@"
+            port = f":{parsed.port}" if parsed.port is not None else ""
+            netloc = f"{auth}127.0.0.1{port}"
+            return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+    except ValueError:
+        pass
+    return raw
 
 
 def _extract_http_error_detail(raw_body: str) -> str:
@@ -259,7 +282,7 @@ class SettingsManager:
         return self.settings.get("system_instructions", "").strip()
 
     def test_connection(self, base_url: Optional[str] = None, api_key: Optional[str] = None) -> Dict[str, Any]:
-        target_url = (base_url or self.get_base_url()).rstrip("/") + "/models"
+        target_url = normalize_local_url((base_url or self.get_base_url()).rstrip("/")) + "/models"
         key = api_key if api_key is not None else self.get_api_key()
 
         req = urllib.request.Request(target_url, method="GET")
@@ -311,7 +334,7 @@ class SettingsManager:
     ) -> Dict[str, Any]:
         """Tests live model inference with a minimal chat completion ping."""
         clean_model = str(model or "").strip()
-        target_url = (base_url or self.get_base_url()).rstrip("/") + "/chat/completions"
+        target_url = normalize_local_url((base_url or self.get_base_url()).rstrip("/")) + "/chat/completions"
         key = api_key if api_key is not None else self.get_api_key()
         known_secrets = [key, self.get_api_key(), self.get_tavily_api_key(), self.get_brave_api_key()]
 

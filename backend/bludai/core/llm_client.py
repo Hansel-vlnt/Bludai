@@ -12,7 +12,7 @@ load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file_
 
 console = Console()
 
-from bludai.core.settings_manager import settings_manager
+from bludai.core.settings_manager import normalize_local_url, settings_manager
 from bludai.core.models_manager import models_manager
 
 DEFAULT_9ROUTER_URL = "http://localhost:20128/v1"
@@ -24,7 +24,7 @@ DEFAULT_LLM_MAX_RETRIES = int(os.environ.get("BLUDAI_LLM_MAX_RETRIES", "1"))
 def check_9router_status(url: str = None) -> bool:
     """Checks if the 9Router proxy is up and responding, using dynamic settings and auth if available."""
     try:
-        base_url = (url or settings_manager.get_base_url()).rstrip("/")
+        base_url = normalize_local_url((url or settings_manager.get_base_url()).rstrip("/"))
         models_url = f"{base_url}/models"
         api_key = settings_manager.get_api_key()
 
@@ -39,7 +39,7 @@ def check_9router_status(url: str = None) -> bool:
         if api_key:
             req.add_header("Authorization", f"Bearer {api_key}")
 
-        with urllib.request.urlopen(req, timeout=2.5) as response:
+        with urllib.request.urlopen(req, timeout=3.5) as response:
             if response.status == 200:
                 return True
     except Exception:
@@ -69,7 +69,7 @@ def get_llm_client(
         model_name = models_manager.get_best_default_model()
 
     api_key = settings_manager.get_api_key() or "dummy-9router-token"
-    base_url = settings_manager.get_base_url()
+    base_url = normalize_local_url(settings_manager.get_base_url())
     max_tokens = settings_manager.get_settings().get("max_tokens", 4096)
 
     kwargs: dict[str, Any] = {

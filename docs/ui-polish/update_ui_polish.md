@@ -42,9 +42,9 @@ Chronological log of all changes made during [plan_ui_polish.md](plan_ui_polish.
 
 ## Step 2 — Live Model Ping / Connection Test
 
-- **Date:** 2026-12-23 (`[BE]`)
-- **Status:** `[BE]` Complete, Verified & Pushed | `[FE]` Pending
-- **Commit:** `[BE]` `blud` | `[FE]` *(pending)*
+- **Date:** 2026-12-23 (`[BE]`, `[BE-2]`)
+- **Status:** `[BE]` Complete, Verified & Pushed (`6b5333b`) | `[BE-2]` Complete, Verified & Pushed | `[FE]` Pending
+- **Commit:** `[BE]` `blud` | `[BE-2]` `Be update` | `[FE]` *(pending)*
 
 ### Changes Applied
 - **`[BE]` `backend/bludai/core/settings_manager.py` [MODIFIED]:**
@@ -58,12 +58,22 @@ Chronological log of all changes made during [plan_ui_polish.md](plan_ui_polish.
   - Fixed `GET /api/models` tag classification heuristic so explicit `-medium` / `_medium` / `/medium` / `medium` models (including `ag/gemini-4-hydrogen-medium`, `ag/gemini-3.8-flash-medium`, `ag/claude-sonnet-5-5-medium`) are labeled `"Medium"` instead of `"Fast"` (`"High"` / `"Medium"` / `"Fast"`).
 - **`[BE]` `backend/tests/test_phase3_server.py` [MODIFIED]:**
   - Added `test_15_models_test_endpoint_contract_security_and_medium_tags` covering `POST /api/models/test` (`ok` probe payload/timeout/contract, HTTP `404`, HTTP `503`, `TimeoutError`, HTTP `422` missing/empty/whitespace/control-char model, HTTP `422` SSRF `base_url` & `api_key` rejection with zero outbound calls, HTTP `401` secret/header redaction) and `GET /api/models` `"High"` / `"Medium"` / `"Fast"` tag classification.
-- **`[BE]` Knowledge Graph & `.gitignore` Audit:**
-  - Ran `graphify update .` (exit `0`).
-  - Audited `git status --short` and `git check-ignore -v` confirming `backend/.env`, `backend/.bludai_settings.json`, `backend/.bludai_roles.json`, `backend/.bludai_agents.json`, and `graphify-out/graph.json` remain ignored, with zero changes in `web-ui/`.
+- **`[BE-2]` Root-Cause Windows `localhost` IPv6 Stall Fix (`settings_manager.py`, `models_manager.py`, `llm_client.py`) [MODIFIED]:**
+  - Measured `socket.getaddrinfo('localhost', 20128)` returning IPv6 `::1` first (`3520ms` > `3.5s` timeout vs `994ms` on `127.0.0.1`), which caused cold `GET /api/models` to transiently return `0` models and added ~`2.2–2.5s` latency to every local router call.
+  - Added shared stdlib `normalize_local_url()` in `backend/bludai/core/settings_manager.py` rewriting outbound `http(s)://localhost[:port]` to `127.0.0.1` without mutating stored settings or non-localhost URLs, and applied it across `settings_manager.test_connection()`, `settings_manager.test_model_inference()`, `models_manager.get_available_models()` (timeout `3.5s -> 5.0s`), `llm_client.check_9router_status()` (`2.5s -> 3.5s`), and `llm_client.get_llm_client()`.
+- **`[BE-2]` Bounded Parallel Batch Ping (`backend/bludai/api/server.py`) [MODIFIED]:**
+  - Extracted shared `_clean_model_id()` and `_probe_single_model()` helpers and added `ModelBatchTestRequest(BaseModel)` (`extra="forbid"`, `1..10` deduplicated model IDs) + `POST /api/models/test-batch` using stdlib `ThreadPoolExecutor(max_workers=min(3, len(models)))`.
+  - Contract: Request `{ "models": ["<id1>", ...] }` -> Response `{ "results": [ { "model", "status", "latency_ms", "http_status", "message" }, ... ], "total": <int>, "ok_count": <int>, "error_count": <int> }` preserving input order.
+- **`[BE-2]` Backend Guardrail & Canonical Fleet Ordering (`guardrails.py`, `loader.py`) [MODIFIED]:**
+  - Added `INVALID_SUBAGENT_TARGET` validation in `backend/bludai/engine/guardrails.py` (`validate_agent_config()` / `validate_workspace_agents()`) rejecting `post_processor` agents (e.g., `citation_verifier`) inside `capabilities.allowed_subagents` with HTTP `422` (matching Step 3 editor filtering at the trust boundary).
+  - Updated `AgentLoader.list_bundles()` in `backend/bludai/engine/loader.py` to sort deterministically by role tier (`supervisor` with `lead_orchestrator` first -> `worker`s alphabetically -> `post_processor` last), fixing `GET /api/agents` ordering (`LeadAgent` -> `CodebaseExplorer` -> `Coder` -> `CodeReviewer` -> `Researcher` -> `Verifier`) across Sidebar, Roster, and CLI.
+- **`[BE-2]` Tests, Knowledge Graph & `.gitignore` Audit (`backend/tests/test_phase3_server.py`) [MODIFIED]:**
+  - Added `test_16_be_hardening_local_url_batch_ping_guardrail_and_fleet_order` covering `normalize_local_url()`, `POST /api/models/test-batch` (validation/dedup/order/SSRF `422`/mixed results), canonical `GET /api/agents` ordering, and `INVALID_SUBAGENT_TARGET` `422` rejection.
+  - Ran `graphify update .` (exit `0`) and audited `git status --short` + `git check-ignore -v` (zero `web-ui/` edits, zero secrets/runtime files exposed).
 
 ### Verification Snapshot
-- **`[BE]` PASS** — Backend suite: `76/76` passed (`11.625s`, exit `0`); Live `http://127.0.0.1:8000` (9Router `:20128`) smoke check: `GET /api/models?refresh=true` returned `72` models (`20 High`, `10 Medium`, `42 Fast`), `POST /api/models/test` returned `status: "ok"` (`4355ms`, `http_status: 200`) on `ag/gemini-4-hydrogen`, `status: "error"` (`http_status: 503`) on `ag/nonexistent-model-xyz` (`2754ms`) & `ag/gemini-3.8-flash` (`2321ms`), and HTTP `422` on empty `model` and SSRF `base_url`; `graphify update .`: exit `0`. See [result_ui_polish.md](result_ui_polish.md#step-2--live-model-ping--connection-test).
+- **`[BE]` PASS (`6b5333b`)** — Backend suite: `76/76` passed (`11.625s`, exit `0`); live `POST /api/models/test` and `GET /api/models?refresh=true` verified.
+- **`[BE-2]` PASS** — Backend suite: `77/77` passed (`7.944s`, exit `0`); live cold `GET /api/models` (no `?refresh=true`) returned `HTTP 200` in `1070ms` with `72` models (`20 High`, `10 Medium`, `42 Fast`); live `POST /api/models/test-batch` (`["ag/gemini-4-hydrogen", "ag/gemini-3.8-flash"]`) completed in `1691ms` (`ok_count=1` `1522ms`, `error_count=1` `563ms` `http_status=503`); live `GET /api/agents` returned canonical supervisor -> workers -> post_processor order; live `POST /api/agents/validate` rejected `citation_verifier` subagent target with `HTTP 422` (`INVALID_SUBAGENT_TARGET`); `graphify update .`: exit `0`. See [result_ui_polish.md](result_ui_polish.md#step-2--live-model-ping--connection-test).
 - **`[FE]`** *(Pending UI Agent.)*
 
 ---

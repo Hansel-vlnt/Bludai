@@ -1512,6 +1512,126 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
             },
         )
 
+    def test_16_be_hardening_local_url_batch_ping_guardrail_and_fleet_order(self):
+        """BE Hardening: normalize_local_url, POST /api/models/test-batch, post_processor target guard, canonical fleet order."""
+        from bludai.api import agents_router as ar_mod
+        from bludai.api import server as srv
+        from bludai.core import models_manager as mm_mod
+        from bludai.core import settings_manager as sm_mod
+        from bludai.engine.loader import DEFAULT_AGENTS_DIR, AgentLoader
+
+        # 1. normalize_local_url rewrites localhost -> 127.0.0.1 without altering remote URLs or stored settings
+        self.assertEqual(sm_mod.normalize_local_url("http://localhost:20128/v1"), "http://127.0.0.1:20128/v1")
+        self.assertEqual(
+            sm_mod.normalize_local_url("https://LOCALHOST:8443/api?x=1"),
+            "https://127.0.0.1:8443/api?x=1",
+        )
+        self.assertEqual(sm_mod.normalize_local_url("http://127.0.0.1:20128/v1"), "http://127.0.0.1:20128/v1")
+        self.assertEqual(sm_mod.normalize_local_url("https://api.openai.com/v1"), "https://api.openai.com/v1")
+
+        seen_urls = []
+
+        class _FakeModelsResp:
+            status = 200
+
+            def read(self):
+                return json.dumps({"data": [{"id": "ag/gemini-4-hydrogen"}]}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _capture_urlopen(req, timeout=None):
+            seen_urls.append(req.full_url)
+            return _FakeModelsResp()
+
+        fake_env = self.tmp / ".env.localurl"
+        fake_json = self.tmp / ".bludai_settings.localurl.json"
+        fake_env.write_text('NINE_ROUTER_API_KEY="sk-local-test-1234"\n', encoding="utf-8")
+        fake_json.write_text(json.dumps({"nine_router_base_url": "http://localhost:20128/v1"}), encoding="utf-8")
+        with (
+            mock.patch.object(sm_mod, "ENV_FILE", str(fake_env)),
+            mock.patch.object(sm_mod, "SETTINGS_FILE", str(fake_json)),
+            mock.patch.dict("os.environ", {}, clear=False),
+        ):
+            iso_sm = sm_mod.SettingsManager()
+            self.assertEqual(iso_sm.get_settings()["nine_router_base_url"], "http://localhost:20128/v1")
+            with (
+                mock.patch.object(sm_mod, "settings_manager", iso_sm),
+                mock.patch("urllib.request.urlopen", side_effect=_capture_urlopen),
+            ):
+                mm = mm_mod.ModelsManager()
+                models = mm.get_available_models(force_refresh=True)
+                self.assertEqual(models, ["ag/gemini-4-hydrogen"])
+                self.assertEqual(seen_urls[-1], "http://127.0.0.1:20128/v1/models")
+
+        # 2. POST /api/models/test-batch: validation, deduplication, order preservation, mixed results, SSRF 422
+        with mock.patch.object(srv.settings_manager, "test_model_inference") as mock_probe:
+            for bad_payload in (
+                {},
+                {"models": []},
+                {"models": [""]},
+                {"models": [f"m/{i}" for i in range(11)]},
+                {"models": ["ag/gemini-4-hydrogen"], "base_url": "http://169.254.169.254/latest/meta-data"},
+            ):
+                r_bad = self.client.post("/api/models/test-batch", json=bad_payload)
+                self.assertEqual(r_bad.status_code, 422, f"Expected 422 for {bad_payload}, got {r_bad.status_code}")
+            mock_probe.assert_not_called()
+
+        def _fake_probe(model: str):
+            if model == "ag/broken":
+                return {"model": model, "status": "error", "latency_ms": 40, "http_status": 503, "message": "HTTP 503: down"}
+            return {"model": model, "status": "ok", "latency_ms": 120, "http_status": 200, "message": "OK (120ms): pong"}
+
+        with mock.patch.object(srv.settings_manager, "test_model_inference", side_effect=_fake_probe):
+            r_batch = self.client.post(
+                "/api/models/test-batch",
+                json={"models": ["ag/gemini-4-hydrogen", "ag/broken", "ag/gemini-4-hydrogen"]},
+            )
+        self.assertEqual(r_batch.status_code, 200)
+        bdata = r_batch.json()
+        self.assertEqual(bdata["total"], 2)
+        self.assertEqual(bdata["ok_count"], 1)
+        self.assertEqual(bdata["error_count"], 1)
+        self.assertEqual([r["model"] for r in bdata["results"]], ["ag/gemini-4-hydrogen", "ag/broken"])
+        self.assertEqual([r["status"] for r in bdata["results"]], ["ok", "error"])
+        self.assertEqual(bdata["results"][1]["http_status"], 503)
+
+        # 3 & 4. Canonical fleet ordering & INVALID_SUBAGENT_TARGET rejecting post_processor delegation targets
+        iso_dir = self.tmp / "agents_be_hardening"
+        shutil.copytree(DEFAULT_AGENTS_DIR, iso_dir)
+        iso_loader = AgentLoader(agents_dir=iso_dir, auto_load=True)
+        with mock.patch.object(ar_mod, "get_agent_loader", return_value=iso_loader):
+            r_agents = self.client.get("/api/agents")
+            self.assertEqual(r_agents.status_code, 200)
+            ordered = r_agents.json()["data"]
+            self.assertEqual(ordered[0]["id"], "lead_orchestrator")
+            self.assertEqual(ordered[0]["execution_mode"], "supervisor")
+            self.assertEqual(ordered[-1]["id"], "citation_verifier")
+            self.assertEqual(ordered[-1]["execution_mode"], "post_processor")
+            worker_names = [a["name"] for a in ordered[1:-1]]
+            self.assertEqual(worker_names, sorted(worker_names, key=str.lower))
+
+            r_bad_target = self.client.post(
+                "/api/agents/validate",
+                json={
+                    "config": {
+                        "id": "lead_orchestrator",
+                        "name": "LeadAgent",
+                        "execution_mode": "supervisor",
+                        "capabilities": {
+                            "allowed_tools": ["read_artifact"],
+                            "allowed_subagents": ["researcher", "citation_verifier"],
+                        },
+                    },
+                    "prompt_md": "You are LeadAgent.",
+                },
+            )
+            self.assertEqual(r_bad_target.status_code, 422)
+            self.assertIn("INVALID_SUBAGENT_TARGET", {i["code"] for i in r_bad_target.json()["issues"]})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
