@@ -42,9 +42,9 @@ Chronological log of all changes made during [plan_ui_polish.md](plan_ui_polish.
 
 ## Step 2 — Live Model Ping / Connection Test
 
-- **Date:** 2026-12-23 (`[BE]`, `[BE-2]`)
-- **Status:** `[BE]` Complete, Verified & Pushed (`6b5333b`) | `[BE-2]` Complete, Verified & Pushed | `[FE]` Pending
-- **Commit:** `[BE]` `blud` | `[BE-2]` `Be update` | `[FE]` *(pending)*
+- **Date:** 2026-12-23 (`[BE]`, `[BE-2]`, `[UI]`)
+- **Status:** `[BE]` Complete, Verified & Pushed (`6b5333b`) | `[BE-2]` Complete, Verified & Pushed | `[UI]` Complete, Verified & Pushed
+- **Commit:** `[BE]` `blud` | `[BE-2]` `Be update` | `[UI]` `ui change`
 
 ### Changes Applied
 - **`[BE]` `backend/bludai/core/settings_manager.py` [MODIFIED]:**
@@ -70,11 +70,20 @@ Chronological log of all changes made during [plan_ui_polish.md](plan_ui_polish.
 - **`[BE-2]` Tests, Knowledge Graph & `.gitignore` Audit (`backend/tests/test_phase3_server.py`) [MODIFIED]:**
   - Added `test_16_be_hardening_local_url_batch_ping_guardrail_and_fleet_order` covering `normalize_local_url()`, `POST /api/models/test-batch` (validation/dedup/order/SSRF `422`/mixed results), canonical `GET /api/agents` ordering, and `INVALID_SUBAGENT_TARGET` `422` rejection.
   - Ran `graphify update .` (exit `0`) and audited `git status --short` + `git check-ignore -v` (zero `web-ui/` edits, zero secrets/runtime files exposed).
+- **`[UI]` `web-ui/src/components/ModelSelector.jsx` [MODIFIED]:**
+  - Integrated live model probing against `POST http://localhost:8000/api/models/test` (`{ "model": "<model_id>" }`) with per-row Ping buttons (`data-testid="ping-model-<id>"`, separate from the model selection `<button>` plus `e.stopPropagation()` so clicking Ping never selects a model or closes the dropdown).
+  - Added a throttled header `"Ping visible"` / `"Stop (done/total)"` control (`data-testid="ping-visible-button"`) scoped strictly to filtered visible rows (capped at `12` per batch, max concurrency `3`), with `AbortController` cancellation on dropdown close, unmount, or explicit Stop that restores prior settled cache entries without error flashes.
+  - Added `idle`, `testing`, `ok <ms>`, and `err <http_status>` status badges (`data-testid="ping-status-<id>"`) persisted in React state + `sessionStorage` (`bludai_model_ping_cache_v1`, 15-minute TTL) and synchronized across `ModelSelector` instances, paired with a WCAG 1.4.13 hoverable/focusable/Escape-dismissible `role="tooltip"` + `aria-describedby` overlay rendered outside the scroll box (shaped by Modern Web Guidance `tooltip` practices) that repositions on focus-scroll so offscreen rows retain their tooltip.
+  - Added `formatModelProvider()` to display real upstream prefixes (`ag · Gemini`, `ag · Anthropic`, `openrouter · Nvidia`, `oc · DeepSeek`, etc.) and distinct WCAG-AA-verified styling for `High`, `Medium`, and `Fast` tier tags (`data-testid="model-tag-<id>"`), plus right-edge horizontal flip detection (`alignRight`) for narrow modal columns.
+- **`[UI]` `web-ui/tests/e2e_phase4.mjs` [MODIFIED]:**
+  - Added mocked `POST /api/models/test` (with concurrency peak tracking) and `ag/gemini-4-hydrogen-medium` (`Medium`) + `ag/gemini-3.8-flash` (`503`) entries to `/api/models`, and added Scenario 11 testing `ag · Gemini` prefix, `Medium` tag, `idle -> ok 420ms` / `err 503` per-row Ping without closing/selecting, focus tooltip + layered Escape dismiss, filtered `"Ping visible"`, concurrency `<= 3`, `sessionStorage` reopen persistence, and row selection.
+- **`[UI]` Knowledge Graph & Contrast Check:**
+  - Verified WCAG AA contrast for all new badge pairings (`10.63:1`, `9.18:1`, `9.61:1`, `11.31:1` — all PASS >= `4.5:1`) and refreshed `graphify-out/` via `graphify update .`.
 
 ### Verification Snapshot
 - **`[BE]` PASS (`6b5333b`)** — Backend suite: `76/76` passed (`11.625s`, exit `0`); live `POST /api/models/test` and `GET /api/models?refresh=true` verified.
 - **`[BE-2]` PASS** — Backend suite: `77/77` passed (`7.944s`, exit `0`); live cold `GET /api/models` (no `?refresh=true`) returned `HTTP 200` in `1070ms` with `72` models (`20 High`, `10 Medium`, `42 Fast`); live `POST /api/models/test-batch` (`["ag/gemini-4-hydrogen", "ag/gemini-3.8-flash"]`) completed in `1691ms` (`ok_count=1` `1522ms`, `error_count=1` `563ms` `http_status=503`); live `GET /api/agents` returned canonical supervisor -> workers -> post_processor order; live `POST /api/agents/validate` rejected `citation_verifier` subagent target with `HTTP 422` (`INVALID_SUBAGENT_TARGET`); `graphify update .`: exit `0`. See [result_ui_polish.md](result_ui_polish.md#step-2--live-model-ping--connection-test).
-- **`[FE]`** *(Pending UI Agent.)*
+- **`[UI]` PASS** — `npm run lint`: `0 errors, 0 warnings` (`88ms`, exit `0`); `npm run build`: `built in 430ms` (exit `0`); `node --test tests/thinkingParser.test.mjs`: `9/9` passed (exit `0`); `node tests/e2e_phase4.mjs`: `11/11` scenarios passed with `0` page/console errors (`23s`, exit `0`); `graphify update .`: exit `0`; Live Chrome DevTools verification against running `9Router` (`http://localhost:5173/` -> `http://localhost:8000/api/models/test`) confirmed `ag/gemini-4-hydrogen-medium` (`ag · Gemini`, `MEDIUM`, `ok 4608ms`) and `ag/gemini-3.8-flash` (`err 503` with unclipped focus tooltip). See [result_ui_polish.md](result_ui_polish.md#step-2--live-model-ping--connection-test).
 
 ---
 

@@ -18,7 +18,10 @@ const recorded = {
   agentDeletes: [],
   agentValidations: [],
   agentResets: 0,
+  modelTests: [],
+  peakConcurrentModelTests: 0,
 };
+let activeModelTests = 0;
 
 const ALLOWED_PLACEHOLDERS = [
   'active_roster',
@@ -412,12 +415,58 @@ function createMockBackend() {
       }
       return json({ status: 'success', settings: currentSettings });
     }
+    if (url.pathname === '/api/models/test' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const modelId = String(body?.model || '').trim();
+      if (!modelId) {
+        return json({ detail: 'model is required' }, 422);
+      }
+      recorded.modelTests.push(modelId);
+      activeModelTests += 1;
+      recorded.peakConcurrentModelTests = Math.max(recorded.peakConcurrentModelTests, activeModelTests);
+
+      let aborted = false;
+      req.on('close', () => {
+        if (!res.writableEnded) aborted = true;
+      });
+      await new Promise((r) => setTimeout(r, 70));
+      activeModelTests = Math.max(0, activeModelTests - 1);
+      if (aborted || res.writableEnded) return;
+
+      if (modelId === 'ag/gemini-3.8-flash') {
+        return json({
+          model: modelId,
+          status: 'error',
+          latency_ms: 310,
+          http_status: 503,
+          message: 'HTTP 503: upstream model not found',
+        });
+      }
+      if (modelId === 'ag/gemini-4-hydrogen-medium') {
+        return json({
+          model: modelId,
+          status: 'ok',
+          latency_ms: 420,
+          http_status: 200,
+          message: 'OK (420ms): pong',
+        });
+      }
+      return json({
+        model: modelId,
+        status: 'ok',
+        latency_ms: 185,
+        http_status: 200,
+        message: 'OK (185ms): pong',
+      });
+    }
     if (url.pathname === '/api/models') {
       const models = routerOnline
         ? [
             { id: 'ag/gemini-4-hydrogen', name: 'gemini-4-hydrogen', provider: 'ag', tag: 'Fast', is_default: currentSettings.default_model === 'ag/gemini-4-hydrogen' },
             { id: 'ag/gemini-4-hydrogen-high', name: 'gemini-4-hydrogen-high', provider: 'ag', tag: 'High', is_default: currentSettings.default_model === 'ag/gemini-4-hydrogen-high' },
+            { id: 'ag/gemini-4-hydrogen-medium', name: 'gemini-4-hydrogen-medium', provider: 'ag', tag: 'Medium', is_default: currentSettings.default_model === 'ag/gemini-4-hydrogen-medium' },
             { id: 'ag/gemini-4-hydrogen-low', name: 'gemini-4-hydrogen-low', provider: 'ag', tag: 'Fast', is_default: currentSettings.default_model === 'ag/gemini-4-hydrogen-low' },
+            { id: 'ag/gemini-3.8-flash', name: 'gemini-3.8-flash', provider: 'ag', tag: 'Fast', is_default: currentSettings.default_model === 'ag/gemini-3.8-flash' },
           ]
         : [];
       return json({
@@ -989,8 +1038,8 @@ async function main() {
     await page.waitForSelector('text=Hello from direct fast-path!');
     assert.equal(await page.locator('[data-testid="thinking-block"]').count(), 0, 'Direct fast-path must NOT render ThinkingBlock');
     assert.equal(recorded.streamRequests[0].lead_model, 'ag/gemini-4-hydrogen-high', 'Stream request must send active lead_model');
-    assert.ok((await page.locator('[data-testid="router-status-badge"]').textContent()).includes('3 Models'), 'Online router badge must show live model count');
-    console.log('PASS [1/10]: Direct fast-path renders without fake ThinkingBlock and sends lead_model');
+    assert.ok((await page.locator('[data-testid="router-status-badge"]').textContent()).includes('5 Models'), 'Online router badge must show live model count');
+    console.log('PASS [1/11]: Direct fast-path renders without fake ThinkingBlock and sends lead_model');
 
     // --- Scenario 2: Parallel multi-subagent stream + Constellation Graph + Telemetry + Artifact Preview ---
     const startedPromise = new Promise((resolve) => {
@@ -1092,7 +1141,7 @@ async function main() {
     await page.waitForSelector('[data-testid="artifact-preview-content"]', { state: 'detached' });
     // Close TelemetryPanel
     await page.keyboard.press('Control+b');
-    console.log('PASS [2/10]: Parallel lanes, Constellation Graph live nodes/popover, collapsed ThinkingBlock, Telemetry & Artifact Preview modal');
+    console.log('PASS [2/11]: Parallel lanes, Constellation Graph live nodes/popover, collapsed ThinkingBlock, Telemetry & Artifact Preview modal');
 
     // --- Scenario 3: Reload session restores ThinkingBlock from /history & filters system role ---
     await page.goto(`http://127.0.0.1:${WEB_PORT}/?thread=hist_thread_1`, { waitUntil: 'networkidle' });
@@ -1104,7 +1153,7 @@ async function main() {
     const histBlock = page.locator('[data-testid="thinking-block"]').first();
     await histBlock.waitFor();
     assert.equal(await histBlock.locator('button[aria-expanded]').first().getAttribute('aria-expanded'), 'false');
-    console.log('PASS [3/10]: Session reload restores ThinkingBlock from /history, preserves code <think>, avoids <pre>-in-<p>, and filters system bubbles');
+    console.log('PASS [3/11]: Session reload restores ThinkingBlock from /history, preserves code <think>, avoids <pre>-in-<p>, and filters system bubbles');
 
     // --- Scenario 4: Settings v2 fields + masked secret preservation + show_thinking = false ---
     await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
@@ -1133,7 +1182,7 @@ async function main() {
     assert.equal(savedPayload.tavily_api_key, undefined, 'Untouched masked tavily_api_key must NOT be sent');
     // ThinkingBlock must now be hidden
     assert.equal(await page.locator('[data-testid="thinking-block"]').count(), 0, 'ThinkingBlock must hide when show_thinking=false');
-    console.log('PASS [4/10]: Settings v2 fields, masked secret preservation, and show_thinking=false hides ThinkingBlock');
+    console.log('PASS [4/11]: Settings v2 fields, masked secret preservation, and show_thinking=false hides ThinkingBlock');
 
     // --- Scenario 5: Stop button aborts stream, sends POST /api/chat/stop, and hides ThinkingIndicator when show_thinking=false ---
     await page.fill('textarea', 'Start long running task');
@@ -1155,7 +1204,7 @@ async function main() {
     await page.waitForSelector('[data-testid="send-button"]');
     assert.equal(await page.locator('textarea').isDisabled(), false, 'New Orchestration must unlock textarea immediately');
     assert.equal(await page.locator('text=Execution stopped by user.').count(), 0, 'Aborted prior run must not bleed into new chat');
-    console.log('PASS [5/10]: Stop button and New Orchestration abort cleanly, post /api/chat/stop, unlock textarea, and hide ThinkingIndicator');
+    console.log('PASS [5/11]: Stop button and New Orchestration abort cleanly, post /api/chat/stop, unlock textarea, and hide ThinkingIndicator');
 
     // --- Scenario 6: Interrupt approval [2] Yes, don't ask again sends always_allow + scope ---
     await page.fill('textarea', 'Please run pytest now');
@@ -1186,7 +1235,7 @@ async function main() {
     await page.waitForSelector('[data-testid="agent-workplace-modal"]');
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-testid="agent-workplace-modal"]', { state: 'detached' });
-    console.log('PASS [6/10]: [2] Yes, dont ask again sends always_allow+scope to /api/chat/resume, and Workplace Modal exposes v2 tools');
+    console.log('PASS [6/11]: [2] Yes, dont ask again sends always_allow+scope to /api/chat/resume, and Workplace Modal exposes v2 tools');
 
     // --- Scenario 7: Offline Router Badge & SSE Error Retry Recovery (TS-14) ---
     // Point settings to unreachable port -> top-bar badge must switch to Offline
@@ -1214,7 +1263,7 @@ async function main() {
     await page.click('[data-testid="retry-button"]');
     await page.waitForSelector('text=Recovered after retry!');
     assert.equal(await page.locator('[data-testid="stream-error-banner"]').count(), 0, 'Error banner must clear after successful retry');
-    console.log('PASS [7/10]: Offline router badge switches to Offline immediately and SSE error renders clickable Retry button');
+    console.log('PASS [7/11]: Offline router badge switches to Offline immediately and SSE error renders clickable Retry button');
 
     // --- Scenario 8: Step 6 Hybrid Agent Editor, Hierarchy Graph, Nullable Temp, Validation (Placeholder + Cycle), Raw Files, Delete Guard & Reset Built-ins ---
     await page.getByRole('button', { name: /Edit Roster/i }).click();
@@ -1374,7 +1423,7 @@ async function main() {
     assert.deepEqual(recorded.agentDeletes, ['sub_lead']);
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-testid="agent-workplace-modal"]', { state: 'detached' });
-    console.log('PASS [8/10]: Hybrid editor create/validate (placeholder + cycle)/nullable temp/raw files/dependency delete guard/non-destructive reset + hierarchy graph');
+    console.log('PASS [8/11]: Hybrid editor create/validate (placeholder + cycle)/nullable temp/raw files/dependency delete guard/non-destructive reset + hierarchy graph');
 
     // --- Scenario 9: SettingsModal Unified Role Assignments (LeadAgent + Verifier + Workers) & Nullable Temperature Note ---
     await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
@@ -1398,7 +1447,7 @@ async function main() {
     await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached', timeout: 5000 });
     const lastSettingsSave = recorded.settingsSaves[recorded.settingsSaves.length - 1];
     assert.equal(lastSettingsSave.default_temperature, null, 'Nullable temperature toggle in Settings must save default_temperature: null');
-    console.log('PASS [9/10]: SettingsModal unified role assignments (LeadAgent + Verifier + Workers) and nullable temperature toggle/note');
+    console.log('PASS [9/11]: SettingsModal unified role assignments (LeadAgent + Verifier + Workers) and nullable temperature toggle/note');
 
     // --- Scenario 10 (UI Step 1): Single Telemetry toggle, solid dark Select popover, 5-worker graph fit-to-view, and <lg drawer Manage modal stacking ---
     // 10a. Single Telemetry toggle in top header only + unclipped Workplace Active on bottom status bar
@@ -1432,7 +1481,7 @@ async function main() {
     await page.click('[data-testid="settings-save-button"]');
     await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached', timeout: 5000 });
     await page.waitForFunction(
-      () => document.querySelector('[data-testid="router-status-badge"]')?.textContent?.includes('3 Models'),
+      () => document.querySelector('[data-testid="router-status-badge"]')?.textContent?.includes('5 Models'),
       { timeout: 5000 }
     );
 
@@ -1537,11 +1586,99 @@ async function main() {
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached' });
     await page.setViewportSize({ width: 1440, height: 900 });
-    console.log('PASS [10/10]: Single Telemetry toggle, opaque dark Select popover, 5-worker graph fit-to-view, and <lg drawer modal stacking');
+    console.log('PASS [10/11]: Single Telemetry toggle, opaque dark Select popover, 5-worker graph fit-to-view, and <lg drawer modal stacking');
+
+    // --- Scenario 11 (UI Step 2): ModelSelector live Ping UI, upstream prefix, Medium tag, tooltip, throttled Ping visible, and sessionStorage persistence ---
+    await page.locator('[data-testid="model-selector-trigger"]').first().click();
+    await page.waitForSelector('[data-testid="model-selector-menu"]');
+
+    // Upstream prefix ("ag · Gemini") & Medium tag rendering
+    const medProvider = await page.locator('[data-testid="model-provider-ag/gemini-4-hydrogen-medium"]').textContent();
+    assert.equal(medProvider.trim(), 'ag · Gemini', `Expected upstream prefix 'ag · Gemini', got: ${medProvider}`);
+    const medTag = await page.locator('[data-testid="model-tag-ag/gemini-4-hydrogen-medium"]').textContent();
+    assert.equal(medTag.trim(), 'Medium', `Expected 'Medium' tag, got: ${medTag}`);
+    assert.equal(
+      await page.locator('[data-testid="ping-status-ag/gemini-4-hydrogen-medium"]').getAttribute('data-ping-status'),
+      'idle',
+      'Untested model row must start in idle state'
+    );
+
+    const initialTriggerText = await page.locator('[data-testid="model-selector-trigger"]').first().textContent();
+
+    // Per-row Ping (ok) must NOT select model or close dropdown
+    await page.click('[data-testid="ping-model-ag/gemini-4-hydrogen-medium"]');
+    await page.waitForSelector('[data-testid="ping-status-ag/gemini-4-hydrogen-medium"][data-ping-status="ok"]');
+    assert.equal(await page.locator('[data-testid="model-selector-menu"]').isVisible(), true, 'Clicking per-row Ping must NOT close dropdown');
+    assert.equal(
+      await page.locator('[data-testid="model-selector-trigger"]').first().textContent(),
+      initialTriggerText,
+      'Clicking per-row Ping must NOT change selected model'
+    );
+    const okBadgeText = await page.locator('[data-testid="ping-status-ag/gemini-4-hydrogen-medium"]').textContent();
+    assert.ok(okBadgeText.includes('ok 420ms'), `Expected 'ok 420ms' badge, got: ${okBadgeText}`);
+
+    // Per-row Ping (error HTTP 503) + keyboard focus tooltip + Escape dismisses tooltip before menu
+    await page.click('[data-testid="ping-model-ag/gemini-3.8-flash"]');
+    await page.waitForSelector('[data-testid="ping-status-ag/gemini-3.8-flash"][data-ping-status="error"]');
+    const errBadgeText = await page.locator('[data-testid="ping-status-ag/gemini-3.8-flash"]').textContent();
+    assert.ok(errBadgeText.includes('err 503'), `Expected 'err 503' badge, got: ${errBadgeText}`);
+    await page.locator('[data-testid="ping-status-ag/gemini-3.8-flash"]').focus();
+    await page.waitForSelector('[data-testid="model-ping-tooltip"]');
+    const tooltipText = await page.locator('[data-testid="model-ping-tooltip"]').textContent();
+    assert.ok(tooltipText.includes('HTTP 503') && tooltipText.includes('upstream model not found'), `Unexpected tooltip: ${tooltipText}`);
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-testid="model-ping-tooltip"]', { state: 'detached' });
+    assert.equal(await page.locator('[data-testid="model-selector-menu"]').isVisible(), true, 'First Escape must dismiss tooltip without closing dropdown');
+
+    // Filtered "Ping visible" scopes probes strictly to filtered rows
+    const testsBeforeFilterPing = recorded.modelTests.length;
+    await page.fill('[data-testid="model-search-input"]', 'hydrogen-high');
+    assert.equal(await page.locator('[data-testid^="model-row-"]').count(), 1, 'Search filter must narrow visible rows to 1');
+    await page.click('[data-testid="ping-visible-button"]');
+    await page.waitForSelector('[data-testid="ping-status-ag/gemini-4-hydrogen-high"][data-ping-status="ok"]');
+    const filteredPingSlice = recorded.modelTests.slice(testsBeforeFilterPing);
+    assert.deepEqual(filteredPingSlice, ['ag/gemini-4-hydrogen-high'], 'Ping visible must test ONLY currently filtered visible models');
+
+    // Clear filter and run throttled "Ping visible" across all 5 models -> enforce concurrency <= 3
+    await page.fill('[data-testid="model-search-input"]', '');
+    await page.click('[data-testid="ping-visible-button"]');
+    await page.waitForSelector('[data-testid="ping-status-ag/gemini-4-hydrogen-low"][data-ping-status="ok"]');
+    await page.waitForSelector('[data-testid="ping-status-ag/gemini-4-hydrogen"][data-ping-status="ok"]');
+    assert.ok(
+      recorded.peakConcurrentModelTests >= 2 && recorded.peakConcurrentModelTests <= 3,
+      `Throttled Ping visible concurrency must be bounded (<= 3), observed peak: ${recorded.peakConcurrentModelTests}`
+    );
+
+    // Close dropdown and reopen -> sessionStorage cache preserves settled ping statuses without extra requests
+    const countBeforeReopen = recorded.modelTests.length;
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-testid="model-selector-menu"]', { state: 'detached' });
+    await page.locator('[data-testid="model-selector-trigger"]').first().click();
+    await page.waitForSelector('[data-testid="model-selector-menu"]');
+    assert.equal(
+      await page.locator('[data-testid="ping-status-ag/gemini-4-hydrogen-medium"]').getAttribute('data-ping-status'),
+      'ok',
+      'Cached ok ping status must persist across dropdown reopens'
+    );
+    assert.equal(
+      await page.locator('[data-testid="ping-status-ag/gemini-3.8-flash"]').getAttribute('data-ping-status'),
+      'error',
+      'Cached error ping status must persist across dropdown reopens'
+    );
+    assert.equal(recorded.modelTests.length, countBeforeReopen, 'Reopening dropdown must read cached ping status without re-probing');
+
+    // Selecting row selects model and closes menu cleanly
+    await page.click('[data-testid="select-model-ag/gemini-4-hydrogen-medium"]');
+    await page.waitForSelector('[data-testid="model-selector-menu"]', { state: 'detached' });
+    assert.ok(
+      (await page.locator('[data-testid="model-selector-trigger"]').first().textContent()).includes('gemini-4-hydrogen-medium'),
+      'Clicking model row must update active selected model'
+    );
+    console.log('PASS [11/11]: ModelSelector live Ping UI, upstream prefix, Medium tag, focus tooltip, throttled Ping visible, and sessionStorage persistence');
 
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
-    console.log('ALL 10 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!');
+    console.log('ALL 11 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!');
   } finally {
     if (browser) await browser.close();
     if (typeof backend.closeAllConnections === 'function') {

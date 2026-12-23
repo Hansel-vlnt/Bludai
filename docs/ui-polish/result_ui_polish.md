@@ -46,7 +46,7 @@ Tracks real verification outputs, edge-case findings, and fix recommendations fo
 
 ## Step 2 — Live Model Ping / Connection Test
 
-- **Status:** `[BE]` PASS | `[BE-2]` PASS | `[FE]` Pending
+- **Status:** `[BE]` PASS | `[BE-2]` PASS | `[UI]` PASS
 
 ### Commands & Observed Results
 | Scope | Check | Command | Exit Code | Result |
@@ -59,12 +59,19 @@ Tracks real verification outputs, edge-case findings, and fix recommendations fo
 | `[BE-2]` | Live cold-start `GET /api/models`, `POST /api/models/test-batch`, `GET /api/agents` ordering & `422` guardrail smoke | Python `urllib.request` against restarted `uvicorn` on `http://127.0.0.1:8000` (9Router `:20128`) | `0` | **PASS** — Cold `GET /api/models` (no `?refresh=true`): `HTTP 200` (`1070ms`), `total=72`, `router_online=True`, `tags={'High': 20, 'Medium': 10, 'Fast': 42}`; `POST /api/models/test-batch` (`["ag/gemini-4-hydrogen", "ag/gemini-3.8-flash"]`): `HTTP 200` (`1691ms` total: `ag/gemini-4-hydrogen` `ok` `1522ms`, `ag/gemini-3.8-flash` `error` `563ms` `http_status=503`); `GET /api/agents` order: `lead_orchestrator` -> `codebase_explorer`, `coder`, `code_reviewer`, `researcher` -> `citation_verifier`; `POST /api/agents/validate` with `citation_verifier` in `allowed_subagents`: `HTTP 422` (`['INVALID_SUBAGENT_TARGET']`) |
 | `[BE-2]` | Knowledge graph sync | `cd d:\Bludai; graphify update .` | `0` | **PASS** — `graphify-out/` refreshed |
 | `[BE-2]` | `.gitignore` & working tree audit | `git status --short; git check-ignore -v backend/.env backend/.bludai_settings.json backend/.bludai_roles.json backend/.bludai_agents.json graphify-out/graph.json` | `0` | **PASS** — Only 7 intended `backend/` files (plus `docs/ui-polish/` logs) modified; secrets, runtime `.bludai*`, and `graphify-out/` confirmed ignored; `0` changes in `web-ui/` |
-| `[FE]` | Frontend lint/build/unit/E2E | *(pending UI Agent)* | - | - |
+| `[UI]` | WCAG AA badge contrast check | `python "C:\Users\harla\.gemini\config\plugins\anti-slop\skills\antislop-human\contrast-check.py"` on `#6ee7b7/#11241f`, `#fda4af/#29141a`, `#7dd3fc/#132330`, `#fcd34d/#261f12` | `0` | **PASS** — `10.63:1`, `9.18:1`, `9.61:1`, `11.31:1` (all PASS normal `4.5:1` and large `3.0:1`) |
+| `[UI]` | Frontend lint | `Set-Location d:\Bludai\web-ui; npm run lint` | `0` | **PASS** — `Found 0 warnings and 0 errors.` (`88ms` on `31` files, `104` rules) |
+| `[UI]` | Frontend production build | `Set-Location d:\Bludai\web-ui; npm run build` | `0` | **PASS** — `✓ 3720 modules transformed`, `✓ built in 430ms` |
+| `[UI]` | Frontend unit tests | `Set-Location d:\Bludai\web-ui; node --test tests/thinkingParser.test.mjs` | `0` | **PASS** — `tests 9, pass 9, fail 0` (`56.78ms`) |
+| `[UI]` | Frontend Playwright E2E | `Set-Location d:\Bludai\web-ui; node tests/e2e_phase4.mjs` | `0` | **PASS** — `ALL 11 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!` (`23s`, includes Step 2 Scenario 11 with mocked `POST /api/models/test`, bounded concurrency `<= 3`, `sessionStorage` persistence, focus tooltip, `ag · Gemini`, and `Medium` tag) |
+| `[UI]` | Knowledge graph sync & `.gitignore` audit | `Set-Location d:\Bludai; graphify update .; git status --short; git check-ignore -v backend/.env backend/.bludai_settings.json graphify-out/graph.json web-ui/dist` | `0` | **PASS** — `graphify-out/` refreshed; only `web-ui/src/components/ModelSelector.jsx`, `web-ui/tests/e2e_phase4.mjs` (plus `docs/ui-polish/`) modified; `0` changes in `backend/` |
+| `[UI]` | Live Chrome DevTools smoke check (`http://localhost:5173/` -> live `:8000` -> 9Router `:20128`) | `chrome-devtools` `navigate_page` + `evaluate_script` pinging `ag/gemini-4-hydrogen-medium` & `ag/gemini-3.8-flash` + `take_screenshot` | `0` | **PASS** — Dropdown stayed open on Ping; `ag/gemini-4-hydrogen-medium` displayed `ag · Gemini`, `MEDIUM`, and settled to `ok 4608ms`; `ag/gemini-3.8-flash` settled to `err 503` and focusing its badge rendered the floating tooltip (`Probe failed (HTTP 503 · 1661ms) — HTTP 503: [antigravity/gemini-3.8-flash] [404]...`) cleanly above the list without clipping |
 
 ### Bugs, Edge Cases & Fix Recommendations
 - **`[BE-2]` Resolved P2 Windows `localhost` IPv6 (`::1`) timeout:** Confirmed empirically (`3520ms` on `localhost` vs `994ms` on `127.0.0.1`). Fixed via `normalize_local_url()` across all outbound 9Router calls (`settings_manager`, `models_manager`, `llm_client`). Cold `GET /api/models` now resolves in `1070ms` with `72` models on the very first hit, and single/batch model ping latencies dropped by >`2s` (`ag/gemini-4-hydrogen`: `4355ms -> 1522ms`; `ag/gemini-3.8-flash`: `2321ms -> 563ms`).
 - **`[BE]` Observed upstream 9Router behavior (informational):** For unavailable/retired models (`ag/nonexistent-model-xyz`, `ag/gemini-3.8-flash`), 9Router returns HTTP `503` wrapping the upstream `[404] NOT_FOUND` error payload. `POST /api/models/test` and `POST /api/models/test-batch` preserve `http_status: 503` and surface the sanitized upstream detail cleanly for UI tooltips.
 - **`[BE-2]` Note on running server & UI readiness:** Fresh `uvicorn bludai.api.server:app --host 127.0.0.1 --port 8000` is running with all `[BE]` and `[BE-2]` endpoints live (`POST /api/models/test`, `POST /api/models/test-batch`, canonical `GET /api/agents` ordering, `INVALID_SUBAGENT_TARGET` guardrail, and fast IPv4 loopback). No remaining backend blockers for UI Steps 2–4.
+- **`[UI]` Caught & fixed during live Chrome smoke (`ModelSelector.jsx`):** Focusing an offscreen status badge inside the scrollable list caused the browser to scroll the row into view *after* `onFocus`, which initially triggered `onScroll` and cleared `activeTooltip`. Fixed by repositioning the tooltip via `positionTooltipFromAnchor` on `requestAnimationFrame` and `onScroll` (only dismissing if the anchor scrolls out of the scroll container). Re-verified in live Chrome screenshot and full Playwright E2E suite.
 
 ---
 
