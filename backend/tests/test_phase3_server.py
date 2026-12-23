@@ -1327,6 +1327,191 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
         self.assertTrue(len(seen_temps) >= 3)
         self.assertTrue(all(t is None for _, t in seen_temps), f"Expected all nullable temps, got {seen_temps}")
 
+    def test_15_models_test_endpoint_contract_security_and_medium_tags(self):
+        """UI Polish Step 2 [BE]: POST /api/models/test contract/SSRF/secret-redaction & GET /api/models Medium tags."""
+        import io
+        import urllib.error
+        from bludai.api import server as srv
+        from bludai.core import settings_manager as sm_mod
+
+        fake_env = self.tmp / ".env.models_test"
+        fake_json = self.tmp / ".bludai_settings.models_test.json"
+        fake_env.write_text(
+            'NINE_ROUTER_API_KEY="sk-super-secret-9router-key-9999"\n'
+            'OPENAI_API_KEY="sk-super-secret-9router-key-9999"\n'
+            'TAVILY_API_KEY="custom-local-secret-7777"\n',
+            encoding="utf-8",
+        )
+        fake_json.write_text(
+            json.dumps({"nine_router_base_url": "http://127.0.0.1:20128/v1"}),
+            encoding="utf-8",
+        )
+
+        with (
+            mock.patch.object(sm_mod, "ENV_FILE", str(fake_env)),
+            mock.patch.object(sm_mod, "SETTINGS_FILE", str(fake_json)),
+            mock.patch.dict("os.environ", {}, clear=False),
+        ):
+            iso_sm = sm_mod.SettingsManager()
+            with mock.patch.object(srv, "settings_manager", iso_sm):
+                # 1. 422 on missing, empty, whitespace, control-char, or SSRF extra fields (base_url/api_key)
+                with mock.patch("urllib.request.urlopen") as mock_open:
+                    for bad_payload in (
+                        {},
+                        {"model": ""},
+                        {"model": "   "},
+                        {"model": "bad\nmodel"},
+                        {"model": "ag/gemini-4-hydrogen", "base_url": "http://169.254.169.254/latest/meta-data"},
+                        {"model": "ag/gemini-4-hydrogen", "api_key": "sk-injected-secret-0000"},
+                    ):
+                        r_bad = self.client.post("/api/models/test", json=bad_payload)
+                        self.assertEqual(r_bad.status_code, 422, f"Expected 422 for {bad_payload}, got {r_bad.status_code}")
+                    mock_open.assert_not_called()
+
+                # 2. Successful ping probe: verifies configured URL, minimal payload, short timeout, exact JSON contract
+                seen_req = {}
+
+                class _FakeOkResp:
+                    status = 200
+
+                    def read(self):
+                        return json.dumps(
+                            {"choices": [{"message": {"content": "pong"}}]}
+                        ).encode("utf-8")
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        return False
+
+                def _fake_urlopen_ok(req, timeout=None):
+                    seen_req["url"] = req.full_url
+                    seen_req["body"] = json.loads(req.data.decode("utf-8"))
+                    seen_req["timeout"] = timeout
+                    return _FakeOkResp()
+
+                with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen_ok):
+                    r_ok = self.client.post("/api/models/test", json={"model": "  ag/gemini-4-hydrogen-medium  "})
+                self.assertEqual(r_ok.status_code, 200)
+                ok_data = r_ok.json()
+                self.assertEqual(set(ok_data.keys()), {"model", "status", "latency_ms", "http_status", "message"})
+                self.assertEqual(ok_data["model"], "ag/gemini-4-hydrogen-medium")
+                self.assertEqual(ok_data["status"], "ok")
+                self.assertIsInstance(ok_data["latency_ms"], int)
+                self.assertGreaterEqual(ok_data["latency_ms"], 0)
+                self.assertEqual(ok_data["http_status"], 200)
+                self.assertIn("pong", ok_data["message"])
+                self.assertEqual(seen_req["url"], "http://127.0.0.1:20128/v1/chat/completions")
+                self.assertEqual(seen_req["body"]["messages"], [{"role": "user", "content": "ping"}])
+                self.assertGreaterEqual(seen_req["body"]["max_tokens"], 16)
+                self.assertLessEqual(seen_req["body"]["max_tokens"], 32)
+                self.assertGreaterEqual(seen_req["timeout"], 12.0)
+                self.assertLessEqual(seen_req["timeout"], 15.0)
+
+                # 3. HTTP 404 & HTTP 503 upstream failures map cleanly with http_status & latency_ms
+                err_404 = urllib.error.HTTPError(
+                    url="http://127.0.0.1:20128/v1/chat/completions",
+                    code=404,
+                    msg="Not Found",
+                    hdrs=None,
+                    fp=io.BytesIO(json.dumps({"error": {"message": "Model not found: ag/missing"}}).encode("utf-8")),
+                )
+                with mock.patch("urllib.request.urlopen", side_effect=err_404):
+                    r_404 = self.client.post("/api/models/test", json={"model": "ag/missing"})
+                self.assertEqual(r_404.status_code, 200)
+                d_404 = r_404.json()
+                self.assertEqual(d_404["status"], "error")
+                self.assertEqual(d_404["http_status"], 404)
+                self.assertIsInstance(d_404["latency_ms"], int)
+                self.assertIn("Model not found", d_404["message"])
+
+                err_503 = urllib.error.HTTPError(
+                    url="http://127.0.0.1:20128/v1/chat/completions",
+                    code=503,
+                    msg="Service Unavailable",
+                    hdrs=None,
+                    fp=io.BytesIO(b'{"error":{"message":"Upstream provider overloaded"}}'),
+                )
+                with mock.patch("urllib.request.urlopen", side_effect=err_503):
+                    r_503 = self.client.post("/api/models/test", json={"model": "ag/overloaded"})
+                self.assertEqual(r_503.status_code, 200)
+                d_503 = r_503.json()
+                self.assertEqual(d_503["status"], "error")
+                self.assertEqual(d_503["http_status"], 503)
+                self.assertIn("Upstream provider overloaded", d_503["message"])
+
+                # 4. Timeout returns http_status=None and safe message
+                with mock.patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+                    r_to = self.client.post("/api/models/test", json={"model": "ag/slow-model"})
+                self.assertEqual(r_to.status_code, 200)
+                d_to = r_to.json()
+                self.assertEqual(d_to["status"], "error")
+                self.assertIsNone(d_to["http_status"])
+                self.assertIn("timed out", d_to["message"].lower())
+
+                # 5. Secret redaction: API keys, Bearer tokens, and Authorization headers never leak
+                leaking_body = (
+                    '{"error":{"message":"Auth failed for Authorization: Bearer sk-super-secret-9router-key-9999 '
+                    'and api_key=custom-local-secret-7777 and sk-third-party-leak-88888"}}'
+                ).encode("utf-8")
+                err_401 = urllib.error.HTTPError(
+                    url="http://127.0.0.1:20128/v1/chat/completions",
+                    code=401,
+                    msg="Unauthorized",
+                    hdrs=None,
+                    fp=io.BytesIO(leaking_body),
+                )
+                with mock.patch("urllib.request.urlopen", side_effect=err_401):
+                    r_401 = self.client.post("/api/models/test", json={"model": "ag/gemini-4-hydrogen"})
+                self.assertEqual(r_401.status_code, 200)
+                d_401 = r_401.json()
+                self.assertEqual(d_401["status"], "error")
+                self.assertEqual(d_401["http_status"], 401)
+                self.assertNotIn("sk-super-secret-9router-key-9999", r_401.text)
+                self.assertNotIn("custom-local-secret-7777", r_401.text)
+                self.assertNotIn("sk-third-party-leak-88888", r_401.text)
+                self.assertIn("[REDACTED]", d_401["message"])
+
+        # 6. GET /api/models tag classification: High / Medium / Fast
+        sample_models = [
+            "ag/gemini-4-hydrogen-high",
+            "ag/gemini-2.5-pro",
+            "ag/claude-opus-4-6",
+            "ag/gemini-4-hydrogen-medium",
+            "ag/gemini-3-flash-medium",
+            "ag/gemini-2.5-pro-medium",
+            "openai/o3_medium",
+            "ag/gemini-4-hydrogen-low",
+            "ag/gemini-3.8-flash",
+            "openai/gpt-4o-mini",
+            "ag/gemini-4-hydrogen",
+        ]
+        with (
+            mock.patch.object(srv.models_manager, "get_available_models", return_value=sample_models),
+            mock.patch.object(srv.models_manager, "get_best_default_model", return_value="ag/gemini-4-hydrogen"),
+            mock.patch.object(srv.models_manager, "get_all_roles", return_value={}),
+        ):
+            r_models = self.client.get("/api/models")
+        self.assertEqual(r_models.status_code, 200)
+        tags_by_id = {m["id"]: m["tag"] for m in r_models.json()["data"]}
+        self.assertEqual(
+            tags_by_id,
+            {
+                "ag/gemini-4-hydrogen-high": "High",
+                "ag/gemini-2.5-pro": "High",
+                "ag/claude-opus-4-6": "High",
+                "ag/gemini-4-hydrogen-medium": "Medium",
+                "ag/gemini-3-flash-medium": "Medium",
+                "ag/gemini-2.5-pro-medium": "Medium",
+                "openai/o3_medium": "Medium",
+                "ag/gemini-4-hydrogen-low": "Fast",
+                "ag/gemini-3.8-flash": "Fast",
+                "openai/gpt-4o-mini": "Fast",
+                "ag/gemini-4-hydrogen": "Fast",
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

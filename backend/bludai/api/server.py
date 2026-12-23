@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.types import Command
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.concurrency import iterate_in_threadpool
 
 # Ensure backend root is in path
@@ -30,7 +30,7 @@ from bludai.core.models_manager import models_manager
 from bludai.core.path_sanitizer import InvalidPathError, PathTraversalError, safe_join_and_resolve
 from bludai.core.run_manager import approval_manager, run_manager
 from bludai.core.session_manager import session_manager
-from bludai.core.settings_manager import is_masked_secret, mask_secret, settings_manager
+from bludai.core.settings_manager import is_masked_secret, mask_secret, sanitize_error_message, settings_manager
 from bludai.core.vector_store import vector_store
 from bludai.core.workspace_manager import workspace_manager
 from bludai.engine.runtime import (
@@ -135,6 +135,24 @@ class SettingsRequest(BaseModel):
 class TestConnectionRequest(BaseModel):
     base_url: Optional[str] = None
     api_key: Optional[str] = None
+
+
+class ModelTestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model: str = Field(..., min_length=1, max_length=200)
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _validate_model(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("model must be a non-empty string")
+        clean = value.strip()
+        if not clean:
+            raise ValueError("model must not be empty")
+        if any(ch in clean for ch in ("\r", "\n", "\x00")):
+            raise ValueError("model contains invalid characters")
+        return clean
 
 
 class SessionUpdateRequest(BaseModel):
@@ -1106,11 +1124,16 @@ def get_models(refresh: bool = False):
         display_name = parts[-1]
         provider = parts[0] if len(parts) > 1 else "local"
 
-        tag = "Fast"
         low_mid = mid.lower()
-        if any(w in low_mid for w in ["pro", "opus", "high", "ultra", "thinking"]):
+        if any(w in low_mid for w in ("-medium", "_medium", "/medium")):
+            tag = "Medium"
+        elif any(w in low_mid for w in ("pro", "opus", "high", "ultra", "thinking")):
             tag = "High"
-        elif any(w in low_mid for w in ["flash", "mini", "lightning", "light", "small", "-low"]):
+        elif "medium" in low_mid:
+            tag = "Medium"
+        elif any(w in low_mid for w in ("flash", "mini", "lightning", "light", "small", "-low")):
+            tag = "Fast"
+        else:
             tag = "Fast"
 
         formatted.append(
@@ -1129,6 +1152,45 @@ def get_models(refresh: bool = False):
         "roles": models_manager.get_all_roles(),
         "total": len(formatted),
         "router_online": router_online,
+    }
+
+
+@app.post("/api/models/test")
+def test_model_endpoint(req: ModelTestRequest):
+    """Probe live inference for a single model against the configured 9Router endpoint."""
+    start_time = time.time()
+    raw = settings_manager.test_model_inference(model=req.model)
+    elapsed_ms = int((time.time() - start_time) * 1000)
+
+    raw_status = str(raw.get("status", "")).lower()
+    status = "ok" if raw_status in ("ok", "success") else "error"
+
+    raw_latency = raw.get("latency_ms")
+    try:
+        latency_ms = max(0, int(raw_latency)) if raw_latency is not None else elapsed_ms
+    except (TypeError, ValueError):
+        latency_ms = elapsed_ms
+
+    raw_http = raw.get("http_status")
+    try:
+        http_status = int(raw_http) if raw_http is not None else (200 if status == "ok" else None)
+    except (TypeError, ValueError):
+        http_status = 200 if status == "ok" else None
+
+    known_secrets = [
+        settings_manager.get_api_key(),
+        settings_manager.get_tavily_api_key(),
+        settings_manager.get_brave_api_key(),
+    ]
+    fallback_msg = f"OK ({latency_ms}ms)" if status == "ok" else "Model inference check failed"
+    message = sanitize_error_message(raw.get("message") or fallback_msg, known_secrets) or fallback_msg
+
+    return {
+        "model": req.model,
+        "status": status,
+        "latency_ms": latency_ms,
+        "http_status": http_status,
+        "message": message,
     }
 
 

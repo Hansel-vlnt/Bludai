@@ -1,6 +1,9 @@
 import os
 import json
+import re
+import socket
 import time
+import urllib.error
 import urllib.request
 from typing import Dict, Any, Optional
 
@@ -46,6 +49,56 @@ def is_masked_secret(value: Optional[str]) -> bool:
         return False
     clean = str(value).strip()
     return ("..." in clean and len(clean) <= 16) or set(clean) == {"*"}
+
+
+_SENSITIVE_PATTERNS = (
+    (re.compile(r"(?i)(authorization\s*:\s*)([^\r\n,;\"']+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(bearer\s+)([A-Za-z0-9._\-+/=]+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)((?:api[_-]?key|x-api-key|token|secret)\s*[:=]\s*['\"]?)([^\s'\",;{}]+)"), r"\1[REDACTED]"),
+    (
+        re.compile(
+            r"\b(?:sk-[A-Za-z0-9_\-]{8,}|tvly-[A-Za-z0-9_\-]{8,}|BSA[A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{12,}|gsk_[A-Za-z0-9_\-]{8,})\b"
+        ),
+        "[REDACTED]",
+    ),
+)
+
+
+def sanitize_error_message(message: Any, secrets: Optional[list] = None, max_len: int = 200) -> str:
+    """Collapse whitespace, strip any configured secrets/auth tokens, and cap length."""
+    text = re.sub(r"\s+", " ", str(message or "")).strip()
+    for secret in secrets or []:
+        clean_secret = str(secret or "").strip()
+        if len(clean_secret) >= 4:
+            text = text.replace(clean_secret, "[REDACTED]")
+    for pattern, repl in _SENSITIVE_PATTERNS:
+        text = pattern.sub(repl, text)
+    if len(text) > max_len:
+        text = text[: max_len - 3].rstrip() + "..."
+    return text
+
+
+def _extract_http_error_detail(raw_body: str) -> str:
+    clean = (raw_body or "").strip()
+    if not clean:
+        return ""
+    try:
+        parsed = json.loads(clean)
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                msg = err.get("message") or err.get("type") or err.get("code")
+                if msg:
+                    return str(msg)
+            elif isinstance(err, str) and err.strip():
+                return err.strip()
+            for field in ("detail", "message"):
+                val = parsed.get(field)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    except Exception:
+        pass
+    return clean
 
 class SettingsManager:
     def __init__(self):
@@ -248,16 +301,25 @@ class SettingsManager:
             }
 
 
-    def test_model_inference(self, model: str, base_url: Optional[str] = None, api_key: Optional[str] = None) -> Dict[str, Any]:
-        """Tests the actual connection by making a minimal chat completion request."""
+    def test_model_inference(
+        self,
+        model: str,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        timeout: float = 15.0,
+        max_tokens: int = 24,
+    ) -> Dict[str, Any]:
+        """Tests live model inference with a minimal chat completion ping."""
+        clean_model = str(model or "").strip()
         target_url = (base_url or self.get_base_url()).rstrip("/") + "/chat/completions"
         key = api_key if api_key is not None else self.get_api_key()
+        known_secrets = [key, self.get_api_key(), self.get_tavily_api_key(), self.get_brave_api_key()]
 
         payload = json.dumps({
-            "model": model,
+            "model": clean_model,
             "messages": [{"role": "user", "content": "ping"}],
-            "max_tokens": 100
-        }).encode('utf-8')
+            "max_tokens": max_tokens,
+        }).encode("utf-8")
 
         req = urllib.request.Request(target_url, data=payload, method="POST")
         req.add_header("Content-Type", "application/json")
@@ -266,60 +328,129 @@ class SettingsManager:
 
         start_time = time.time()
         try:
-            with urllib.request.urlopen(req, timeout=20.0) as response:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
                 latency_ms = int((time.time() - start_time) * 1000)
-                if response.status == 200:
-                    raw_body = response.read().decode("utf-8")
+                http_status = int(getattr(response, "status", 200) or 200)
+                if http_status == 200:
+                    raw_body = response.read().decode("utf-8", errors="replace")
                     clean_body = raw_body.replace("data: [DONE]", "").strip()
+                    answer = ""
                     try:
                         data = json.loads(clean_body)
-                        msg = data.get("choices", [{}])[0].get("message", {})
-                        answer = msg.get("content") or msg.get("reasoning") or ""
+                        if isinstance(data, dict) and data.get("error"):
+                            err_obj = data["error"]
+                            err_detail = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                            err_code = (
+                                err_obj.get("code")
+                                if isinstance(err_obj, dict) and isinstance(err_obj.get("code"), int)
+                                else http_status
+                            )
+                            return {
+                                "model": clean_model,
+                                "status": "error",
+                                "latency_ms": latency_ms,
+                                "http_status": err_code,
+                                "message": sanitize_error_message(err_detail or "Upstream error", known_secrets),
+                            }
+                        choices = data.get("choices") if isinstance(data, dict) else None
+                        msg = (
+                            choices[0].get("message", {})
+                            if isinstance(choices, list) and choices and isinstance(choices[0], dict)
+                            else {}
+                        )
+                        answer = msg.get("content") or msg.get("reasoning_content") or msg.get("reasoning") or ""
                     except json.JSONDecodeError:
-                        import re
-                        matches = re.findall(r'"(?:content|reasoning)"\s*:\s*"([^"]*)"', clean_body)
-                        if matches:
-                            answer = "".join(matches).replace("\\n", "\n")
+                        lines_answers = []
+                        for line in clean_body.splitlines():
+                            line_str = line.strip()
+                            if line_str.startswith("data:"):
+                                line_str = line_str[5:].strip()
+                            if line_str and line_str != "[DONE]":
+                                try:
+                                    chunk = json.loads(line_str)
+                                    c0 = (chunk.get("choices") or [{}])[0]
+                                    delta_obj = c0.get("delta") or {}
+                                    msg_obj = c0.get("message") or {}
+                                    delta = (
+                                        delta_obj.get("content")
+                                        or delta_obj.get("reasoning_content")
+                                        or delta_obj.get("reasoning")
+                                        or msg_obj.get("content")
+                                        or msg_obj.get("reasoning_content")
+                                    )
+                                    if delta:
+                                        lines_answers.append(str(delta))
+                                except Exception:
+                                    pass
+                        if lines_answers:
+                            answer = "".join(lines_answers)
                         else:
-                            lines_answers = []
-                            for line in clean_body.splitlines():
-                                line_str = line.strip()
-                                if line_str.startswith("data:"):
-                                    line_str = line_str[5:].strip()
-                                if line_str and line_str != "[DONE]":
-                                    try:
-                                        chunk = json.loads(line_str)
-                                        delta = (
-                                            chunk.get("choices", [{}])[0].get("delta", {}).get("content") or
-                                            chunk.get("choices", [{}])[0].get("delta", {}).get("reasoning") or
-                                            chunk.get("choices", [{}])[0].get("message", {}).get("content")
-                                        )
-                                        if delta:
-                                            lines_answers.append(delta)
-                                    except Exception:
-                                        pass
-                            answer = "".join(lines_answers) if lines_answers else ("Raw: " + clean_body[:50])
-                        
+                            matches = re.findall(r'"(?:content|reasoning_content|reasoning)"\s*:\s*"([^"]*)"', clean_body)
+                            answer = "".join(matches).replace("\\n", " ") if matches else ""
+
+                    snippet = sanitize_error_message(answer, known_secrets, max_len=80)
+                    msg_text = f"OK ({latency_ms}ms): {snippet}" if snippet else f"OK ({latency_ms}ms)"
                     return {
-                        "status": "success",
+                        "model": clean_model,
+                        "status": "ok",
                         "latency_ms": latency_ms,
-                        "message": f"Inference OK! ({latency_ms}ms) Response: {str(answer).strip()}"
+                        "http_status": http_status,
+                        "message": msg_text,
                     }
-                else:
-                    return {
-                        "status": "error",
-                        "message": f"HTTP {response.status}: {response.reason}"
-                    }
+                reason = getattr(response, "reason", "Unexpected status")
+                return {
+                    "model": clean_model,
+                    "status": "error",
+                    "latency_ms": latency_ms,
+                    "http_status": http_status,
+                    "message": sanitize_error_message(f"HTTP {http_status}: {reason}", known_secrets),
+                }
         except urllib.error.HTTPError as e:
-            err_body = e.read().decode('utf-8', errors='ignore')
+            latency_ms = int((time.time() - start_time) * 1000)
+            try:
+                err_body = e.read().decode("utf-8", errors="ignore")
+            except Exception:
+                err_body = ""
+            detail = _extract_http_error_detail(err_body)
+            raw_msg = f"HTTP {e.code}: {detail}" if detail else f"HTTP {e.code}: {e.reason}"
             return {
+                "model": clean_model,
                 "status": "error",
-                "message": f"HTTP Error {e.code}: {e.reason} - {err_body}"
+                "latency_ms": latency_ms,
+                "http_status": int(e.code),
+                "message": sanitize_error_message(raw_msg, known_secrets),
+            }
+        except (TimeoutError, socket.timeout):
+            latency_ms = int((time.time() - start_time) * 1000)
+            return {
+                "model": clean_model,
+                "status": "error",
+                "latency_ms": latency_ms,
+                "http_status": None,
+                "message": f"Request timed out after {int(timeout)}s",
+            }
+        except urllib.error.URLError as e:
+            latency_ms = int((time.time() - start_time) * 1000)
+            reason = getattr(e, "reason", e)
+            if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(reason).lower():
+                raw_msg = f"Request timed out after {int(timeout)}s"
+            else:
+                raw_msg = f"Connection failed: {reason}"
+            return {
+                "model": clean_model,
+                "status": "error",
+                "latency_ms": latency_ms,
+                "http_status": None,
+                "message": sanitize_error_message(raw_msg, known_secrets),
             }
         except Exception as e:
+            latency_ms = int((time.time() - start_time) * 1000)
             return {
+                "model": clean_model,
                 "status": "error",
-                "message": str(e)
+                "latency_ms": latency_ms,
+                "http_status": None,
+                "message": sanitize_error_message(str(e) or "Inference check failed", known_secrets),
             }
 
 settings_manager = SettingsManager()
