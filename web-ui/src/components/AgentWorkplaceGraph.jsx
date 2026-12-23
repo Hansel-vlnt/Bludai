@@ -141,12 +141,27 @@ function getModeStyle(mode) {
   };
 }
 
+const HIERARCHY_CARD_WIDTH = 216;
+const HIERARCHY_CARD_HEIGHT = 82;
+const HIERARCHY_MIN_GAP = 32;
+const HIERARCHY_MIN_SPACING = HIERARCHY_CARD_WIDTH + HIERARCHY_MIN_GAP; // 248px (>= cardWidth + 24px)
+const HIERARCHY_ROW_GAP = 144;
+
+const LIVE_CARD_WIDTH = 224;
+const LIVE_CARD_HEIGHT = 100;
+const LIVE_MIN_GAP = 32;
+const LIVE_MIN_SPACING = LIVE_CARD_WIDTH + LIVE_MIN_GAP; // 256px (>= cardWidth + 24px)
+const LEAD_LIVE_WIDTH = 280;
+const LEAD_LIVE_HEIGHT = 96;
+const LIVE_ROW_GAP = 166;
+
 /**
  * Compute deterministic hierarchical node coordinates & directed edges from
  * `capabilities.allowed_subagents` and `execution_mode`:
- *   Tier 0: Lead Orchestrator (root supervisor) + optional right-side Post-Processors
+ *   Tier 0: Lead Orchestrator (root supervisor) + Post-Processors to the right of Tier 0
  *   Tier 1..K: Delegated Sub-Supervisors and Workers (BFS/longest-path with cycle guard)
  *   Unassigned workers appear cleanly on the bottom tier without false delegation arrows.
+ * Enforces `spacing >= cardWidth + 24px` and computes an auto-fit zoom scale so 5+ workers never overlap or clip.
  */
 function buildHierarchicalTopology(rawAgents, dimensions, pendingInterrupt, activeAgentId, activeAgentProgress, isExecuting) {
   const sourceList = rawAgents && rawAgents.length > 0 ? rawAgents : DEFAULT_FALLBACK_AGENTS;
@@ -260,64 +275,100 @@ function buildHierarchicalTopology(rawAgents, dimensions, pendingInterrupt, acti
   }
 
   const sortedDepths = Array.from(tiers.keys()).sort((a, b) => a - b);
-  const tierCount = sortedDepths.length;
-  const usableTop = 74;
-  const usableBottom = dimensions.height - (pendingInterrupt ? 168 : 66);
-  const usableHeight = Math.max(220, usableBottom - usableTop);
+  const usableTop = 58;
+  const usableBottom = dimensions.height - (pendingInterrupt ? 176 : 56);
+  const usableHeight = Math.max(200, usableBottom - usableTop);
+  const usableWidth = Math.max(260, dimensions.width - 28);
 
-  // Reserve right flank for post-processors when viewport is wide enough
-  const hasPostProcessors = postProcessors.length > 0;
-  const sidePostLayout = hasPostProcessors && dimensions.width >= 760;
-  const mainAreaLeft = 24;
-  const mainAreaWidth = Math.max(360, sidePostLayout ? dimensions.width - 245 : dimensions.width - 48);
-  const mainCenterX = mainAreaLeft + mainAreaWidth / 2;
-
-  const totalVerticalRows = sidePostLayout ? tierCount : tierCount + (hasPostProcessors ? 1 : 0);
-  const rowGap = totalVerticalRows > 1 ? Math.max(106, Math.min(155, usableHeight / totalVerticalRows)) : 0;
-  const startY =
-    totalVerticalRows <= 1
-      ? usableTop + usableHeight / 2
-      : usableTop + Math.max(36, (usableHeight - rowGap * (totalVerticalRows - 1)) / 2);
-
-  const positionedNodes = [];
-  const positionById = new Map();
+  // Lay out in virtual coordinates centered around x = 0 first
+  const virtualNodes = [];
+  const virtualById = new Map();
 
   sortedDepths.forEach((depthKey, rowIdx) => {
     const rowNodes = tiers.get(depthKey);
-    const y = startY + rowIdx * rowGap;
+    const y = rowIdx * HIERARCHY_ROW_GAP;
     const count = rowNodes.length;
-    const maxSpacing = count > 1 ? Math.min(210, Math.max(158, (mainAreaWidth - 40) / count)) : 0;
-    const rowWidth = maxSpacing * (count - 1);
-    const firstX = mainCenterX - rowWidth / 2;
+    const spacing =
+      count > 1
+        ? Math.max(HIERARCHY_MIN_SPACING, Math.min(272, (usableWidth - 36) / count))
+        : 0;
+    const rowWidth = spacing * (count - 1);
+    const firstX = -rowWidth / 2;
 
     rowNodes.forEach((node, idx) => {
-      const x = count === 1 ? mainCenterX : firstX + idx * maxSpacing;
+      const x = count === 1 ? 0 : firstX + idx * spacing;
       const placed = { ...node, x, y };
-      positionedNodes.push(placed);
-      positionById.set(node.id, placed);
+      virtualNodes.push(placed);
+      virtualById.set(node.id, placed);
     });
   });
 
-  // Position post-processors (e.g., Citation Verifier)
-  const rootPlaced = positionById.get(rootNode.id);
+  // Place post-processors (e.g., Verifier) on Tier 0 cleanly to the right of root/Tier-0 nodes
+  // so the dashed LeadAgent -> Verifier edge stays strictly in Tier-0 whitespace above all workers.
+  const rootVirtual = virtualById.get(rootNode.id);
+  const tier0Nodes = virtualNodes.filter((n) => n.depth === 0);
+  const tier0MaxRight = tier0Nodes.reduce(
+    (maxR, n) => Math.max(maxR, n.x + HIERARCHY_CARD_WIDTH / 2),
+    HIERARCHY_CARD_WIDTH / 2
+  );
+  const postBaseY = rootVirtual ? rootVirtual.y : 0;
+
   postProcessors.forEach((pp, idx) => {
-    let x;
-    let y;
-    if (sidePostLayout) {
-      x = dimensions.width - 122;
-      const baseTop = rootPlaced ? rootPlaced.y : startY;
-      y = baseTop + idx * 108;
-    } else {
-      const rowY = startY + tierCount * rowGap;
-      const count = postProcessors.length;
-      const spacing = count > 1 ? Math.min(200, (mainAreaWidth - 40) / count) : 0;
-      x = mainCenterX - (spacing * (count - 1)) / 2 + idx * spacing;
-      y = rowY;
-    }
-    const placed = { ...pp, depth: tierCount, unassigned: false, x, y };
-    positionedNodes.push(placed);
-    positionById.set(pp.id, placed);
+    const x =
+      tier0MaxRight +
+      72 +
+      HIERARCHY_CARD_WIDTH / 2 +
+      idx * HIERARCHY_MIN_SPACING;
+    const placed = { ...pp, depth: 0, unassigned: false, x, y: postBaseY };
+    virtualNodes.push(placed);
+    virtualById.set(pp.id, placed);
   });
+
+  // Compute exact content bounding box in virtual coordinates
+  const halfW = HIERARCHY_CARD_WIDTH / 2;
+  const halfH = HIERARCHY_CARD_HEIGHT / 2;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const n of virtualNodes) {
+    minX = Math.min(minX, n.x - halfW);
+    maxX = Math.max(maxX, n.x + halfW);
+    minY = Math.min(minY, n.y - halfH);
+    maxY = Math.max(maxY, n.y + halfH);
+  }
+  if (!Number.isFinite(minX)) {
+    minX = -halfW;
+    maxX = halfW;
+    minY = -halfH;
+    maxY = halfH;
+  }
+
+  // Reserve extra headroom when a verification edge needs to arc over intervening Tier-0 nodes
+  const hasTier0Intervening = postProcessors.length > 1 || tier0Nodes.length > 1;
+  const topArcPad = hasTier0Intervening ? 36 : 0;
+  const padX = 24;
+  const padY = 18;
+  const contentWidth = Math.max(HIERARCHY_CARD_WIDTH + padX * 2, maxX - minX + padX * 2);
+  const contentHeight = Math.max(HIERARCHY_CARD_HEIGHT + padY * 2, maxY - (minY - topArcPad) + padY * 2);
+
+  const originX = dimensions.width / 2;
+  const originY = usableTop + usableHeight / 2;
+  const boundsCenterX = (minX + maxX) / 2;
+  const boundsCenterY = (minY - topArcPad + maxY) / 2;
+
+  // Translate virtual coordinates into viewport space centered at (originX, originY)
+  const positionedNodes = virtualNodes.map((n) => ({
+    ...n,
+    x: originX + (n.x - boundsCenterX),
+    y: originY + (n.y - boundsCenterY),
+  }));
+  const positionById = new Map(positionedNodes.map((n) => [n.id, n]));
+  const rootPlaced = positionById.get(rootNode.id);
+
+  // Auto-fit zoom so 5+ workers never clip on either side while preserving card spacing
+  const fitZoom = Math.max(0.45, Math.min(1, usableWidth / contentWidth, usableHeight / contentHeight));
+  const maxRightX = positionedNodes.reduce((acc, n) => Math.max(acc, n.x + halfW), originX + halfW);
 
   // Build directed SVG delegation edges + post-processor verification edges
   const edges = [];
@@ -341,11 +392,20 @@ function buildHierarchicalTopology(rawAgents, dimensions, pendingInterrupt, acti
     for (const pp of postProcessors) {
       const targetPp = positionById.get(pp.id);
       if (!targetPp) continue;
+      const hasIntervening = positionedNodes.some(
+        (n) =>
+          n.id !== rootPlaced.id &&
+          n.id !== targetPp.id &&
+          Math.abs(n.y - rootPlaced.y) < HIERARCHY_CARD_HEIGHT &&
+          n.x > Math.min(rootPlaced.x, targetPp.x) &&
+          n.x < Math.max(rootPlaced.x, targetPp.x)
+      );
       edges.push({
         id: `${rootPlaced.id}=>${targetPp.id}`,
         kind: 'verification',
         from: rootPlaced,
         to: targetPp,
+        hasIntervening,
         active: Boolean(isExecuting && targetPp.isActive),
         enabled: rootPlaced.enabled && targetPp.enabled,
       });
@@ -356,26 +416,132 @@ function buildHierarchicalTopology(rawAgents, dimensions, pendingInterrupt, acti
     rootNode: rootPlaced,
     nodes: positionedNodes,
     edges,
-    sidePostLayout,
+    fitZoom,
+    originX,
+    originY,
+    maxRightX,
+    contentWidth,
+    contentHeight,
   };
 }
 
-function buildEdgePath(edge, sidePostLayout) {
-  const { from, to, kind } = edge;
-  if (kind === 'verification' && sidePostLayout) {
-    const startX = from.x + 92;
+function buildEdgePath(edge, maxRightX) {
+  const { from, to, kind, hasIntervening } = edge;
+  const halfW = HIERARCHY_CARD_WIDTH / 2;
+  const halfH = HIERARCHY_CARD_HEIGHT / 2;
+
+  if (kind === 'verification') {
+    // Same-tier (Tier 0) horizontal route strictly above all worker tiers
+    if (Math.abs(from.y - to.y) < 4) {
+      if (hasIntervening) {
+        const startX = from.x;
+        const startY = from.y - halfH;
+        const endX = to.x;
+        const endY = to.y - halfH;
+        const midX = (startX + endX) / 2;
+        const arcY = startY - 46;
+        return `M ${startX} ${startY} Q ${midX} ${arcY} ${endX} ${endY}`;
+      }
+      const startX = from.x + halfW;
+      const startY = from.y;
+      const endX = to.x - halfW;
+      const endY = to.y;
+      return `M ${startX} ${startY} L ${endX} ${endY}`;
+    }
+    // Cross-tier fallback: route around the right outer gutter so the line never crosses behind worker cards
+    const startX = from.x + halfW;
     const startY = from.y;
-    const endX = to.x - 92;
+    const endX = to.x + halfW;
     const endY = to.y;
-    const midX = (startX + endX) / 2;
-    return `M ${startX} ${startY} C ${midX} ${startY}, ${midX} ${endY}, ${endX} ${endY}`;
+    const gutterX = Math.max(maxRightX, Math.max(startX, endX)) + 36;
+    return `M ${startX} ${startY} C ${gutterX} ${startY}, ${gutterX} ${endY}, ${endX} ${endY}`;
   }
+
   const startX = from.x;
-  const startY = from.y + 34;
+  const startY = from.y + halfH;
   const endX = to.x;
-  const endY = to.y - 34;
+  const endY = to.y - halfH;
   const midY = (startY + endY) / 2;
   return `M ${startX} ${startY} C ${startX} ${midY}, ${endX} ${midY}, ${endX} ${endY}`;
+}
+
+/**
+ * Compute top-down live parallel execution layout:
+ *   Tier 0 (top): Lead Orchestrator
+ *   Tier 1 (bottom): Parallel Subagent lanes with spacing >= cardWidth + 24px + auto-fit zoom
+ */
+function buildLiveTopDownLayout(liveSubagents, dimensions, pendingInterrupt) {
+  const usableTop = 58;
+  const usableBottom = dimensions.height - (pendingInterrupt ? 176 : 56);
+  const usableHeight = Math.max(220, usableBottom - usableTop);
+  const usableWidth = Math.max(260, dimensions.width - 28);
+  const originX = dimensions.width / 2;
+  const originY = usableTop + usableHeight / 2;
+
+  const count = liveSubagents.length;
+  const spacing =
+    count > 1
+      ? Math.max(LIVE_MIN_SPACING, Math.min(284, (usableWidth - 36) / count))
+      : 0;
+  const rowWidth = spacing * (count - 1);
+  const firstX = -rowWidth / 2;
+
+  const leadVirtual = { x: 0, y: 0 };
+  const subVirtuals = liveSubagents.map((item, i) => {
+    const tools = Array.isArray(item.tools) ? item.tools : [];
+    const runningTool = [...tools].reverse().find((t) => t.status === 'running');
+    const latestTool = runningTool || tools[tools.length - 1] || null;
+    return {
+      id: item.subagent_id,
+      subagent: item,
+      latestTool,
+      isRunning: item.status === 'running',
+      x: count === 1 ? 0 : firstX + i * spacing,
+      y: LIVE_ROW_GAP,
+    };
+  });
+
+  const minX = Math.min(
+    leadVirtual.x - LEAD_LIVE_WIDTH / 2,
+    ...subVirtuals.map((n) => n.x - LIVE_CARD_WIDTH / 2)
+  );
+  const maxX = Math.max(
+    leadVirtual.x + LEAD_LIVE_WIDTH / 2,
+    ...subVirtuals.map((n) => n.x + LIVE_CARD_WIDTH / 2)
+  );
+  const minY = leadVirtual.y - LEAD_LIVE_HEIGHT / 2;
+  const maxY = count > 0 ? LIVE_ROW_GAP + LIVE_CARD_HEIGHT / 2 : leadVirtual.y + LEAD_LIVE_HEIGHT / 2;
+
+  const padX = 24;
+  const padY = 18;
+  const contentWidth = Math.max(LEAD_LIVE_WIDTH + padX * 2, maxX - minX + padX * 2);
+  const contentHeight = Math.max(LEAD_LIVE_HEIGHT + padY * 2, maxY - minY + padY * 2);
+
+  const boundsCenterX = (minX + maxX) / 2;
+  const boundsCenterY = (minY + maxY) / 2;
+
+  const leadNode = {
+    x: originX + (leadVirtual.x - boundsCenterX),
+    y: originY + (leadVirtual.y - boundsCenterY),
+  };
+
+  const nodes = subVirtuals.map((n) => ({
+    ...n,
+    x: originX + (n.x - boundsCenterX),
+    y: originY + (n.y - boundsCenterY),
+  }));
+
+  const fitZoom = Math.max(0.45, Math.min(1, usableWidth / contentWidth, usableHeight / contentHeight));
+
+  return {
+    leadNode,
+    nodes,
+    fitZoom,
+    originX,
+    originY,
+    contentWidth,
+    contentHeight,
+  };
 }
 
 export default function AgentWorkplaceGraph({
@@ -459,53 +625,35 @@ export default function AgentWorkplaceGraph({
     [agents, dimensions, pendingInterrupt, activeAgentId, activeAgentProgress, isExecuting]
   );
 
-  // Orbital live execution view center & coordinates
-  const center = useMemo(
-    () => ({
-      x: dimensions.width / 2,
-      y: dimensions.height / 2 - (pendingInterrupt ? 65 : 12),
-    }),
-    [dimensions, pendingInterrupt]
+  // Top-down live execution layout (Lead Orchestrator -> Subagents)
+  const liveLayout = useMemo(
+    () => buildLiveTopDownLayout(liveSubagents, dimensions, pendingInterrupt),
+    [liveSubagents, dimensions, pendingInterrupt]
   );
 
-  const liveOrbitalNodes = useMemo(() => {
-    if (!showLiveSubagentMode) return [];
-    const count = liveSubagents.length;
-    if (count === 0) return [];
+  const activeFitZoom = showLiveSubagentMode ? liveLayout.fitZoom : hierarchy.fitZoom;
+  const effectiveZoom = activeFitZoom * zoom;
+  const transformOriginX = showLiveSubagentMode ? liveLayout.originX : hierarchy.originX;
+  const transformOriginY = showLiveSubagentMode ? liveLayout.originY : hierarchy.originY;
 
-    const maxRx = Math.max(85, dimensions.width / 2 - 120);
-    const rx = Math.min(Math.max(dimensions.width * 0.34, 120), Math.min(maxRx, 300));
-    const maxRy = pendingInterrupt
-      ? Math.max(55, Math.min(dimensions.height / 2 - 115, 95))
-      : Math.max(65, Math.min(dimensions.height / 2 - 85, 165));
-    const ry = Math.min(Math.max(dimensions.height * 0.27, 65), maxRy);
-
-    const canonical2 = [-Math.PI, 0];
-    const canonical3 = [-Math.PI / 2, Math.PI / 6, (5 * Math.PI) / 6];
-    const canonical4 = [-Math.PI * 0.75, -Math.PI * 0.25, Math.PI * 0.25, Math.PI * 0.75];
-
-    return liveSubagents.map((item, i) => {
-      let angle;
-      if (count === 1) angle = -Math.PI / 2;
-      else if (count === 2) angle = canonical2[i];
-      else if (count === 3) angle = canonical3[i];
-      else if (count === 4) angle = canonical4[i];
-      else angle = -Math.PI * 0.65 + (i * 2 * Math.PI) / count;
-
-      const tools = Array.isArray(item.tools) ? item.tools : [];
-      const runningTool = [...tools].reverse().find((t) => t.status === 'running');
-      const latestTool = runningTool || tools[tools.length - 1] || null;
-      return {
-        id: item.subagent_id,
-        subagent: item,
-        latestTool,
-        isRunning: item.status === 'running',
-        x: center.x + rx * Math.cos(angle),
-        y: center.y + ry * Math.sin(angle),
-        angle,
-      };
-    });
-  }, [showLiveSubagentMode, liveSubagents, center, dimensions, pendingInterrupt]);
+  // Non-passive wheel handler for smooth zoom & horizontal trackpad/Shift+wheel scrolling
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return undefined;
+    const onWheel = (e) => {
+      if (e.target.closest('.interactive-approval') || e.target.closest('.subagent-inspector')) return;
+      e.preventDefault();
+      if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        const dx = Math.abs(e.deltaX) > 0 ? e.deltaX : e.deltaY;
+        setPan((prev) => ({ ...prev, x: prev.x - dx }));
+        return;
+      }
+      const zoomFactor = e.deltaY < 0 ? 1.08 : 0.92;
+      setZoom((prev) => Math.min(Math.max(prev * zoomFactor, 0.45), 2.2));
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
 
   // Peer-to-peer arc during live execution in hierarchy mode
   const peerDelegationVector = useMemo(() => {
@@ -526,6 +674,7 @@ export default function AgentWorkplaceGraph({
   }, [showLiveSubagentMode, isExecuting, peerDelegation, hierarchy.nodes]);
 
   const runningSubagentCount = liveSubagents.filter((s) => s.status === 'running').length;
+  const completedSubagentCount = liveSubagents.filter((s) => s.status === 'completed').length;
   const inspectedSubagent = activeInspectedSubagentId ? liveTrace?.subagents?.[activeInspectedSubagentId] || null : null;
   const realRosterNodes = hierarchy.nodes.filter((n) => !n.isVirtual);
   const enabledCount = realRosterNodes.filter((n) => n.enabled).length;
@@ -589,13 +738,6 @@ export default function AgentWorkplaceGraph({
 
   const handleTouchEnd = () => setIsDragging(false);
 
-  const handleWheel = (e) => {
-    if (e.target.closest('.interactive-approval') || e.target.closest('.subagent-inspector')) return;
-    e.preventDefault();
-    const zoomFactor = e.deltaY < 0 ? 1.08 : 0.92;
-    setZoom((prev) => Math.min(Math.max(prev * zoomFactor, 0.4), 1.8));
-  };
-
   const resetView = () => {
     setPan({ x: 0, y: 0 });
     setZoom(1);
@@ -618,7 +760,6 @@ export default function AgentWorkplaceGraph({
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
-      onWheel={handleWheel}
       className="relative w-full h-full min-h-[360px] bg-[#0c0d12] overflow-hidden select-none cursor-grab active:cursor-grabbing font-mono rounded-xl border border-white/[0.08]"
     >
       {/* Top HUD Controls Strip */}
@@ -630,13 +771,23 @@ export default function AgentWorkplaceGraph({
             ) : (
               <GitBranch size={12} className="shrink-0" aria-hidden="true" />
             )}
-            <span className="hidden sm:inline">{showLiveSubagentMode ? 'live parallel trace' : 'agent hierarchy'}</span>
+            <span className="hidden sm:inline">
+              {showLiveSubagentMode
+                ? runningSubagentCount > 0 || isExecuting
+                  ? 'live parallel trace'
+                  : 'completed parallel trace'
+                : 'agent hierarchy'}
+            </span>
             <span className="sm:hidden">{showLiveSubagentMode ? 'trace' : 'dag'}</span>
           </span>
           <span className="text-zinc-600" aria-hidden="true">|</span>
-          <span className="text-zinc-400 font-mono text-[10px] sm:text-[11px]">
+          <span className="text-zinc-400 font-mono text-[10px] sm:text-[11px]" data-testid="graph-hud-count">
             {showLiveSubagentMode
-              ? `${runningSubagentCount} running / ${liveSubagents.length} total`
+              ? runningSubagentCount > 0
+                ? `${runningSubagentCount} running / ${liveSubagents.length} total`
+                : completedSubagentCount === liveSubagents.length
+                  ? `${liveSubagents.length} completed`
+                  : `${liveSubagents.length} ${liveSubagents.length === 1 ? 'subagent' : 'subagents'}`
               : `${enabledCount}/${realRosterNodes.length} enabled`}
           </span>
         </div>
@@ -665,11 +816,11 @@ export default function AgentWorkplaceGraph({
             </div>
           )}
 
-          {/* Zoom & Reset Controls */}
+          {/* Zoom & Fit Controls */}
           <div className="flex items-center gap-0.5 bg-[#14161d] border border-white/10 rounded-lg p-0.5 text-zinc-300">
             <button
               type="button"
-              onClick={() => setZoom((prev) => Math.min(prev * 1.15, 1.8))}
+              onClick={() => setZoom((prev) => Math.min(prev * 1.15, 2.2))}
               className="p-1 hover:text-white hover:bg-white/5 rounded transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400"
               aria-label="Zoom In"
               title="Zoom In"
@@ -678,7 +829,7 @@ export default function AgentWorkplaceGraph({
             </button>
             <button
               type="button"
-              onClick={() => setZoom((prev) => Math.max(prev * 0.85, 0.4))}
+              onClick={() => setZoom((prev) => Math.max(prev * 0.85, 0.45))}
               className="p-1 hover:text-white hover:bg-white/5 rounded transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400"
               aria-label="Zoom Out"
               title="Zoom Out"
@@ -688,11 +839,12 @@ export default function AgentWorkplaceGraph({
             <button
               type="button"
               onClick={resetView}
-              className="px-1.5 py-0.5 text-[10px] hover:text-white hover:bg-white/5 rounded transition-colors cursor-pointer font-mono focus-visible:outline-2 focus-visible:outline-cyan-400"
+              className="px-1.5 py-0.5 text-[10px] hover:text-white hover:bg-white/5 rounded transition-colors cursor-pointer font-mono inline-flex items-center gap-1 focus-visible:outline-2 focus-visible:outline-cyan-400"
               aria-label="Reset View"
-              title="Reset View"
+              title="Fit to View"
             >
               <RotateCcw size={11} />
+              <span className="hidden sm:inline">{Math.round(effectiveZoom * 100)}%</span>
             </button>
           </div>
         </div>
@@ -702,8 +854,8 @@ export default function AgentWorkplaceGraph({
       <div
         className="w-full h-full origin-center transition-transform duration-75"
         style={{
-          transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-          transformOrigin: `${center.x}px ${center.y}px`,
+          transform: `translate(${pan.x}px, ${pan.y}px) scale(${effectiveZoom})`,
+          transformOrigin: `${transformOriginX}px ${transformOriginY}px`,
         }}
       >
         {/* SVG Edges Layer */}
@@ -722,9 +874,14 @@ export default function AgentWorkplaceGraph({
 
           {showLiveSubagentMode ? (
             <>
-              {liveOrbitalNodes.map((node) => {
-                const pathOut = `M ${center.x} ${center.y} L ${node.x} ${node.y}`;
-                const pathIn = `M ${node.x} ${node.y} L ${center.x} ${center.y}`;
+              {liveLayout.nodes.map((node) => {
+                const startX = liveLayout.leadNode.x;
+                const startY = liveLayout.leadNode.y + LEAD_LIVE_HEIGHT / 2;
+                const endX = node.x;
+                const endY = node.y - LIVE_CARD_HEIGHT / 2;
+                const midY = (startY + endY) / 2;
+                const pathOut = `M ${startX} ${startY} C ${startX} ${midY}, ${endX} ${midY}, ${endX} ${endY}`;
+                const pathIn = `M ${endX} ${endY} C ${endX} ${midY}, ${startX} ${midY}, ${startX} ${startY}`;
                 const colors = getSubagentColors(node.subagent.status);
                 const hasDataFlow = isExecuting && node.isRunning;
 
@@ -736,7 +893,8 @@ export default function AgentWorkplaceGraph({
                       stroke={colors.stroke}
                       strokeWidth={node.isRunning ? '2' : '1.5'}
                       strokeDasharray={node.isRunning ? '4 4' : '3 5'}
-                      opacity={node.isRunning ? '1' : '0.8'}
+                      opacity={node.isRunning ? '1' : '0.85'}
+                      markerEnd={node.isRunning ? 'url(#delegation-arrow-active)' : node.subagent.status === 'completed' ? 'url(#verify-arrow)' : 'url(#delegation-arrow)'}
                     />
                     {hasDataFlow && (
                       <>
@@ -772,7 +930,7 @@ export default function AgentWorkplaceGraph({
               )}
 
               {hierarchy.edges.map((edge) => {
-                const pathD = buildEdgePath(edge, hierarchy.sidePostLayout);
+                const pathD = buildEdgePath(edge, hierarchy.maxRightX);
                 const isVerify = edge.kind === 'verification';
                 const strokeColor = edge.active
                   ? '#f59e0b'
@@ -788,7 +946,7 @@ export default function AgentWorkplaceGraph({
                     : 'url(#delegation-arrow)';
 
                 return (
-                  <g key={edge.id} data-edge={edge.id}>
+                  <g key={edge.id} data-edge={edge.id} data-edge-kind={edge.kind}>
                     <path
                       d={pathD}
                       fill="none"
@@ -813,41 +971,47 @@ export default function AgentWorkplaceGraph({
         {/* HTML Nodes Layer */}
         {showLiveSubagentMode ? (
           <>
-            {/* Center Lead Orchestrator Node in Live Mode */}
+            {/* Top-Tier Lead Orchestrator Node in Live Mode */}
             <div
+              data-testid="graph-lead-node"
               className="absolute transform -translate-x-1/2 -translate-y-1/2 z-30 select-none"
-              style={{ left: `${center.x}px`, top: `${center.y}px` }}
+              style={{ left: `${liveLayout.leadNode.x}px`, top: `${liveLayout.leadNode.y}px` }}
             >
               <div
                 className={`bg-[#121319] border ${
                   isExecuting ? 'border-cyan-400 bg-[#141824] ring-1 ring-cyan-400/35' : 'border-zinc-700/80'
-                } rounded-xl px-4 py-2.5 shadow-xl shadow-black/80 flex flex-col items-center gap-0.5 min-w-[180px] text-center`}
+                } rounded-xl px-4 py-2.5 shadow-xl shadow-black/80 flex flex-col items-center gap-1 min-w-[248px] max-w-[360px] text-center`}
               >
-                <div className="flex items-center gap-1.5 text-xs font-semibold tracking-wide">
+                <div className="flex items-center gap-1.5 text-xs font-semibold tracking-wide whitespace-nowrap">
                   <span className="text-cyan-400 font-bold text-xs leading-none" aria-hidden="true">
                     &#9670;
                   </span>
                   <span className="text-zinc-100 text-xs font-mono">Lead Orchestrator</span>
                 </div>
-                <div className="text-[11px] text-cyan-400 font-mono font-medium">
+                <div className="text-[11px] text-cyan-400 font-mono font-medium whitespace-nowrap">
                   {liveSubagents.length} parallel {liveSubagents.length === 1 ? 'lane' : 'lanes'}
                 </div>
-                <div className="flex items-center gap-1.5 mt-0.5 text-[10px]">
+                <div
+                  data-testid="graph-lead-summary"
+                  className="flex items-center justify-center gap-1.5 mt-0.5 text-[10px] leading-snug whitespace-normal break-words"
+                >
                   {isExecuting ? (
                     <>
-                      <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" aria-hidden="true" />
-                      <span className="text-cyan-300 font-mono">
-                        {runningSubagentCount > 0
-                          ? `${runningSubagentCount} active`
-                          : liveTrace?.verifier?.status === 'running'
-                            ? 'verifying citations'
-                            : 'coordinating'}
+                      <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse shrink-0" aria-hidden="true" />
+                      <span className="text-cyan-200 font-mono">
+                        {liveStatus
+                          ? liveStatus
+                          : runningSubagentCount > 0
+                            ? `${runningSubagentCount} active`
+                            : liveTrace?.verifier?.status === 'running'
+                              ? 'verifying citations'
+                              : 'coordinating'}
                       </span>
                     </>
                   ) : (
                     <>
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
-                      <span className="text-zinc-400 font-mono">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" aria-hidden="true" />
+                      <span className="text-zinc-300 font-mono">
                         {liveTrace?.verifier?.status === 'completed' ? 'citations verified' : 'completed'}
                       </span>
                     </>
@@ -856,8 +1020,8 @@ export default function AgentWorkplaceGraph({
               </div>
             </div>
 
-            {/* Live Parallel Subagent Nodes */}
-            {liveOrbitalNodes.map((node) => {
+            {/* Bottom-Tier Live Parallel Subagent Nodes */}
+            {liveLayout.nodes.map((node) => {
               const sub = node.subagent;
               const colors = getSubagentColors(sub.status);
               const isSelected = activeInspectedSubagentId === sub.subagent_id;
@@ -878,12 +1042,12 @@ export default function AgentWorkplaceGraph({
                   <div
                     className={`border ${colors.border} ${
                       isSelected ? 'ring-2 ring-cyan-400/70' : ''
-                    } rounded-lg px-3 py-2.5 w-[205px] shadow-xl shadow-black/80 transition-colors flex flex-col gap-1.5`}
+                    } rounded-lg px-3 py-2.5 w-[224px] shadow-xl shadow-black/80 transition-colors flex flex-col gap-1.5`}
                   >
                     <div className="flex items-center justify-between gap-2 min-w-0">
-                      <span className="text-xs font-semibold text-zinc-100 truncate">{sub.role}</span>
+                      <span className="text-xs font-sans font-semibold text-zinc-100 truncate">{sub.role}</span>
                       <span
-                        className={`inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${colors.badge}`}
+                        className={`inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded border shrink-0 ${colors.badge}`}
                       >
                         {sub.status === 'running' && (
                           <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" aria-hidden="true" />
@@ -893,7 +1057,7 @@ export default function AgentWorkplaceGraph({
                     </div>
 
                     {sub.objective && (
-                      <p className="text-[10px] text-zinc-400 truncate leading-snug">{sub.objective}</p>
+                      <p className="text-[10px] font-sans text-zinc-300 line-clamp-2 leading-snug">{sub.objective}</p>
                     )}
 
                     <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/[0.06] text-[10px]">
@@ -922,18 +1086,20 @@ export default function AgentWorkplaceGraph({
 
             const content = (
               <div
-                className={`border ${cardBorder} rounded-lg px-3 py-2 w-[178px] shadow-lg shadow-black/70 transition-colors flex flex-col gap-1`}
+                className={`border ${cardBorder} rounded-lg px-3 py-2.5 w-[216px] shadow-lg shadow-black/70 transition-colors flex flex-col gap-1`}
               >
                 <div className="flex items-center justify-between gap-1.5 min-w-0">
-                  <span className="text-xs font-semibold text-zinc-100 truncate flex items-center gap-1.5">
+                  <span className="text-xs font-sans font-semibold text-zinc-100 flex items-center gap-1.5 min-w-0">
                     {node.mode === 'post_processor' ? (
                       <ShieldCheck size={12} className="text-emerald-400 shrink-0" aria-hidden="true" />
                     ) : node.mode === 'supervisor' ? (
                       <Cpu size={12} className="text-cyan-400 shrink-0" aria-hidden="true" />
                     ) : null}
-                    <span className="truncate">{node.name}</span>
+                    <span data-testid={`graph-agent-name-${node.id}`} className="truncate">
+                      {node.name}
+                    </span>
                   </span>
-                  <span className={`text-[9px] px-1.5 py-0.5 rounded border shrink-0 ${modeStyle.badge}`}>
+                  <span className={`text-[9px] font-mono px-1.5 py-0.5 rounded border shrink-0 ${modeStyle.badge}`}>
                     {modeStyle.label}
                   </span>
                 </div>

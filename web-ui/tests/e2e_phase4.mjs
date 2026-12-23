@@ -916,9 +916,29 @@ async function waitForHttp(url, timeoutMs = 15000) {
   throw new Error(`Timed out waiting for ${url}`);
 }
 
+function listenWithFallback(server, preferredPort) {
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      if (err && err.code === 'EADDRINUSE' && preferredPort !== 0) {
+        server.removeListener('error', onError);
+        server.listen(0, '127.0.0.1', () => {
+          resolve(server.address().port);
+        });
+        return;
+      }
+      reject(err);
+    };
+    server.once('error', onError);
+    server.listen(preferredPort, '127.0.0.1', () => {
+      server.removeListener('error', onError);
+      resolve(server.address().port);
+    });
+  });
+}
+
 async function main() {
   const backend = createMockBackend();
-  await new Promise((resolve) => backend.listen(API_PORT, '127.0.0.1', resolve));
+  const actualApiPort = await listenWithFallback(backend, API_PORT);
 
   const viteProc = spawn(process.execPath, ['node_modules/vite/bin/vite.js', 'preview', '--port', String(WEB_PORT), '--strictPort', '--host', '127.0.0.1'], {
     cwd: process.cwd(),
@@ -935,6 +955,21 @@ async function main() {
     await waitForHttp(`http://127.0.0.1:${WEB_PORT}/`);
     browser = await chromium.launch({ headless: true });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+
+    if (actualApiPort !== API_PORT) {
+      await page.addInitScript((mockPort) => {
+        const origFetch = window.fetch.bind(window);
+        window.fetch = (input, init) => {
+          if (typeof input === 'string' && input.startsWith('http://localhost:8000/')) {
+            return origFetch(input.replace('http://localhost:8000/', `http://127.0.0.1:${mockPort}/`), init);
+          }
+          if (input instanceof Request && input.url.startsWith('http://localhost:8000/')) {
+            return origFetch(new Request(input.url.replace('http://localhost:8000/', `http://127.0.0.1:${mockPort}/`), input), init);
+          }
+          return origFetch(input, init);
+        };
+      }, actualApiPort);
+    }
 
     page.on('pageerror', (err) => pageErrors.push(err.message));
     page.on('console', (msg) => {
@@ -955,7 +990,7 @@ async function main() {
     assert.equal(await page.locator('[data-testid="thinking-block"]').count(), 0, 'Direct fast-path must NOT render ThinkingBlock');
     assert.equal(recorded.streamRequests[0].lead_model, 'ag/gemini-4-hydrogen-high', 'Stream request must send active lead_model');
     assert.ok((await page.locator('[data-testid="router-status-badge"]').textContent()).includes('3 Models'), 'Online router badge must show live model count');
-    console.log('PASS [1/9]: Direct fast-path renders without fake ThinkingBlock and sends lead_model');
+    console.log('PASS [1/10]: Direct fast-path renders without fake ThinkingBlock and sends lead_model');
 
     // --- Scenario 2: Parallel multi-subagent stream + Constellation Graph + Telemetry + Artifact Preview ---
     const startedPromise = new Promise((resolve) => {
@@ -974,12 +1009,32 @@ async function main() {
     assert.equal(await grepToolPill.getAttribute('data-tool-status'), 'running');
     assert.ok((await grepToolPill.textContent()).includes('Code Search'), 'grep_search must render as Code Search');
 
-    // Check Fleet Graph renders live parallel subagents and has zero mock buttons
+    // Check Fleet Graph renders live parallel subagents top-down with unclipped Lead summary and zero mock buttons
     await page.getByRole('button', { name: /Fleet Graph/i }).click();
+    await page.waitForSelector('[data-testid="graph-lead-node"]');
     await page.waitForSelector('[data-testid="graph-subagent-node-sub_1"]');
     await page.waitForSelector('[data-testid="graph-subagent-node-sub_2"]');
     assert.equal(await page.locator('button:has-text("p2p vector")').count(), 0, 'p2p vector mock button must be removed');
     assert.equal(await page.locator('button:has-text("test approval")').count(), 0, 'test approval mock button must be removed');
+    const liveBadgeText = await page.locator('[data-testid="fleet-graph-status-badge"]').textContent();
+    assert.ok(liveBadgeText.includes('2 Live Subagents'), `Expected '2 Live Subagents' while running, got: ${liveBadgeText}`);
+
+    const liveGeom = await page.evaluate(() => {
+      const lead = document.querySelector('[data-testid="graph-lead-node"]')?.getBoundingClientRect();
+      const s1 = document.querySelector('[data-testid="graph-subagent-node-sub_1"]')?.getBoundingClientRect();
+      const s2 = document.querySelector('[data-testid="graph-subagent-node-sub_2"]')?.getBoundingClientRect();
+      const summary = document.querySelector('[data-testid="graph-lead-summary"]');
+      return {
+        lead,
+        s1,
+        s2,
+        summaryClipped: summary ? summary.scrollWidth > summary.clientWidth + 2 || summary.scrollHeight > summary.clientHeight + 2 : true,
+      };
+    });
+    assert.ok(liveGeom.lead && liveGeom.s1 && liveGeom.s2, 'Live lead and subagent nodes must have bounding boxes');
+    assert.ok(liveGeom.lead.bottom <= liveGeom.s1.top + 2 && liveGeom.lead.bottom <= liveGeom.s2.top + 2, 'Live Fleet Graph must be oriented top-down (Lead above Subagents)');
+    assert.ok(liveGeom.s1.right + 16 <= liveGeom.s2.left || liveGeom.s2.right + 16 <= liveGeom.s1.left, 'Live subagent nodes must not overlap horizontally');
+    assert.equal(liveGeom.summaryClipped, false, 'Lead Orchestrator summary text must not clip during execution');
 
     // Inspect live subagent popover + Escape dismiss
     await page.click('[data-testid="graph-subagent-node-sub_1"]');
@@ -993,6 +1048,15 @@ async function main() {
     releaseParallelStream();
 
     await page.waitForSelector('text=Parallel synthesis complete [server.py:L42].');
+
+    // Verify post-run Fleet Graph header badge changes from Live Subagent(s) to Completed Subagents when running === 0
+    await page.getByRole('button', { name: /Fleet Graph/i }).click();
+    const postRunBadgeText = await page.locator('[data-testid="fleet-graph-status-badge"]').textContent();
+    assert.ok(
+      postRunBadgeText.includes('2 Completed Subagents') && !postRunBadgeText.includes('Live Subagent'),
+      `Expected post-run badge to read '2 Completed Subagents', got: ${postRunBadgeText}`
+    );
+    await page.getByRole('button', { name: /Task Stream/i }).click();
     const thinkingBlock = page.locator('[data-testid="thinking-block"]').first();
     await thinkingBlock.waitFor();
 
@@ -1028,7 +1092,7 @@ async function main() {
     await page.waitForSelector('[data-testid="artifact-preview-content"]', { state: 'detached' });
     // Close TelemetryPanel
     await page.keyboard.press('Control+b');
-    console.log('PASS [2/9]: Parallel lanes, Constellation Graph live nodes/popover, collapsed ThinkingBlock, Telemetry & Artifact Preview modal');
+    console.log('PASS [2/10]: Parallel lanes, Constellation Graph live nodes/popover, collapsed ThinkingBlock, Telemetry & Artifact Preview modal');
 
     // --- Scenario 3: Reload session restores ThinkingBlock from /history & filters system role ---
     await page.goto(`http://127.0.0.1:${WEB_PORT}/?thread=hist_thread_1`, { waitUntil: 'networkidle' });
@@ -1040,7 +1104,7 @@ async function main() {
     const histBlock = page.locator('[data-testid="thinking-block"]').first();
     await histBlock.waitFor();
     assert.equal(await histBlock.locator('button[aria-expanded]').first().getAttribute('aria-expanded'), 'false');
-    console.log('PASS [3/9]: Session reload restores ThinkingBlock from /history, preserves code <think>, avoids <pre>-in-<p>, and filters system bubbles');
+    console.log('PASS [3/10]: Session reload restores ThinkingBlock from /history, preserves code <think>, avoids <pre>-in-<p>, and filters system bubbles');
 
     // --- Scenario 4: Settings v2 fields + masked secret preservation + show_thinking = false ---
     await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
@@ -1069,7 +1133,7 @@ async function main() {
     assert.equal(savedPayload.tavily_api_key, undefined, 'Untouched masked tavily_api_key must NOT be sent');
     // ThinkingBlock must now be hidden
     assert.equal(await page.locator('[data-testid="thinking-block"]').count(), 0, 'ThinkingBlock must hide when show_thinking=false');
-    console.log('PASS [4/9]: Settings v2 fields, masked secret preservation, and show_thinking=false hides ThinkingBlock');
+    console.log('PASS [4/10]: Settings v2 fields, masked secret preservation, and show_thinking=false hides ThinkingBlock');
 
     // --- Scenario 5: Stop button aborts stream, sends POST /api/chat/stop, and hides ThinkingIndicator when show_thinking=false ---
     await page.fill('textarea', 'Start long running task');
@@ -1091,7 +1155,7 @@ async function main() {
     await page.waitForSelector('[data-testid="send-button"]');
     assert.equal(await page.locator('textarea').isDisabled(), false, 'New Orchestration must unlock textarea immediately');
     assert.equal(await page.locator('text=Execution stopped by user.').count(), 0, 'Aborted prior run must not bleed into new chat');
-    console.log('PASS [5/9]: Stop button and New Orchestration abort cleanly, post /api/chat/stop, unlock textarea, and hide ThinkingIndicator');
+    console.log('PASS [5/10]: Stop button and New Orchestration abort cleanly, post /api/chat/stop, unlock textarea, and hide ThinkingIndicator');
 
     // --- Scenario 6: Interrupt approval [2] Yes, don't ask again sends always_allow + scope ---
     await page.fill('textarea', 'Please run pytest now');
@@ -1122,7 +1186,7 @@ async function main() {
     await page.waitForSelector('[data-testid="agent-workplace-modal"]');
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-testid="agent-workplace-modal"]', { state: 'detached' });
-    console.log('PASS [6/9]: [2] Yes, dont ask again sends always_allow+scope to /api/chat/resume, and Workplace Modal exposes v2 tools');
+    console.log('PASS [6/10]: [2] Yes, dont ask again sends always_allow+scope to /api/chat/resume, and Workplace Modal exposes v2 tools');
 
     // --- Scenario 7: Offline Router Badge & SSE Error Retry Recovery (TS-14) ---
     // Point settings to unreachable port -> top-bar badge must switch to Offline
@@ -1150,16 +1214,67 @@ async function main() {
     await page.click('[data-testid="retry-button"]');
     await page.waitForSelector('text=Recovered after retry!');
     assert.equal(await page.locator('[data-testid="stream-error-banner"]').count(), 0, 'Error banner must clear after successful retry');
-    console.log('PASS [7/9]: Offline router badge switches to Offline immediately and SSE error renders clickable Retry button');
+    console.log('PASS [7/10]: Offline router badge switches to Offline immediately and SSE error renders clickable Retry button');
 
     // --- Scenario 8: Step 6 Hybrid Agent Editor, Hierarchy Graph, Nullable Temp, Validation (Placeholder + Cycle), Raw Files, Delete Guard & Reset Built-ins ---
     await page.getByRole('button', { name: /Edit Roster/i }).click();
     await page.waitForSelector('[data-testid="agent-workplace-modal"]');
 
-    // Verify hierarchical topology renders LeadOrchestrator, Workers, and CitationVerifier
+    // Verify hierarchical topology renders LeadOrchestrator, Workers, and CitationVerifier cleanly without overlap, truncation, or worker-crossing verification edge
     await page.waitForSelector('[data-testid="graph-agent-node-lead_orchestrator"]');
     await page.waitForSelector('[data-testid="graph-agent-node-researcher"]');
     await page.waitForSelector('[data-testid="graph-agent-node-citation_verifier"]');
+
+    const hierarchyAudit = await page.evaluate(() => {
+      const container = document.querySelector('[data-testid="agent-workplace-graph"]')?.getBoundingClientRect();
+      const nodeEls = Array.from(document.querySelectorAll('[data-testid^="graph-agent-node-"]'));
+      const boxes = nodeEls.map((el) => ({
+        id: el.getAttribute('data-testid').replace('graph-agent-node-', ''),
+        rect: el.getBoundingClientRect(),
+      }));
+      const overlaps = [];
+      for (let i = 0; i < boxes.length; i++) {
+        for (let j = i + 1; j < boxes.length; j++) {
+          const a = boxes[i].rect;
+          const b = boxes[j].rect;
+          const horizOverlap = a.right > b.left + 1 && b.right > a.left + 1;
+          const vertOverlap = a.bottom > b.top + 1 && b.bottom > a.top + 1;
+          if (horizOverlap && vertOverlap) {
+            overlaps.push(`${boxes[i].id} <-> ${boxes[j].id}`);
+          }
+        }
+      }
+      const clippedNodes = container
+        ? boxes
+            .filter((b) => b.rect.left < container.left - 1 || b.rect.right > container.right + 1)
+            .map((b) => b.id)
+        : ['missing-container'];
+      const checkNames = ['lead_orchestrator', 'citation_verifier', 'codebase_explorer'];
+      const truncatedNames = checkNames.filter((id) => {
+        const el = document.querySelector(`[data-testid="graph-agent-name-${id}"]`);
+        return !el || el.scrollWidth > el.clientWidth + 1;
+      });
+      const workerIds = ['researcher', 'codebase_explorer', 'coder', 'code_reviewer'];
+      const workerBoxes = boxes.filter((b) => workerIds.includes(b.id)).sort((a, b) => a.rect.left - b.rect.left);
+      const minWorkerGap = workerBoxes.reduce((minG, cur, idx) => {
+        if (idx === 0) return minG;
+        return Math.min(minG, cur.rect.left - workerBoxes[idx - 1].rect.right);
+      }, Infinity);
+      const verifyEdgeRect = document.querySelector('[data-edge-kind="verification"] path')?.getBoundingClientRect();
+      const minWorkerTop = Math.min(...workerBoxes.map((b) => b.rect.top));
+      return {
+        overlaps,
+        clippedNodes,
+        truncatedNames,
+        minWorkerGap,
+        verifyEdgeAboveWorkers: Boolean(verifyEdgeRect && verifyEdgeRect.bottom < minWorkerTop),
+      };
+    });
+    assert.deepEqual(hierarchyAudit.overlaps, [], `Hierarchy nodes overlapped: ${hierarchyAudit.overlaps.join(', ')}`);
+    assert.deepEqual(hierarchyAudit.clippedNodes, [], `Hierarchy nodes clipped horizontally: ${hierarchyAudit.clippedNodes.join(', ')}`);
+    assert.deepEqual(hierarchyAudit.truncatedNames, [], `Hierarchy node names truncated: ${hierarchyAudit.truncatedNames.join(', ')}`);
+    assert.ok(hierarchyAudit.minWorkerGap >= 20, `Worker horizontal gap too small: ${hierarchyAudit.minWorkerGap}px`);
+    assert.equal(hierarchyAudit.verifyEdgeAboveWorkers, true, 'Dashed LeadAgent -> Verifier edge must route cleanly above worker cards');
 
     // Create a new custom sub-supervisor
     await page.click('[data-testid="new-agent-button"]');
@@ -1259,7 +1374,7 @@ async function main() {
     assert.deepEqual(recorded.agentDeletes, ['sub_lead']);
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-testid="agent-workplace-modal"]', { state: 'detached' });
-    console.log('PASS [8/9]: Hybrid editor create/validate (placeholder + cycle)/nullable temp/raw files/dependency delete guard/non-destructive reset + hierarchy graph');
+    console.log('PASS [8/10]: Hybrid editor create/validate (placeholder + cycle)/nullable temp/raw files/dependency delete guard/non-destructive reset + hierarchy graph');
 
     // --- Scenario 9: SettingsModal Unified Role Assignments (LeadAgent + Verifier + Workers) & Nullable Temperature Note ---
     await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
@@ -1283,11 +1398,150 @@ async function main() {
     await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached', timeout: 5000 });
     const lastSettingsSave = recorded.settingsSaves[recorded.settingsSaves.length - 1];
     assert.equal(lastSettingsSave.default_temperature, null, 'Nullable temperature toggle in Settings must save default_temperature: null');
-    console.log('PASS [9/9]: SettingsModal unified role assignments (LeadAgent + Verifier + Workers) and nullable temperature toggle/note');
+    console.log('PASS [9/10]: SettingsModal unified role assignments (LeadAgent + Verifier + Workers) and nullable temperature toggle/note');
+
+    // --- Scenario 10 (UI Step 1): Single Telemetry toggle, solid dark Select popover, 5-worker graph fit-to-view, and <lg drawer Manage modal stacking ---
+    // 10a. Single Telemetry toggle in top header only + unclipped Workplace Active on bottom status bar
+    assert.equal(await page.locator('[data-testid="telemetry-toggle"]').count(), 1, 'Top header must render exactly one Telemetry toggle');
+    assert.equal(
+      await page.locator('[data-testid="ambient-status-bar"] button:has-text("Telemetry")').count(),
+      0,
+      'Bottom ambient status bar must NOT render a duplicate Telemetry button'
+    );
+    const statusBarCheck = await page.evaluate(() => {
+      const bar = document.querySelector('[data-testid="ambient-status-bar"]')?.getBoundingClientRect();
+      const label = document.querySelector('[data-testid="workplace-status-label"]')?.getBoundingClientRect();
+      return {
+        bar,
+        label,
+        fits: Boolean(bar && label && label.right <= bar.right + 1 && label.width > 50),
+      };
+    });
+    assert.equal(statusBarCheck.fits, true, 'Workplace Active status label must fit unclipped inside bottom status bar');
+    await page.click('[data-testid="telemetry-toggle"]');
+    await page.waitForSelector('[data-testid="telemetry-panel"]');
+    assert.equal(await page.locator('[data-testid="telemetry-toggle"]').getAttribute('aria-pressed'), 'true');
+    await page.click('[data-testid="telemetry-toggle"]');
+    await page.waitForSelector('[data-testid="telemetry-panel"]', { state: 'detached' });
+
+    // 10b. Restore router online and verify Settings <Select> popover has solid opaque dark background (not transparent)
+    await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
+    await page.waitForSelector('[data-testid="settings-modal"]');
+    await page.getByRole('button', { name: /Connectivity & Search/i }).click();
+    await page.locator('[data-testid="settings-modal"] input[placeholder="http://localhost:20128/v1"]').fill('http://localhost:20128/v1');
+    await page.click('[data-testid="settings-save-button"]');
+    await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached', timeout: 5000 });
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="router-status-badge"]')?.textContent?.includes('3 Models'),
+      { timeout: 5000 }
+    );
+
+    await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
+    await page.waitForSelector('[data-testid="settings-modal"]');
+    await page.getByRole('button', { name: /Defaults & Models/i }).click();
+    await page.getByRole('button', { name: /Default Lead Model/i }).click();
+    await page.waitForSelector('[role="listbox"]');
+    const popoverStyle = await page.evaluate(() => {
+      const listbox = document.querySelector('[role="listbox"]');
+      const popover = listbox?.closest('.react-aria-Popover') || listbox?.parentElement;
+      if (!popover) return null;
+      const cs = window.getComputedStyle(popover);
+      const rect = popover.getBoundingClientRect();
+      const topEl = document.elementFromPoint(rect.left + rect.width / 2, rect.top + 16);
+      return {
+        bg: cs.backgroundColor,
+        zIndex: cs.zIndex,
+        onTop: Boolean(topEl && popover.contains(topEl)),
+      };
+    });
+    assert.ok(popoverStyle, 'Select popover must mount when Default Lead Model is clicked');
+    assert.equal(popoverStyle.bg, 'rgb(20, 22, 29)', `Select popover must use solid dark background (#14161d), got: ${popoverStyle.bg}`);
+    assert.equal(popoverStyle.onTop, true, 'Select popover must render on top of SettingsModal');
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached' });
+
+    // 10c. Verify 5 workers on Tier 1 fit inside graph container with zero overlap and zero clipping
+    await page.getByRole('button', { name: /Edit Roster/i }).click();
+    await page.waitForSelector('[data-testid="agent-workplace-modal"]');
+    await page.click('[data-testid="new-agent-button"]');
+    await page.waitForSelector('[data-testid="agent-editor-drawer"]');
+    await page.fill('#agent-name', 'ExtraWorker');
+    await page.locator('[data-testid="agent-prompt-textarea"]').fill('Assist inside {{workspace_name}}.');
+    await page.click('[data-testid="save-agent-button"]');
+    await page.waitForSelector('[data-testid="agent-workplace-modal"]');
+    await page.click('[data-testid="edit-agent-lead_orchestrator"]');
+    await page.waitForSelector('[data-testid="agent-editor-drawer"]');
+    await page.click('[data-testid="subagent-option-extra_worker"]');
+    await page.click('[data-testid="save-agent-button"]');
+    await page.waitForSelector('[data-testid="agent-workplace-modal"]');
+    await page.waitForSelector('[data-testid="graph-agent-node-extra_worker"]');
+
+    const fiveWorkerAudit = await page.evaluate(() => {
+      const container = document.querySelector('[data-testid="agent-workplace-graph"]')?.getBoundingClientRect();
+      const nodeEls = Array.from(document.querySelectorAll('[data-testid^="graph-agent-node-"]'));
+      const boxes = nodeEls.map((el) => ({
+        id: el.getAttribute('data-testid').replace('graph-agent-node-', ''),
+        rect: el.getBoundingClientRect(),
+      }));
+      const overlaps = [];
+      for (let i = 0; i < boxes.length; i++) {
+        for (let j = i + 1; j < boxes.length; j++) {
+          const a = boxes[i].rect;
+          const b = boxes[j].rect;
+          if (a.right > b.left + 1 && b.right > a.left + 1 && a.bottom > b.top + 1 && b.bottom > a.top + 1) {
+            overlaps.push(`${boxes[i].id} <-> ${boxes[j].id}`);
+          }
+        }
+      }
+      const clipped = container
+        ? boxes
+            .filter((b) => b.rect.left < container.left - 1 || b.rect.right > container.right + 1)
+            .map((b) => b.id)
+        : ['missing-container'];
+      return { count: boxes.length, overlaps, clipped };
+    });
+    assert.ok(fiveWorkerAudit.count >= 7, `Expected >= 7 nodes with 5th worker added, got ${fiveWorkerAudit.count}`);
+    assert.deepEqual(fiveWorkerAudit.overlaps, [], `5-worker hierarchy overlapped: ${fiveWorkerAudit.overlaps.join(', ')}`);
+    assert.deepEqual(fiveWorkerAudit.clipped, [], `5-worker hierarchy clipped horizontally: ${fiveWorkerAudit.clipped.join(', ')}`);
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-testid="agent-workplace-modal"]', { state: 'detached' });
+
+    // 10d. Verify <lg mobile/tablet drawer closes cleanly and never occludes Manage -> Workplace or Settings modal
+    await page.setViewportSize({ width: 900, height: 800 });
+    await page.getByRole('button', { name: 'Open Sidebar' }).click();
+    await page.waitForSelector('[data-testid="mobile-sidebar-drawer"]');
+    await page.locator('[data-testid="mobile-sidebar-drawer"] [data-testid="sidebar-manage-fleet"]').click();
+    await page.waitForSelector('[data-testid="mobile-sidebar-drawer"]', { state: 'detached' });
+    await page.waitForSelector('[data-testid="agent-workplace-modal"]');
+    const workplaceOnTop = await page.evaluate(() => {
+      const modal = document.querySelector('[data-testid="agent-workplace-modal"]');
+      const hit = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);
+      return Boolean(modal && hit && modal.contains(hit));
+    });
+    assert.equal(workplaceOnTop, true, 'Workplace modal opened from <lg sidebar Manage must appear on top');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-testid="agent-workplace-modal"]', { state: 'detached' });
+
+    await page.getByRole('button', { name: 'Open Sidebar' }).click();
+    await page.waitForSelector('[data-testid="mobile-sidebar-drawer"]');
+    await page.locator('[data-testid="mobile-sidebar-drawer"] button:has-text("Settings")').click();
+    await page.waitForSelector('[data-testid="mobile-sidebar-drawer"]', { state: 'detached' });
+    await page.waitForSelector('[data-testid="settings-modal"]');
+    const settingsOnTop = await page.evaluate(() => {
+      const modal = document.querySelector('[data-testid="settings-modal"]');
+      const hit = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);
+      return Boolean(modal && hit && modal.contains(hit));
+    });
+    assert.equal(settingsOnTop, true, 'Settings modal opened from <lg sidebar must appear on top');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached' });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    console.log('PASS [10/10]: Single Telemetry toggle, opaque dark Select popover, 5-worker graph fit-to-view, and <lg drawer modal stacking');
 
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
-    console.log('ALL 9 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!');
+    console.log('ALL 10 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!');
   } finally {
     if (browser) await browser.close();
     if (typeof backend.closeAllConnections === 'function') {

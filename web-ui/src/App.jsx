@@ -431,8 +431,21 @@ function App() {
   };
 
   const handleEditAgent = (agent) => {
+    setShowMobileSidebar(false);
     setSelectedAgent(agent);
     setShowWorkplace(true);
+  };
+
+  const handleSetShowSettings = (open) => {
+    const next = typeof open === 'function' ? open(showSettings) : Boolean(open);
+    if (next) setShowMobileSidebar(false);
+    setShowSettings(next);
+  };
+
+  const handleSetShowWorkplace = (open) => {
+    const next = typeof open === 'function' ? open(showWorkplace) : Boolean(open);
+    if (next) setShowMobileSidebar(false);
+    setShowWorkplace(next);
   };
 
   const handleOpenArtifactFromTrace = (cleanName) => {
@@ -1155,8 +1168,58 @@ function App() {
       ? countToolsInTrace(liveTrace)
       : countToolsInTrace(lastAssistantWithTrace?.trace);
 
+  useEffect(() => {
+    if (!showMobileSidebar) return undefined;
+    const handleEsc = (e) => {
+      if (e.key === 'Escape') setShowMobileSidebar(false);
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [showMobileSidebar]);
+
   return (
     <div className="flex w-full h-full bg-[#0d0e12] text-zinc-200 font-sans overflow-hidden">
+      {/* Panel 1: Mobile Sidebar Slide-over Drawer (<lg) — rendered before modals at z-40 */}
+      {showMobileSidebar && (
+        <div
+          data-testid="mobile-sidebar-drawer"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation sidebar"
+          className="fixed inset-0 bg-black/60 backdrop-blur-xs z-40 lg:hidden animate-in fade-in duration-150"
+          onClick={() => setShowMobileSidebar(false)}
+        >
+          <div
+            className="w-[300px] max-w-[85vw] h-full animate-in slide-in-from-left duration-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <Sidebar
+              sessions={sessions}
+              currentThread={currentThread}
+              handleNewChat={() => {
+                handleNewChat();
+                setShowMobileSidebar(false);
+              }}
+              loadSession={(id) => {
+                loadSession(id);
+                setShowMobileSidebar(false);
+              }}
+              handleExit={handleExit}
+              setShowSettings={handleSetShowSettings}
+              setShowWorkplace={handleSetShowWorkplace}
+              onSelectAgent={handleEditAgent}
+              agents={agents}
+              refreshSessions={fetchSessions}
+              currentWorkspace={currentWorkspace}
+              onWorkspaceChange={(ws) => {
+                handleWorkspaceChange(ws);
+                setShowMobileSidebar(false);
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {showSettings && (
         <Suspense fallback={null}>
           <SettingsModal
@@ -1196,46 +1259,6 @@ function App() {
         </Suspense>
       )}
 
-      {/* Panel 1: Mobile Sidebar Slide-over Drawer (<lg) */}
-      {showMobileSidebar && (
-        <div
-          className="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 lg:hidden animate-in fade-in duration-150"
-          onClick={() => setShowMobileSidebar(false)}
-        >
-          <div
-            className="w-[300px] max-w-[85vw] h-full animate-in slide-in-from-left duration-200"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <Sidebar
-              sessions={sessions}
-              currentThread={currentThread}
-              handleNewChat={() => {
-                handleNewChat();
-                setShowMobileSidebar(false);
-              }}
-              loadSession={(id) => {
-                loadSession(id);
-                setShowMobileSidebar(false);
-              }}
-              handleExit={handleExit}
-              setShowSettings={setShowSettings}
-              setShowWorkplace={setShowWorkplace}
-              onSelectAgent={(agent) => {
-                handleEditAgent(agent);
-                setShowMobileSidebar(false);
-              }}
-              agents={agents}
-              refreshSessions={fetchSessions}
-              currentWorkspace={currentWorkspace}
-              onWorkspaceChange={(ws) => {
-                handleWorkspaceChange(ws);
-                setShowMobileSidebar(false);
-              }}
-            />
-          </div>
-        </div>
-      )}
-
       {/* Panel 1: Desktop Inline Sidebar (lg+) */}
       <div className="hidden lg:flex h-full shrink-0">
         <Sidebar
@@ -1244,8 +1267,8 @@ function App() {
           handleNewChat={handleNewChat}
           loadSession={loadSession}
           handleExit={handleExit}
-          setShowSettings={setShowSettings}
-          setShowWorkplace={setShowWorkplace}
+          setShowSettings={handleSetShowSettings}
+          setShowWorkplace={handleSetShowWorkplace}
           onSelectAgent={handleEditAgent}
           agents={agents}
           refreshSessions={fetchSessions}
@@ -1374,17 +1397,19 @@ function App() {
 
             <button
               type="button"
+              data-testid="telemetry-toggle"
               onClick={() => setShowTelemetry((prev) => !prev)}
+              aria-pressed={showTelemetry}
               aria-label={showTelemetry ? 'Hide Telemetry' : 'Telemetry'}
-              className={`flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-all cursor-pointer shrink-0 ${
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-all cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-400 ${
                 showTelemetry
-                  ? 'bg-white/10 border-white/20 text-zinc-100 shadow-sm'
-                  : 'bg-white/[0.04] border-white/[0.08] text-zinc-400 hover:text-zinc-200'
+                  ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-200 shadow-sm'
+                  : 'bg-white/[0.04] border-white/[0.08] text-zinc-300 hover:text-zinc-100 hover:bg-white/[0.08]'
               }`}
               title="Toggle Live Telemetry (Ctrl+B)"
             >
-              <Activity size={14} className={showTelemetry ? 'text-zinc-200' : 'text-zinc-400'} aria-hidden="true" />
-              <span className="hidden 2xl:inline">{showTelemetry ? 'Hide Telemetry' : 'Telemetry'}</span>
+              <Activity size={14} className={showTelemetry ? 'text-cyan-400' : 'text-zinc-400'} aria-hidden="true" />
+              <span className="hidden md:inline">{showTelemetry ? 'Hide Telemetry' : 'Telemetry'}</span>
             </button>
           </div>
         </div>
@@ -1399,9 +1424,27 @@ function App() {
                     <span className="text-sm font-semibold text-zinc-100 tracking-tight whitespace-nowrap">
                       Interactive Fleet Topology
                     </span>
-                    <span className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-white/5 text-zinc-300 border border-white/[0.08] whitespace-nowrap">
+                    <span
+                      data-testid="fleet-graph-status-badge"
+                      className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-white/5 text-zinc-300 border border-white/[0.08] whitespace-nowrap"
+                    >
                       {liveTrace.subagentOrder.length > 0
-                        ? `${liveTrace.subagentOrder.length} Live ${liveTrace.subagentOrder.length === 1 ? 'Subagent' : 'Subagents'}`
+                        ? (() => {
+                            const totalSubs = liveTrace.subagentOrder.length;
+                            const runningSubs = liveTrace.subagentOrder.filter(
+                              (id) => liveTrace.subagents?.[id]?.status === 'running'
+                            ).length;
+                            if (runningSubs > 0) {
+                              return `${runningSubs} Live ${runningSubs === 1 ? 'Subagent' : 'Subagents'}`;
+                            }
+                            const allCompleted = liveTrace.subagentOrder.every(
+                              (id) => liveTrace.subagents?.[id]?.status === 'completed'
+                            );
+                            if (allCompleted) {
+                              return `${totalSubs} Completed ${totalSubs === 1 ? 'Subagent' : 'Subagents'}`;
+                            }
+                            return `${totalSubs} ${totalSubs === 1 ? 'Subagent' : 'Subagents'}`;
+                          })()
                         : agents.length > 0
                           ? `${agents.filter((a) => a.enabled).length} / ${agents.length} Active Specialists`
                           : '4 / 4 Active Specialists'}
@@ -1784,13 +1827,16 @@ function App() {
         </div>
 
         {/* Tier 1: Ambient Bottom Status Bar (Compact 28px) */}
-        <div className="h-[28px] px-4 flex items-center justify-between border-t border-white/[0.08] bg-[#14161d] text-[11px] font-mono text-zinc-400 select-none shrink-0 z-10">
-          <div className="flex items-center gap-2.5 overflow-hidden text-ellipsis whitespace-nowrap">
+        <div
+          data-testid="ambient-status-bar"
+          className="h-[28px] px-4 flex items-center justify-between border-t border-white/[0.08] bg-[#14161d] text-[11px] font-mono text-zinc-400 select-none shrink-0 z-10 gap-3"
+        >
+          <div className="flex items-center gap-2.5 min-w-0 overflow-hidden whitespace-nowrap">
             <button
               ref={bottomIndicatorRef}
               type="button"
               onClick={() => setIsProjectSelectorOpen((prev) => !prev)}
-              className="flex items-center gap-1.5 text-zinc-300 hover:text-white transition-colors cursor-pointer px-1.5 py-0.5 rounded hover:bg-white/5"
+              className="flex items-center gap-1.5 text-zinc-300 hover:text-white transition-colors cursor-pointer px-1.5 py-0.5 rounded hover:bg-white/5 shrink-0"
               title={`Workspace: ${currentWorkspace?.path || 'No Workspace'} (Click to change)`}
             >
               <FolderGit2 size={12} className="text-cyan-400 shrink-0" aria-hidden="true" />
@@ -1809,16 +1855,16 @@ function App() {
                 </span>
               )}
             </button>
-            <span className="text-zinc-600">|</span>
-            <span className="flex items-center gap-1 text-zinc-300">
+            <span className="text-zinc-600 shrink-0">|</span>
+            <span className="flex items-center gap-1 text-zinc-300 min-w-0">
               <span className="truncate max-w-[140px] sm:max-w-[200px]" title={selectedModel || 'Default Model'}>
                 {selectedModel ? selectedModel.split('/').pop() : 'Default Model'}
               </span>
             </span>
-            <span className="text-zinc-600">|</span>
-            <span>{elapsedSeconds > 0 ? `${elapsedSeconds.toFixed(1)}s` : lastDuration ? `${lastDuration}s` : '0.0s'}</span>
-            <span className="text-zinc-600">|</span>
-            <span>
+            <span className="text-zinc-600 shrink-0">|</span>
+            <span className="shrink-0">{elapsedSeconds > 0 ? `${elapsedSeconds.toFixed(1)}s` : lastDuration ? `${lastDuration}s` : '0.0s'}</span>
+            <span className="text-zinc-600 shrink-0">|</span>
+            <span className="shrink-0">
               {lastTokens?.total
                 ? lastTokens.total.toLocaleString()
                 : lastTokens?.input
@@ -1826,25 +1872,16 @@ function App() {
                   : '0'}{' '}
               tokens
             </span>
-            <span className="text-zinc-600 hidden md:inline">|</span>
-            <span className="hidden md:inline">{totalToolsExecuted} tools</span>
-            <span className="text-zinc-600 hidden sm:inline">|</span>
-            <span className="hidden sm:inline text-zinc-300">
-              {isTyping ? liveStatus || 'Streaming...' : 'Workplace Active'}
-            </span>
+            <span className="text-zinc-600 hidden md:inline shrink-0">|</span>
+            <span className="hidden md:inline shrink-0">{totalToolsExecuted} tools</span>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setShowTelemetry((prev) => !prev)}
-              className="flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.06] transition-colors cursor-pointer"
-              title="Toggle Telemetry Drawer (Ctrl+B)"
-            >
-              <Activity size={12} className={showTelemetry ? 'text-emerald-400' : 'text-zinc-500'} aria-hidden="true" />
-              <span>{showTelemetry ? 'Hide Telemetry' : 'Telemetry'}</span>
-            </button>
-          </div>
+          <span
+            data-testid="workplace-status-label"
+            className="hidden sm:inline text-zinc-300 shrink-0 whitespace-nowrap"
+          >
+            {isTyping ? liveStatus || 'Streaming...' : 'Workplace Active'}
+          </span>
         </div>
       </div>
     </div>

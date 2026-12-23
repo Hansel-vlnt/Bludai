@@ -162,9 +162,11 @@ const Sidebar = ({
               {activeAgents.length}
             </span>
           </div>
-          <button 
+          <button
+            type="button"
+            data-testid="sidebar-manage-fleet"
             onClick={() => setShowWorkplace(true)}
-            className="text-[11px] text-zinc-400 hover:text-zinc-200 flex items-center gap-1 cursor-pointer font-medium transition-colors"
+            className="text-[11px] text-zinc-300 hover:text-white flex items-center gap-1 cursor-pointer font-medium transition-colors rounded px-1 focus-visible:outline-2 focus-visible:outline-cyan-400"
           >
             Manage
           </button>

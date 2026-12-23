@@ -6,25 +6,25 @@
  * motion, and row treatments from here.
  */
 export const MENU_POPOVER_SURFACE = [
-  "max-w-[calc(100vw-32px)] overflow-y-auto",
-  "rounded-2xl border border-border-button-default bg-background-primary-default p-2.5 shadow-dropdown",
+  "z-[70] max-w-[calc(100vw-32px)] overflow-y-auto",
+  "rounded-xl border border-white/[0.12] bg-[#14161d] p-2 shadow-2xl shadow-black/80 text-zinc-100",
   "transition duration-150 ease-out",
-  "data-[entering]:opacity-0 data-[entering]:scale-95 data-[entering]:blur-[2px]",
-  "data-[exiting]:opacity-0 data-[exiting]:scale-95 data-[exiting]:blur-[2px]",
+  "data-[entering]:opacity-0 data-[entering]:scale-95",
+  "data-[exiting]:opacity-0 data-[exiting]:scale-95",
   "data-[placement=bottom]:origin-top-left data-[placement=top]:origin-bottom-left",
   "data-[placement=left]:origin-right data-[placement=right]:origin-left",
 ].join(" ");
 
-export const MENU_POPOVER_WIDTH = "w-[266px]";
+export const MENU_POPOVER_WIDTH = "min-w-[266px]";
 
 export const MENU_ITEMS_CONTAINER = "flex w-full flex-col gap-1 outline-none";
 
 export const MENU_ITEM = [
-  "flex w-full cursor-pointer items-center gap-2 rounded-2lg p-2 text-left",
-  "text-text-primary outline-none transition-colors",
+  "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium",
+  "text-zinc-200 outline-none transition-colors",
 ].join(" ");
 
-export const MENU_ITEM_ACTIVE = "bg-dropdown-item-hover-background";
+export const MENU_ITEM_ACTIVE = "bg-white/[0.1] text-white";
 
 export const MENU_ITEM_INTERACTIVE =
-  "hover:bg-dropdown-item-hover-background focus-visible:bg-dropdown-item-hover-background";
+  "hover:bg-white/[0.08] hover:text-white focus-visible:bg-white/[0.08] focus-visible:text-white";

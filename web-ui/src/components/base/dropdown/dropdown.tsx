@@ -108,7 +108,7 @@ export function DropdownTrigger({ className, ...props }: ComponentProps<typeof A
       ref={context?.triggerRef}
       {...props}
       className={cx(
-        "cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+        "cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/70",
         className as string,
       )}
     />
@@ -174,7 +174,7 @@ export function DropdownGroup({ label, className, children }: DropdownGroupProps
     // carry it, or its first row floats 4px lower than the panel padding
     // implies (visible as extra space above the first item's hover pill).
     <div className={cx("flex w-full flex-col gap-1.5", label && "pt-1", className)}>
-      {label && <span className="pl-2 text-body-medium text-text-secondary">{label}</span>}
+      {label && <span className="pl-2 text-xs font-medium text-zinc-400">{label}</span>}
       <div className="flex w-full flex-col gap-1">{children}</div>
     </div>
   );
@@ -213,5 +213,5 @@ export function DropdownItem({ selected, onSelect, className, children }: Dropdo
 /** Full-bleed 1px divider between groups (bleeds through the panel's p-2.5).
  *  my-1.5 + the dialog's gap-1 on both sides = the original 10px breathing room. */
 export function DropdownDivider({ className }: { className?: string }) {
-  return <div className={cx("-mx-2.5 my-1.5 h-px shrink-0 bg-border-button-default", className)} />;
+  return <div className={cx("-mx-2 my-1.5 h-px shrink-0 bg-white/[0.1]", className)} />;
 }

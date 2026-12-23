@@ -503,7 +503,7 @@ function AgentWorkplaceModal({ onClose, models = [], initialAgent = null }) {
 
     return (
       <div
-        className="fixed inset-0 bg-black/75 z-50 flex justify-end animate-in fade-in duration-150"
+        className="fixed inset-0 bg-black/75 z-[60] flex justify-end animate-in fade-in duration-150"
         onClick={handleCloseDrawer}
         role="dialog"
         aria-modal="true"
@@ -533,7 +533,7 @@ function AgentWorkplaceModal({ onClose, models = [], initialAgent = null }) {
   // Full Workplace Roster & Hierarchy Topology Modal
   return (
     <div
-      className="fixed inset-0 bg-black/75 z-50 flex items-center justify-center p-3 sm:p-6 animate-in fade-in duration-150"
+      className="fixed inset-0 bg-black/75 z-[60] flex items-center justify-center p-3 sm:p-6 animate-in fade-in duration-150"
       onClick={onClose}
       role="dialog"
       aria-modal="true"

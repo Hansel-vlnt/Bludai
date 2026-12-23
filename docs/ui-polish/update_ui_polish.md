@@ -8,15 +8,35 @@ Chronological log of all changes made during [plan_ui_polish.md](plan_ui_polish.
 
 ## Step 1 — Critical Live Bugs & Single Telemetry Toggle
 
-- **Date:** *(pending)*
-- **Status:** Pending
-- **Commit:** *(awaiting user commit message)*
+- **Date:** 2026-12-23 (`[UI]`)
+- **Status:** `[UI]` Complete, Verified & Pushed
+- **Commit:** `[UI]` `Msg ui update`
 
 ### Changes Applied
-- *(To be written by executing agent before commit/push.)*
+- **`[UI]` `web-ui/src/App.jsx` [MODIFIED]:**
+  - Kept ONLY the top-header Telemetry toggle (`data-testid="telemetry-toggle"`, `aria-pressed={showTelemetry}`), displaying a visible `Telemetry` / `Hide Telemetry` label from `md` up with high-contrast cyan active styling (`bg-cyan-500/15 border-cyan-400/40 text-cyan-200`, `focus-visible:outline-cyan-400`).
+  - Removed the duplicate Telemetry button from the compact bottom ambient status bar (`data-testid="ambient-status-bar"`) and added `min-w-0` / `shrink-0` guards so `Workplace Active` (`data-testid="workplace-status-label"`) no longer clips.
+  - Reordered `{showMobileSidebar}` before `{showSettings}` and `{showWorkplace}` at `z-40` (with Escape key dismissal and dialog semantics aligned with Modern Web Guidance `dialog` / `navigation-drawer` guidance) and routed `setShowSettings`, `setShowWorkplace`, and `handleEditAgent` through wrappers that close `showMobileSidebar` automatically so `<lg` drawer interactions never occlude modals.
+  - Updated the Fleet Graph header badge (`data-testid="fleet-graph-status-badge"`) to distinguish active vs completed runs (`N Live Subagent(s)` when `running > 0`, `N Completed Subagent(s)` when `running === 0` and all completed, or `N Subagent(s)` otherwise).
+- **`[UI]` `web-ui/src/components/Sidebar.jsx` [MODIFIED]:**
+  - Added `type="button"`, `data-testid="sidebar-manage-fleet"`, improved contrast (`text-zinc-300`), and `focus-visible` ring on the `Manage` button next to `ACTIVE FLEET`.
+- **`[UI]` `web-ui/src/components/SettingsModal.jsx` & `web-ui/src/components/AgentWorkplaceModal.jsx` [MODIFIED]:**
+  - Elevated modal/drawer overlay layers from `z-50` to `z-[60]` so Settings, Workplace Roster, and Agent Editor overlays stack unambiguously above the `z-40` `<lg` navigation drawer.
+- **`[UI]` `web-ui/src/components/base/dropdown/menu-styles.ts`, `web-ui/src/components/base/select/select.tsx`, & `web-ui/src/components/base/dropdown/dropdown.tsx` [MODIFIED]:**
+  - Replaced undefined BoardUI classes (`bg-background-primary-default`, `border-border-button-default`, `bg-dropdown-item-hover-background`, `hover:bg-background-primary-hover`, `disabled:bg-background-primary-disabled`, `text-text-primary`, `text-text-secondary`, `text-text-tertiary`, `shadow-dropdown`, `rounded-2lg`, `text-body-*`) with explicit opaque dark-theme Tailwind classes (`bg-[#14161d]`, `border-white/[0.12]`, `hover:bg-[#1a1c26]`, `bg-white/[0.1]`, `text-zinc-100`/`text-zinc-200`, `z-[70]`) and trigger-matched popover width (`w-[var(--trigger-width)] min-w-[220px]`), fixing transparent `<Select>` popovers in Settings.
+- **`[UI]` `web-ui/src/components/AgentWorkplaceGraph.jsx` [MODIFIED]:**
+  - Widened hierarchy cards to `w-[216px]` (`HIERARCHY_CARD_WIDTH = 216`, `font-sans` display names) and enforced `HIERARCHY_MIN_SPACING = 248px` (`cardWidth + 32px >= cardWidth + 24px`), eliminating the `158px` vs `w-[178px]` horizontal overlap and preventing truncation on `LeadAgent`, `Verifier`, and `CodebaseExplorer`.
+  - Placed post-processor nodes (`Verifier`) cleanly on Tier 0 to the right of Tier-0 supervisors with a horizontal Tier-0 dashed arrow (and outer-right-gutter fallback for cross-tier verification edges) so `LeadAgent -> Verifier` never passes behind worker cards.
+  - Added exact virtual bounding-box centering + automatic fit-to-view scaling (`fitZoom`) plus non-passive horizontal wheel / `Shift+wheel` panning and zoom percentage readout so 5+ workers never clip horizontally.
+  - Re-architected live `Fleet Graph` mode (`buildLiveTopDownLayout`) to top-down hierarchy (`Lead Orchestrator` Tier 0 -> parallel subagents Tier 1 with directional downward Bezier curves), unclipped `Lead Orchestrator` summary text (`whitespace-normal break-words`, `min-w-[248px] max-w-[360px]`), and updated post-run HUD text from `live parallel trace` / `0 running` to `completed parallel trace` / `N completed`.
+- **`[UI]` `web-ui/tests/e2e_phase4.mjs` [MODIFIED]:**
+  - Expanded Playwright E2E coverage to 10 scenarios verifying: single top-header Telemetry toggle & unclipped bottom status bar, opaque dark `<Select>` popover (`rgb(20, 22, 29)`) stacking above `SettingsModal`, non-overlapping/unclipped 4-worker and 5-worker hierarchy bounding boxes, zero title truncation (`LeadAgent`, `Verifier`, `CodebaseExplorer`), Tier-0 `LeadAgent -> Verifier` edge clearance above workers, top-down live `Fleet Graph` orientation with unclipped `Lead Orchestrator` summary and `Completed Subagents` post-run badge, and `<lg` (`900×800`) mobile drawer auto-dismissing when opening `Manage` / `Settings`.
+  - Added graceful ephemeral port fallback (`listenWithFallback` + `page.addInitScript` fetch rewrite) when `127.0.0.1:8000` is already bound by a running dev backend.
+- **`[UI]` Knowledge Graph & Contrast Check:**
+  - Verified key dark-theme text/background pairings with WCAG AA contrast checker (`14.66:1`, `7.05:1`, `11.88:1`, `13.13:1` — all PASS >= `4.5:1`) and refreshed `graphify-out/` via `graphify update .`.
 
 ### Verification Snapshot
-- *(Link to [result_ui_polish.md](result_ui_polish.md#step-1--critical-live-bugs--single-telemetry-toggle).)*
+- **`[UI]` PASS** — `npm run lint`: `0 errors, 0 warnings` (`73ms`, exit `0`); `npm run build`: `built in 390ms` (exit `0`); `node --test tests/thinkingParser.test.mjs`: `9/9` passed (exit `0`); `node tests/e2e_phase4.mjs`: `10/10` scenarios passed with `0` page/console errors (exit `0`); `graphify update .`: exit `0`; Live Chrome inspection at `http://localhost:5173/?view=graph` confirmed clean non-overlapping graph, unclipped `Workplace Active`, single top-header `Telemetry` toggle, and solid dark `<Select>` popover in Settings. See [result_ui_polish.md](result_ui_polish.md#step-1--critical-live-bugs--single-telemetry-toggle).
 
 ---
 

@@ -20,7 +20,6 @@ import {
   MENU_ITEM_ACTIVE,
   MENU_ITEMS_CONTAINER,
   MENU_POPOVER_SURFACE,
-  MENU_POPOVER_WIDTH,
 } from "@/components/base/dropdown/menu-styles";
 import { ChevronDownSmall } from "@/components/foundations/icons/chevrons";
 import { cx } from "@/utils/cx";
@@ -103,16 +102,16 @@ export function Select<T extends object>({
           <AriaButton
             ref={triggerRef}
             className={cx(
-              "flex w-full cursor-pointer items-center justify-between rounded-2lg",
-              "border border-border-button-default bg-background-primary-default shadow-xs",
-              "text-text-primary",
+              "flex w-full cursor-pointer items-center justify-between rounded-lg",
+              "border border-white/[0.12] bg-[#14161d] shadow-xs",
+              "text-zinc-100",
               "transition-[background-color,border-color,box-shadow,padding,font-size] duration-200 ease",
-              "hover:bg-background-primary-hover hover:border-border-button-hover",
-              "outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-border-focus-ring",
-              "disabled:cursor-not-allowed disabled:bg-background-primary-disabled disabled:text-text-tertiary disabled:shadow-none",
+              "hover:bg-[#1a1c26] hover:border-white/25",
+              "outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/70 focus-visible:ring-offset-1 focus-visible:ring-offset-[#0d0e12]",
+              "disabled:cursor-not-allowed disabled:bg-[#101218] disabled:text-zinc-500 disabled:shadow-none",
               size === "sm"
-                ? "gap-1 px-[7px] py-1 text-body-2-medium"
-                : "gap-1.5 px-2.5 py-2 text-body-medium",
+                ? "gap-1 px-2 py-1 text-[11px] font-medium"
+                : "gap-1.5 px-3 py-2 text-xs font-medium",
               triggerClassName,
             )}
           >
@@ -126,7 +125,7 @@ export function Select<T extends object>({
             </AriaSelectValue>
             <ChevronDownSmall
               className={cx(
-                "shrink-0 text-text-secondary transition-transform duration-200 ease",
+                "shrink-0 text-zinc-400 transition-transform duration-200 ease",
                 size === "sm" ? "size-3.5" : "size-4",
                 isOpen && "rotate-180",
               )}
@@ -137,11 +136,9 @@ export function Select<T extends object>({
             isNonModal
             offset={4}
             className={cx(
-              MENU_POPOVER_WIDTH,
+              "w-[var(--trigger-width)] min-w-[220px]",
               MENU_POPOVER_SURFACE,
-              // Listbox rows already space themselves 4px apart, so the
-              // surface sits a touch tighter than the action-menu Dropdown.
-              "p-2",
+              "p-1.5",
               popoverClassName,
             )}
           >
@@ -170,9 +167,9 @@ export function SelectItem({ className, children, ...props }: SelectItemProps) {
       className={(state) =>
         cx(
           MENU_ITEM,
-          size === "sm" ? "px-2 py-1.5 text-body-2-medium" : "text-body-medium",
-          (state.isFocused || state.isSelected) && MENU_ITEM_ACTIVE,
-          state.isDisabled && "cursor-not-allowed text-text-disabled",
+          size === "sm" ? "px-2 py-1.5 text-[11px] font-medium" : "px-2.5 py-2 text-xs font-medium",
+          (state.isHovered || state.isFocused || state.isSelected) && MENU_ITEM_ACTIVE,
+          state.isDisabled && "cursor-not-allowed text-zinc-500",
           typeof className === "function" ? className(state) : className,
         )
       }

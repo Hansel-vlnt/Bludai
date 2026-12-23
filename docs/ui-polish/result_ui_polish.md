@@ -23,18 +23,24 @@ Tracks real verification outputs, edge-case findings, and fix recommendations fo
 
 ## Step 1 — Critical Live Bugs & Single Telemetry Toggle
 
-- **Status:** Pending
+- **Status:** `[UI]` PASS
 
 ### Commands & Observed Results
-| Check | Command | Exit Code | Result |
-| :--- | :--- | :--- | :--- |
-| Frontend lint | `npm run lint` | - | - |
-| Frontend build | `npm run build` | - | - |
-| Frontend unit tests | `node --test tests/thinkingParser.test.mjs` | - | - |
-| Frontend E2E | `node tests/e2e_phase4.mjs` | - | - |
+| Scope | Check | Command | Exit Code | Result |
+| :--- | :--- | :--- | :--- | :--- |
+| `[UI]` | WCAG AA contrast check | `python "C:\Users\harla\.gemini\config\plugins\anti-slop\skills\antislop-human\contrast-check.py"` on `#e2e8f0/#14161d`, `#a1a1aa/#14161d`, `#a5f3fc/#162a35`, `#f4f4f5/#272935` | `0` | **PASS** — `14.66:1`, `7.05:1`, `11.88:1`, `13.13:1` (all PASS normal `4.5:1` and large `3.0:1`) |
+| `[UI]` | Frontend lint | `Set-Location d:\Bludai\web-ui; npm run lint` | `0` | **PASS** — `Found 0 warnings and 0 errors.` (`73ms` on `31` files, `104` rules) |
+| `[UI]` | Frontend production build | `Set-Location d:\Bludai\web-ui; npm run build` | `0` | **PASS** — `✓ 3720 modules transformed`, `✓ built in 390ms` |
+| `[UI]` | Frontend unit tests | `Set-Location d:\Bludai\web-ui; node --test tests/thinkingParser.test.mjs` | `0` | **PASS** — `tests 9, pass 9, fail 0` (`58.20ms`) |
+| `[UI]` | Frontend Playwright E2E | `Set-Location d:\Bludai\web-ui; node tests/e2e_phase4.mjs` | `0` | **PASS** — `ALL 10 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!` (`19s`, includes Step 1 Scenario 10 + enhanced Scenarios 2 & 8) |
+| `[UI]` | Knowledge graph sync | `Set-Location d:\Bludai; graphify update .` | `0` | **PASS** — `graphify-out/` updated |
+| `[UI]` | `.gitignore` & working tree audit | `git status --short; git check-ignore -v backend/.env backend/.bludai_settings.json graphify-out/graph.json web-ui/dist` | `0` | **PASS** — Only intended `web-ui/` files (plus `docs/ui-polish/`) modified; secrets, runtime `.bludai_settings.json`, `graphify-out/`, and `web-ui/dist` confirmed ignored; `0` changes in `backend/` |
+| `[UI]` | Live Chrome DevTools visual check | `chrome-devtools` `navigate_page` (`http://localhost:5173/?view=graph`) + `take_screenshot` on topology & Settings `<Select>` popover | `0` | **PASS** — Verified single top-header `Telemetry` toggle, unclipped `Workplace Active` on bottom bar, clean Tier-0 `LeadAgent -> Verifier` dashed edge above 4 evenly spaced worker cards with zero title truncation, and opaque `#14161d` `<Select>` popover in `SettingsModal` |
 
 ### Bugs, Edge Cases & Fix Recommendations
-- *(To be recorded by executing agent.)*
+- **`[UI]` E2E port collision fixed (`web-ui/tests/e2e_phase4.mjs`):** Running `node tests/e2e_phase4.mjs` while the live FastAPI dev backend was listening on `127.0.0.1:8000` initially failed with `EADDRINUSE`. Fixed in `e2e_phase4.mjs` by adding `listenWithFallback(backend, API_PORT)` and a Playwright `addInitScript` fetch redirect when an alternate ephemeral port is used, keeping the live dev backend untouched.
+- **`[UI]` Remaining undefined BoardUI tokens in other base primitives (P2 — tracked for Step 3 / Step 4):** `input.tsx`, `textarea.tsx`, `label.tsx`, `hint-text.tsx`, `switch.tsx`, `switch-card.tsx`, and `badge.tsx` still contain legacy BoardUI utility names (`text-text-primary`, `bg-background-primary-default`, `border-border-button-default`). These are untouched in Step 1 to stay strictly scoped; `switch.tsx` contrast and Settings/Editor controls will be addressed in UI Steps 3 and 4.
+- **`[UI]` Untracked `docs/ui-polish/plan_ui_polish.md` note:** `git status --short` shows `?? docs/ui-polish/plan_ui_polish.md` (already untracked prior to UI Step 1). When staging for commit, stage only `web-ui/` + `docs/ui-polish/update_ui_polish.md` + `docs/ui-polish/result_ui_polish.md` (unless the user wants `plan_ui_polish.md` committed too).
 
 ---
 
