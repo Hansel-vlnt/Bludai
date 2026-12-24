@@ -234,6 +234,37 @@ function validateMockCandidate(payload, existingId = null) {
   const mode = cfg.execution_mode || 'worker';
   const allowDirect = Boolean(cfg.guardrails?.allow_direct_execution);
 
+  const maxStepsVal = cfg.guardrails?.max_steps;
+  if (typeof maxStepsVal === 'number' && (maxStepsVal < 1 || maxStepsVal > 50)) {
+    issues.push({
+      code: 'INVALID_GUARDRAILS',
+      field: 'guardrails.max_steps',
+      agent_id: id,
+      message: `max_steps must be between 1 and 50 (got ${maxStepsVal}).`,
+    });
+  }
+  const tempVal = cfg.llm?.temperature;
+  if (tempVal !== null && tempVal !== undefined && (Number(tempVal) < 0 || Number(tempVal) > 2)) {
+    issues.push({
+      code: 'INVALID_TEMPERATURE',
+      field: 'llm.temperature',
+      agent_id: id,
+      message: `temperature must be between 0 and 2 (got ${tempVal}).`,
+    });
+  }
+
+  for (const sid of subagents) {
+    const targetAgent = mockAgents.find((a) => a.id === sid);
+    if (targetAgent && targetAgent.execution_mode === 'post_processor') {
+      issues.push({
+        code: 'INVALID_SUBAGENT_TARGET',
+        field: 'capabilities.allowed_subagents',
+        agent_id: id,
+        message: `Post-processor '${sid}' cannot be assigned as a worker delegation target.`,
+      });
+    }
+  }
+
   for (const tid of tools) {
     if (!KNOWN_TOOL_IDS.has(tid)) {
       issues.push({ code: 'UNKNOWN_TOOL', field: 'capabilities.allowed_tools', agent_id: id, message: `Unknown tool '${tid}'.` });
@@ -1325,11 +1356,60 @@ async function main() {
     assert.ok(hierarchyAudit.minWorkerGap >= 20, `Worker horizontal gap too small: ${hierarchyAudit.minWorkerGap}px`);
     assert.equal(hierarchyAudit.verifyEdgeAboveWorkers, true, 'Dashed LeadAgent -> Verifier edge must route cleanly above worker cards');
 
-    // Create a new custom sub-supervisor
+    // Verify Roster subtitle uses styled <code> tags with zero literal backticks
+    const rosterSubtitleText = await page.locator('[data-testid="roster-subtitle"]').textContent();
+    assert.ok(!rosterSubtitleText.includes('`'), `Roster subtitle must not contain literal backticks, got: ${rosterSubtitleText}`);
+    assert.ok(
+      (await page.locator('[data-testid="roster-subtitle"] code').count()) >= 2,
+      'Roster subtitle must render config.json and prompt.md inside <code> elements'
+    );
+
+    // Create a new custom sub-supervisor — verify zero premature validation & collapsed Advanced Settings by default
+    const validationsBeforeOpen = recorded.agentValidations.length;
     await page.click('[data-testid="new-agent-button"]');
     await page.waitForSelector('[data-testid="agent-editor-drawer"]');
+    await page.waitForTimeout(450);
+    assert.equal(
+      recorded.agentValidations.length,
+      validationsBeforeOpen,
+      'Opening blank New Specialist form must NOT auto-fire POST /api/agents/validate'
+    );
+    assert.equal(
+      await page.locator('[data-testid="agent-validation-banner"]').count(),
+      0,
+      'Blank New Specialist form must NOT display premature [EMPTY_PROMPT] banner'
+    );
+    assert.equal(
+      await page.locator('[data-testid="advanced-settings-accordion"]').evaluate((el) => el.open),
+      false,
+      'Advanced Settings accordion must be collapsed by default'
+    );
+    // Verify high-contrast ON switch fill on Enabled toggle (Tailwind v4 outputs oklch for bg-emerald-600)
+    const enabledTrackBg = await page.locator('[data-testid="agent-enabled-toggle"] [data-checked="true"]').evaluate((el) => window.getComputedStyle(el).backgroundColor);
+    assert.ok(
+      enabledTrackBg === 'rgb(5, 150, 105)' || enabledTrackBg.startsWith('oklch(0.596'),
+      `Active boolean switch must use high-contrast emerald fill, got: ${enabledTrackBg}`
+    );
 
-    // Nullable temperature defaults to checked (null), toggles override cleanly, and restores null
+    // Fill Display Name before typing prompt -> STILL must not flash premature [EMPTY_PROMPT]
+    await page.fill('#agent-name', 'SubLead');
+    assert.equal(await page.locator('#agent-id').inputValue(), 'sub_lead', 'Bundle ID must auto-slugify from Display Name');
+    await page.waitForTimeout(420);
+    assert.equal(
+      await page.locator('[data-testid="agent-validation-banner"]').count(),
+      0,
+      'Typing Display Name before reaching prompt.md must not flash premature [EMPTY_PROMPT]'
+    );
+    // Worker mode must NOT display Delegation Targets section
+    assert.equal(await page.locator('[data-testid="delegation-targets-section"]').count(), 0, 'Worker mode must hide Delegation Targets');
+
+    // Expand Advanced Settings -> verify nullable temperature toggle & switch mode to supervisor
+    await page.click('[data-testid="advanced-settings-toggle"]');
+    assert.equal(
+      await page.locator('[data-testid="advanced-settings-accordion"]').evaluate((el) => el.open),
+      true,
+      'Clicking Advanced Settings toggle must expand accordion'
+    );
     const tempNullToggle = page.locator('[data-testid="temperature-null-toggle"]');
     assert.equal(await tempNullToggle.isChecked(), true, 'New agent must default to nullable temperature (null)');
     assert.equal(await page.locator('[data-testid="temperature-override-input"]').count(), 0);
@@ -1338,19 +1418,44 @@ async function main() {
     await tempNullToggle.check();
     assert.equal(await page.locator('[data-testid="temperature-override-input"]').count(), 0);
 
-    // Fill identity and switch mode to supervisor -> verify execution tool lock
-    await page.fill('#agent-name', 'SubLead');
-    assert.equal(await page.locator('#agent-id').inputValue(), 'sub_lead', 'Bundle ID must auto-slugify from Display Name');
     await page.click('[data-testid="execution-mode-supervisor"]');
+    await page.waitForSelector('[data-testid="delegation-targets-section"]');
+    assert.equal(
+      await page.locator('[data-testid="subagent-option-citation_verifier"]').count(),
+      0,
+      'Verifier (post_processor) must be excluded from supervisor allowed_subagents'
+    );
     const termCardText = await page.locator('[data-testid="tool-card-run_terminal_command"]').textContent();
     assert.ok(termCardText.includes('execution') && termCardText.includes('Locked for supervisor'), 'Supervisor must lock execution tools when direct execution is disabled');
 
-    // Insert placeholder chip + inject invalid placeholder -> verify /api/agents/validate 422 display
+    // Verify validation error on an Advanced field auto-expands Advanced Settings when collapsed
     allowExpected422Log = true;
+    await page.fill('#guard-max-steps', '999');
+    await page.click('[data-testid="advanced-settings-toggle"]');
+    assert.equal(
+      await page.locator('[data-testid="advanced-settings-accordion"]').evaluate((el) => el.open),
+      false,
+      'Advanced Settings must collapse cleanly before testing error auto-expand'
+    );
     await page.locator('[data-testid="placeholder-chips"] button:has-text("{{workspace_name}}")').click();
     const promptArea = page.locator('[data-testid="agent-prompt-textarea"]');
     const currentPrompt = await promptArea.inputValue();
     assert.ok(currentPrompt.includes('{{workspace_name}}'), 'Clicking placeholder chip must insert {{workspace_name}}');
+    await page.click('[data-testid="validate-agent-button"]');
+    await page.waitForSelector('[data-testid="agent-validation-banner"]');
+    assert.ok(
+      (await page.locator('[data-testid="agent-validation-banner"]').textContent()).includes('INVALID_GUARDRAILS'),
+      'Out-of-range guardrails.max_steps must surface INVALID_GUARDRAILS'
+    );
+    assert.equal(
+      await page.locator('[data-testid="advanced-settings-accordion"]').evaluate((el) => el.open),
+      true,
+      'Validation error on an Advanced field must auto-expand Advanced Settings'
+    );
+    await page.waitForSelector('[data-testid="advanced-error-badge"]');
+    await page.fill('#guard-max-steps', '12');
+
+    // Inject invalid placeholder -> verify /api/agents/validate 422 display
     await promptArea.fill('Delegate cleanly in {{workspace_name}} using {{bad_placeholder}}.');
     await page.click('[data-testid="validate-agent-button"]');
     await page.waitForSelector('[data-testid="agent-validation-banner"]');
@@ -1372,6 +1477,11 @@ async function main() {
     // Wire lead_orchestrator -> sub_lead, then attempt sub_lead -> lead_orchestrator to trigger DELEGATION_CYCLE 422
     await page.click('[data-testid="edit-agent-lead_orchestrator"]');
     await page.waitForSelector('[data-testid="agent-editor-drawer"]');
+    assert.equal(
+      await page.locator('[data-testid="subagent-option-citation_verifier"]').count(),
+      0,
+      'LeadAgent delegation targets must also exclude Verifier (post_processor)'
+    );
     await page.click('[data-testid="subagent-option-sub_lead"]');
     await page.click('[data-testid="save-agent-button"]');
     await page.waitForSelector('[data-testid="agent-workplace-modal"]');
@@ -1387,8 +1497,9 @@ async function main() {
       'Circular subagent link must display DELEGATION_CYCLE error'
     );
     allowExpected422Log = false;
-    // Uncheck cycle target, inspect Raw Files, test delete dependency block
+    // Uncheck cycle target, open Advanced Settings -> inspect Raw Files, test delete dependency block
     await page.click('[data-testid="subagent-option-lead_orchestrator"]');
+    await page.click('[data-testid="advanced-settings-toggle"]');
     await page.click('[data-testid="toggle-raw-files-button"]');
     await page.waitForSelector('[data-testid="raw-config-json"]');
     assert.ok((await page.locator('[data-testid="raw-config-json"]').textContent()).includes('"sub_lead"'));

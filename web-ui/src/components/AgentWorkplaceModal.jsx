@@ -13,6 +13,7 @@ import {
   Copy,
   ShieldAlert,
   RefreshCw,
+  ChevronDown,
 } from 'lucide-react';
 import { Switch as AriaSwitch } from 'react-aria-components';
 import ModelSelector from './ModelSelector';
@@ -250,14 +251,24 @@ function buildBundlePayload(draft) {
       planning_policy: {
         require_plan_first: draft.planning_policy?.require_plan_first || 'never',
         require_human_approval: Boolean(draft.planning_policy?.require_human_approval),
-        max_plan_steps: Math.max(1, Math.min(20, parseInt(draft.planning_policy?.max_plan_steps, 10) || 6)),
+        max_plan_steps: Number.isNaN(parseInt(draft.planning_policy?.max_plan_steps, 10))
+          ? 6
+          : parseInt(draft.planning_policy?.max_plan_steps, 10),
       },
       guardrails: {
-        max_steps: Math.max(1, Math.min(50, parseInt(draft.guardrails?.max_steps, 10) || 12)),
-        max_retries_per_task: Math.max(0, Math.min(5, Number.isNaN(parseInt(draft.guardrails?.max_retries_per_task, 10)) ? 2 : parseInt(draft.guardrails?.max_retries_per_task, 10))),
-        timeout_seconds: Math.max(5, Math.min(900, parseInt(draft.guardrails?.timeout_seconds, 10) || 120)),
+        max_steps: Number.isNaN(parseInt(draft.guardrails?.max_steps, 10))
+          ? 12
+          : parseInt(draft.guardrails?.max_steps, 10),
+        max_retries_per_task: Number.isNaN(parseInt(draft.guardrails?.max_retries_per_task, 10))
+          ? 2
+          : parseInt(draft.guardrails?.max_retries_per_task, 10),
+        timeout_seconds: Number.isNaN(parseInt(draft.guardrails?.timeout_seconds, 10))
+          ? 120
+          : parseInt(draft.guardrails?.timeout_seconds, 10),
         allow_direct_execution: Boolean(draft.guardrails?.allow_direct_execution),
-        max_delegation_depth: Math.max(0, Math.min(5, Number.isNaN(parseInt(draft.guardrails?.max_delegation_depth, 10)) ? 0 : parseInt(draft.guardrails?.max_delegation_depth, 10))),
+        max_delegation_depth: Number.isNaN(parseInt(draft.guardrails?.max_delegation_depth, 10))
+          ? 0
+          : parseInt(draft.guardrails?.max_delegation_depth, 10),
       },
       capabilities: {
         allowed_tools: [...(draft.capabilities?.allowed_tools || [])],
@@ -266,34 +277,84 @@ function buildBundlePayload(draft) {
       context_policy: {
         pass_full_history: Boolean(draft.context_policy?.pass_full_history),
         offload_raw_outputs_to_artifacts: Boolean(draft.context_policy?.offload_raw_outputs_to_artifacts),
-        offload_threshold_chars: Math.max(500, Math.min(100000, parseInt(draft.context_policy?.offload_threshold_chars, 10) || 6000)),
+        offload_threshold_chars: Number.isNaN(parseInt(draft.context_policy?.offload_threshold_chars, 10))
+          ? 6000
+          : parseInt(draft.context_policy?.offload_threshold_chars, 10),
       },
     },
     prompt_md: draft.prompt_md || '',
   };
 }
 
-function Toggle({ isChecked, onChange, label, isDisabled = false }) {
+const ADVANCED_ERROR_FIELD_PREFIXES = [
+  'guardrails',
+  'planning_policy',
+  'context_policy',
+  'llm.fallback_model',
+  'llm.temperature',
+  'execution_mode',
+  'title',
+  'aliases',
+];
+
+const ADVANCED_ERROR_CODES = new Set([
+  'SUPERVISOR_EXECUTION_TOOL',
+  'INVALID_TEMPERATURE',
+  'INVALID_GUARDRAILS',
+]);
+
+function hasAdvancedValidationError(issues = []) {
+  return issues.some((issue) => {
+    const field = String(issue?.field || '').toLowerCase();
+    const code = String(issue?.code || '').toUpperCase();
+    if (ADVANCED_ERROR_CODES.has(code)) return true;
+    return ADVANCED_ERROR_FIELD_PREFIXES.some(
+      (prefix) => field === prefix || field.startsWith(`${prefix}.`)
+    );
+  });
+}
+
+function countAdvancedOverrides(draft) {
+  let count = 0;
+  if (draft.llm?.fallback_model) count += 1;
+  if (draft.llm?.temperature !== null && draft.llm?.temperature !== undefined) count += 1;
+  if (draft.planning_policy?.require_human_approval) count += 1;
+  if (draft.guardrails?.allow_direct_execution) count += 1;
+  if (Number(draft.guardrails?.max_steps) !== 12) count += 1;
+  if (Number(draft.guardrails?.timeout_seconds) !== 120) count += 1;
+  if (Number(draft.guardrails?.max_retries_per_task) !== 2) count += 1;
+  if (draft.context_policy?.pass_full_history) count += 1;
+  if (!draft.context_policy?.offload_raw_outputs_to_artifacts) count += 1;
+  return count;
+}
+
+function Toggle({ isChecked, onChange, label, isDisabled = false, testId }) {
   return (
     <AriaSwitch
       isSelected={isChecked}
       onChange={onChange}
       isDisabled={isDisabled}
       aria-label={label}
+      data-testid={testId}
       className={`group inline-flex items-center select-none focus:outline-none ${
         isDisabled ? 'cursor-not-allowed opacity-45' : 'cursor-pointer'
       }`}
     >
       {({ isSelected, isFocusVisible }) => (
         <span
-          className={`relative inline-flex h-4 w-8 shrink-0 rounded-full border border-white/15 transition-colors duration-150 ease-in-out ${
+          data-checked={isSelected ? 'true' : 'false'}
+          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors duration-150 ease-in-out ${
             isFocusVisible ? 'ring-2 ring-cyan-400 ring-offset-1 ring-offset-[#14161d]' : ''
-          } ${isSelected ? 'bg-zinc-200' : 'bg-zinc-800'}`}
+          } ${
+            isSelected
+              ? 'bg-emerald-600 border-emerald-400/80'
+              : 'bg-[#1f222d] border-zinc-500'
+          }`}
         >
           <span
-            className={`pointer-events-none inline-block h-3 w-3 transform rounded-full transition duration-150 ease-in-out ${
-              isSelected ? 'translate-x-4 bg-[#0d0e12]' : 'translate-x-0.5 bg-zinc-400'
-            } mt-[1px]`}
+            className={`pointer-events-none inline-block h-3.5 w-3.5 transform rounded-full shadow-sm transition duration-150 ease-in-out ${
+              isSelected ? 'translate-x-[18px] bg-white' : 'translate-x-[2px] bg-zinc-300'
+            }`}
           />
         </span>
       )}
@@ -610,8 +671,16 @@ function AgentWorkplaceModal({ onClose, models = [], initialAgent = null }) {
         {/* Body: Topology Graph + Semantic Agent Directory */}
         <div className="flex-1 overflow-y-auto overflow-x-hidden custom-scrollbar bg-[#0d0e12] p-5 sm:p-6 space-y-5">
           <div className="flex flex-col sm:flex-row flex-wrap items-start sm:items-center justify-between gap-3 pb-4 border-b border-white/[0.08]">
-            <p className="text-xs text-zinc-400">
-              Select any node in the hierarchy graph or list below to inspect `config.json`, `prompt.md`, delegation targets, and guardrails.
+            <p className="text-xs text-zinc-400" data-testid="roster-subtitle">
+              Select any node in the hierarchy graph or list below to inspect{' '}
+              <code className="font-mono text-[11px] text-zinc-200 bg-white/[0.06] px-1.5 py-0.5 rounded border border-white/[0.08]">
+                config.json
+              </code>
+              ,{' '}
+              <code className="font-mono text-[11px] text-zinc-200 bg-white/[0.06] px-1.5 py-0.5 rounded border border-white/[0.08]">
+                prompt.md
+              </code>
+              , delegation targets, and guardrails.
             </p>
             <div className="flex items-center gap-2 flex-wrap">
               <button
@@ -764,12 +833,16 @@ function AgentEditorForm({
 }) {
   const [draft, setDraft] = useState(() => normalizeAgentToDraft(initialData));
   const [hasEdited, setHasEdited] = useState(false);
+  const [promptTouched, setPromptTouched] = useState(() => !initialData?.isNew);
+  const [validationRequested, setValidationRequested] = useState(false);
   const [validationState, setValidationState] = useState({ status: 'idle', issues: [], detail: '' });
   const [isSaving, setIsSaving] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
 
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [showRawFiles, setShowRawFiles] = useState(false);
+  const [wrapRawFiles, setWrapRawFiles] = useState(true);
   const [rawFiles, setRawFiles] = useState(null);
   const [rawFilesLoading, setRawFilesLoading] = useState(false);
   const [rawFilesError, setRawFilesError] = useState('');
@@ -802,8 +875,6 @@ function AgentEditorForm({
       if (e.key === 'Escape') {
         if (confirmingDelete) {
           setConfirmingDelete(false);
-        } else if (showRawFiles) {
-          setShowRawFiles(false);
         } else {
           onCancel?.();
         }
@@ -811,7 +882,7 @@ function AgentEditorForm({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [confirmingDelete, showRawFiles, onCancel]);
+  }, [confirmingDelete, onCancel]);
 
   const runDryRunValidation = useCallback(async (currentDraft, focusOnError = false) => {
     cancelPendingValidation();
@@ -836,6 +907,9 @@ function AgentEditorForm({
       const issues = Array.isArray(json?.issues)
         ? json.issues
         : [{ code: 'VALIDATION_ERROR', field: 'config', agent_id: payload.config.id, message: json?.detail || 'Validation failed.' }];
+      if (hasAdvancedValidationError(issues)) {
+        setShowAdvanced(true);
+      }
       setValidationState({
         status: 'invalid',
         issues,
@@ -856,9 +930,13 @@ function AgentEditorForm({
     }
   }, [cancelPendingValidation]);
 
-  // Debounced live dry-run validation after user edits
+  // Debounced live dry-run validation after user edits.
+  // Never auto-validate a freshly opened blank New Specialist form before prompt is touched or Validate/Save is clicked.
   useEffect(() => {
     if (!hasEdited) return undefined;
+    if (draft.isNew && !promptTouched && !validationRequested && !String(draft.prompt_md || '').trim()) {
+      return undefined;
+    }
     validateTimerRef.current = setTimeout(() => {
       validateTimerRef.current = null;
       runDryRunValidation(draft, false);
@@ -869,7 +947,7 @@ function AgentEditorForm({
         validateTimerRef.current = null;
       }
     };
-  }, [draft, hasEdited, runDryRunValidation]);
+  }, [draft, hasEdited, promptTouched, validationRequested, runDryRunValidation]);
 
   useEffect(() => {
     return () => {
@@ -911,6 +989,7 @@ function AgentEditorForm({
   };
 
   const applyTemplate = (tmpl) => {
+    setPromptTouched(true);
     updateDraft((prev) => ({
       ...prev,
       id: prev.isNew ? tmpl.id : prev.id,
@@ -987,6 +1066,7 @@ function AgentEditorForm({
   };
 
   const insertPlaceholder = (varName) => {
+    setPromptTouched(true);
     const token = `{{${varName}}}`;
     const el = promptRef.current;
     if (el && typeof el.selectionStart === 'number') {
@@ -1012,6 +1092,8 @@ function AgentEditorForm({
     e.preventDefault();
     cancelPendingValidation();
     setHasEdited(true);
+    setPromptTouched(true);
+    setValidationRequested(true);
     setIsSaving(true);
 
     const payload = buildBundlePayload(draft);
@@ -1039,6 +1121,9 @@ function AgentEditorForm({
                 message: json?.detail || `Save failed (HTTP ${res.status}).`,
               },
             ];
+        if (hasAdvancedValidationError(issues)) {
+          setShowAdvanced(true);
+        }
         setValidationState({
           status: 'invalid',
           issues,
@@ -1114,10 +1199,18 @@ function AgentEditorForm({
     }
   });
 
-  const delegateCandidates = allAgents.filter((a) => a.id !== draft.id);
+  // Filter out self AND post_processor agents (e.g., Verifier) from worker delegation targets
+  const delegateCandidates = allAgents.filter(
+    (a) => a.id !== draft.id && (a.execution_mode || 'worker') !== 'post_processor'
+  );
   const isSupervisorRestricted =
     draft.execution_mode === 'supervisor' && !draft.guardrails.allow_direct_execution;
   const usesDefaultTemperature = draft.llm.temperature === null;
+  const advancedOverrideCount = countAdvancedOverrides(draft);
+  const advancedHasError =
+    validationState.status === 'invalid' && hasAdvancedValidationError(validationState.issues);
+  const modeDisplayLabel =
+    draft.execution_mode === 'post_processor' ? 'post-processor' : draft.execution_mode;
 
   return (
     <form className="flex-1 flex flex-col min-h-0 overflow-hidden" onSubmit={handleSubmit} noValidate>
@@ -1140,22 +1233,9 @@ function AgentEditorForm({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {!draft.isNew && (
-            <button
-              type="button"
-              data-testid="toggle-raw-files-button"
-              onClick={handleOpenRawFiles}
-              aria-pressed={showRawFiles}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400 ${
-                showRawFiles
-                  ? 'bg-white/10 border-white/25 text-zinc-100'
-                  : 'bg-white/[0.04] border-white/10 text-zinc-300 hover:bg-white/10'
-              }`}
-            >
-              <FileCode2 size={13} aria-hidden="true" />
-              <span>{showRawFiles ? 'Back to Editor' : 'Raw Files'}</span>
-            </button>
-          )}
+          <span className="text-[10px] font-mono px-2 py-0.5 rounded border border-white/15 bg-white/[0.05] text-zinc-300">
+            {modeDisplayLabel}
+          </span>
           <button
             type="button"
             onClick={onCancel}
@@ -1206,262 +1286,352 @@ function AgentEditorForm({
         </div>
       )}
 
-      {/* Main Scrollable Content: Raw Files Viewer OR Structured Editor */}
-      {showRawFiles ? (
-        <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 custom-scrollbar bg-[#0d0e12] space-y-5">
-          {rawFilesLoading ? (
-            <div className="py-12 text-center text-xs text-zinc-400">Loading raw bundle files...</div>
-          ) : rawFilesError ? (
-            <div role="alert" className="rounded-lg border border-rose-500/35 bg-rose-500/10 p-4 text-xs text-rose-200">
-              {rawFilesError}
-            </div>
-          ) : rawFiles ? (
-            <>
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-mono font-semibold text-zinc-200">{rawFiles.config_path}</span>
-                  <button
-                    type="button"
-                    onClick={() => handleCopyText('config', rawFiles.config_json)}
-                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded-md border border-white/15 bg-white/[0.05] text-zinc-200 hover:bg-white/10 cursor-pointer"
-                  >
-                    {copiedFile === 'config' ? <Check size={11} /> : <Copy size={11} />}
-                    <span>{copiedFile === 'config' ? 'Copied' : 'Copy JSON'}</span>
-                  </button>
-                </div>
-                <pre
-                  data-testid="raw-config-json"
-                  className="rounded-xl border border-white/10 bg-[#14161d] p-4 text-xs font-mono text-zinc-200 overflow-x-auto leading-relaxed"
+      {/* Main Scrollable Progressive-Disclosure Editor */}
+      <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-5 sm:p-6 custom-scrollbar bg-[#0d0e12] space-y-6">
+        {/* Starter Templates (only on create) */}
+        {draft.isNew && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-white/[0.08]">
+            <span className="text-xs text-zinc-300">Start from scratch or load a starter template:</span>
+            <div className="flex items-center flex-wrap gap-1.5">
+              {PRESET_TEMPLATES.map((tmpl) => (
+                <button
+                  key={tmpl.id}
+                  type="button"
+                  className="px-2.5 py-1 text-xs font-medium text-zinc-200 border border-white/15 bg-white/[0.05] hover:bg-white/10 rounded-md transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400"
+                  onClick={() => applyTemplate(tmpl)}
                 >
-                  {rawFiles.config_json}
-                </pre>
-              </div>
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-mono font-semibold text-zinc-200">{rawFiles.prompt_path}</span>
-                  <button
-                    type="button"
-                    onClick={() => handleCopyText('prompt', rawFiles.prompt_md)}
-                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded-md border border-white/15 bg-white/[0.05] text-zinc-200 hover:bg-white/10 cursor-pointer"
-                  >
-                    {copiedFile === 'prompt' ? <Check size={11} /> : <Copy size={11} />}
-                    <span>{copiedFile === 'prompt' ? 'Copied' : 'Copy Markdown'}</span>
-                  </button>
-                </div>
-                <pre
-                  data-testid="raw-prompt-md"
-                  className="rounded-xl border border-white/10 bg-[#14161d] p-4 text-xs font-mono text-zinc-200 overflow-x-auto whitespace-pre-wrap leading-relaxed"
-                >
-                  {rawFiles.prompt_md}
-                </pre>
-              </div>
-            </>
-          ) : null}
-        </div>
-      ) : (
-        <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-5 sm:p-6 custom-scrollbar bg-[#0d0e12] space-y-6">
-          {/* Presets Bar (only on create) */}
-          {draft.isNew && (
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-white/[0.08]">
-              <span className="text-xs text-zinc-300">Start from scratch or load a starter template:</span>
-              <div className="flex items-center flex-wrap gap-1.5">
-                {PRESET_TEMPLATES.map((tmpl) => (
-                  <button
-                    key={tmpl.id}
-                    type="button"
-                    className="px-2.5 py-1 text-xs font-medium text-zinc-200 border border-white/15 bg-white/[0.05] hover:bg-white/10 rounded-md transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400"
-                    onClick={() => applyTemplate(tmpl)}
-                  >
-                    + {tmpl.name}
-                  </button>
-                ))}
-              </div>
+                  + {tmpl.name}
+                </button>
+              ))}
             </div>
-          )}
+          </div>
+        )}
 
-          {/* Section 1: Identity & Execution Mode */}
-          <fieldset className="space-y-4">
-            <legend className="text-xs font-semibold text-zinc-200 uppercase tracking-wider mb-1">
-              1. Identity &amp; Execution Mode
-            </legend>
+        {/* CORE GROUP 1: Identity */}
+        <fieldset className="space-y-4">
+          <legend className="text-xs font-semibold text-zinc-200 uppercase tracking-wider">
+            Identity
+          </legend>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-1.5">
-                <label htmlFor="agent-name" className="text-xs font-medium text-zinc-200 block">
-                  Display Name <span className="text-rose-400" aria-hidden="true">*</span>
-                </label>
-                <input
-                  id="agent-name"
-                  name="name"
-                  type="text"
-                  required
-                  value={draft.name}
-                  onChange={(e) => {
-                    const nextName = e.target.value;
-                    updateDraft((prev) => ({
-                      ...prev,
-                      name: nextName,
-                      id: prev.isNew && !prev.idTouched ? slugifyAgentId(nextName) : prev.id,
-                    }));
-                  }}
-                  placeholder="e.g. SecurityAuditor"
-                  className="w-full bg-[#14161d] border border-white/15 rounded-lg px-3 py-2 text-xs text-zinc-100 font-mono focus-visible:outline-2 focus-visible:outline-cyan-400"
-                />
-                <p className="text-[11px] text-zinc-400">Shown in traces, fleet graph, and role assignments.</p>
-              </div>
-
-              <div className="space-y-1.5">
-                <label htmlFor="agent-id" className="text-xs font-medium text-zinc-200 block">
-                  Bundle ID (folder name) <span className="text-rose-400" aria-hidden="true">*</span>
-                </label>
-                <input
-                  id="agent-id"
-                  name="id"
-                  type="text"
-                  required
-                  readOnly={!draft.isNew}
-                  spellCheck={false}
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  value={draft.id}
-                  onChange={(e) =>
-                    updateDraft((prev) => ({
-                      ...prev,
-                      id: e.target.value.toLowerCase(),
-                      idTouched: true,
-                    }))
-                  }
-                  placeholder="e.g. security_auditor"
-                  className={`w-full border rounded-lg px-3 py-2 text-xs font-mono focus-visible:outline-2 focus-visible:outline-cyan-400 ${
-                    draft.isNew
-                      ? 'bg-[#14161d] border-white/15 text-zinc-100'
-                      : 'bg-[#11131a] border-white/[0.08] text-zinc-400 cursor-not-allowed'
-                  }`}
-                />
-                <p className="text-[11px] text-zinc-400">
-                  {draft.isNew
-                    ? 'Lowercase snake_case (2 to 52 chars). Synthesizes delegate_to_<id>.'
-                    : 'Immutable bundle folder identifier under agents/.'}
-                </p>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="space-y-1.5 md:col-span-2">
-                <label htmlFor="agent-title" className="text-xs font-medium text-zinc-200 block">
-                  Role Title
-                </label>
-                <input
-                  id="agent-title"
-                  name="title"
-                  type="text"
-                  value={draft.title}
-                  onChange={(e) => updateDraft((prev) => ({ ...prev, title: e.target.value }))}
-                  placeholder="e.g. Security & Vulnerability Auditor"
-                  className="w-full bg-[#14161d] border border-white/15 rounded-lg px-3 py-2 text-xs text-zinc-100 focus-visible:outline-2 focus-visible:outline-cyan-400"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label htmlFor="agent-aliases" className="text-xs font-medium text-zinc-200 block">
-                  Aliases (comma-separated)
-                </label>
-                <input
-                  id="agent-aliases"
-                  name="aliases"
-                  type="text"
-                  spellCheck={false}
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  value={draft.aliasesText}
-                  onChange={(e) => updateDraft((prev) => ({ ...prev, aliasesText: e.target.value }))}
-                  placeholder="e.g. Auditor, SecBot"
-                  className="w-full bg-[#14161d] border border-white/15 rounded-lg px-3 py-2 text-xs text-zinc-100 font-mono focus-visible:outline-2 focus-visible:outline-cyan-400"
-                />
-              </div>
-            </div>
-
+          <div className="grid grid-cols-1 md:grid-cols-[1fr_auto] gap-3 items-end">
             <div className="space-y-1.5">
-              <label htmlFor="agent-description" className="text-xs font-medium text-zinc-200 block">
-                Delegation Directive (Description)
+              <label htmlFor="agent-name" className="text-xs font-medium text-zinc-200 block">
+                Display Name <span className="text-rose-400" aria-hidden="true">*</span>
               </label>
               <input
-                id="agent-description"
-                name="description"
+                id="agent-name"
+                name="name"
                 type="text"
-                value={draft.description}
-                onChange={(e) => updateDraft((prev) => ({ ...prev, description: e.target.value }))}
-                placeholder="Describe when supervisors should delegate tasks to this agent..."
-                className="w-full bg-[#14161d] border border-white/15 rounded-lg px-3 py-2 text-xs text-zinc-100 focus-visible:outline-2 focus-visible:outline-cyan-400"
+                required
+                value={draft.name}
+                onChange={(e) => {
+                  const nextName = e.target.value;
+                  updateDraft((prev) => ({
+                    ...prev,
+                    name: nextName,
+                    id: prev.isNew && !prev.idTouched ? slugifyAgentId(nextName) : prev.id,
+                  }));
+                }}
+                placeholder="e.g. SecurityAuditor"
+                className="w-full bg-[#14161d] border border-white/15 rounded-lg px-3 py-2 text-xs text-zinc-100 font-mono focus-visible:outline-2 focus-visible:outline-cyan-400"
               />
-              <p className="text-[11px] text-zinc-400">
-                Exposed in the synthesized delegate_to_{draft.id || '<id>'} tool description for parent supervisors.
-              </p>
             </div>
 
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl bg-[#14161d] border border-white/[0.09] px-4 py-3">
-              <div>
-                <div className="text-xs font-medium text-zinc-200">Agent Enabled</div>
-                <p className="text-[11px] text-zinc-400">Disabled agents stay on disk but are excluded from active orchestration.</p>
-              </div>
+            <div className="flex items-center justify-between md:justify-end gap-3 rounded-lg bg-[#14161d] border border-white/[0.1] px-3 py-1.5 h-[34px]">
+              <span className="text-xs font-medium text-zinc-200">Enabled</span>
               <Toggle
+                testId="agent-enabled-toggle"
                 isChecked={draft.enabled}
                 onChange={(val) => updateDraft((prev) => ({ ...prev, enabled: val }))}
                 label="Agent Enabled"
               />
             </div>
+          </div>
 
-            {/* Execution Mode Visible Radio Group */}
-            <div className="space-y-2">
-              <span className="text-xs font-medium text-zinc-200 block">Execution Mode</span>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5" role="radiogroup" aria-label="Execution Mode">
+          {/* Compact Slug ID Pill */}
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <label htmlFor="agent-id" className="text-[11px] font-medium text-zinc-400 shrink-0">
+              Slug ID
+            </label>
+            <div
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 font-mono text-[11px] max-w-full ${
+                draft.isNew
+                  ? 'bg-[#14161d] border-white/15 text-zinc-100 focus-within:border-cyan-400/60'
+                  : 'bg-[#11131a] border-white/[0.08] text-zinc-300'
+              }`}
+            >
+              <span className="text-zinc-500 select-none">agents/</span>
+              <input
+                id="agent-id"
+                name="id"
+                type="text"
+                required
+                readOnly={!draft.isNew}
+                spellCheck={false}
+                autoCapitalize="none"
+                autoCorrect="off"
+                value={draft.id}
+                onChange={(e) =>
+                  updateDraft((prev) => ({
+                    ...prev,
+                    id: e.target.value.toLowerCase(),
+                    idTouched: true,
+                  }))
+                }
+                placeholder="security_auditor"
+                className={`bg-transparent outline-none font-mono text-[11px] w-44 max-w-[55vw] ${
+                  draft.isNew ? 'text-zinc-100 placeholder:text-zinc-500' : 'text-zinc-300 cursor-not-allowed'
+                }`}
+              />
+              <span className="text-zinc-500 select-none">/</span>
+            </div>
+            <span className="text-[11px] text-zinc-400">
+              {draft.isNew ? 'Auto-slugified (editable on create).' : 'Immutable folder ID.'}
+            </span>
+          </div>
+
+          {/* Role Description */}
+          <div className="space-y-1.5">
+            <label htmlFor="agent-description" className="text-xs font-medium text-zinc-200 block">
+              Role Description
+            </label>
+            <input
+              id="agent-description"
+              name="description"
+              type="text"
+              value={draft.description}
+              onChange={(e) => updateDraft((prev) => ({ ...prev, description: e.target.value }))}
+              placeholder="When Lead Agent should delegate tasks to this specialist..."
+              className="w-full bg-[#14161d] border border-white/15 rounded-lg px-3 py-2 text-xs text-zinc-100 focus-visible:outline-2 focus-visible:outline-cyan-400"
+            />
+            <p className="text-[11px] text-zinc-400">
+              Exposed in <code className="font-mono text-zinc-300">delegate_to_{draft.id || '<id>'}</code> so supervisors know when to invoke this agent.
+            </p>
+          </div>
+        </fieldset>
+
+        {/* CORE GROUP 2: Model */}
+        <fieldset className="space-y-3.5 pt-5 border-t border-white/[0.08]">
+          <legend className="text-xs font-semibold text-zinc-200 uppercase tracking-wider">
+            Model
+          </legend>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
+            <div className="space-y-1.5">
+              <span className="text-xs font-medium text-zinc-200 block">Primary Model</span>
+              <ModelSelector
+                selectedModel={draft.llm.model}
+                setSelectedModel={(val) =>
+                  updateDraft((prev) => ({ ...prev, llm: { ...prev.llm, model: val } }))
+                }
+                availableModels={models}
+                label="Model"
+                allowDefault={true}
+                defaultLabel="Inherit Default Model"
+                isFullWidth={true}
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <span className="text-xs font-medium text-zinc-200 block">Reasoning Effort</span>
+              <div
+                className="grid grid-cols-4 gap-1 p-1 bg-[#14161d] border border-white/[0.1] rounded-lg h-[38px]"
+                role="radiogroup"
+                aria-label="Reasoning Effort"
+              >
                 {[
-                  { id: 'supervisor', label: 'Supervisor', desc: 'Plans and delegates to allowed subagents.' },
-                  { id: 'worker', label: 'Worker', desc: 'Executes scoped tool tasks for a supervisor.' },
-                  { id: 'post_processor', label: 'Post-Processor', desc: 'Verifies or formats final draft outputs.' },
+                  { id: '', label: 'Default' },
+                  { id: 'low', label: 'Low' },
+                  { id: 'medium', label: 'Medium' },
+                  { id: 'high', label: 'High' },
                 ].map((opt) => {
-                  const selected = draft.execution_mode === opt.id;
+                  const currentVal = draft.llm.reasoning_effort || '';
+                  const selected = currentVal === opt.id;
                   return (
                     <label
-                      key={opt.id}
-                      data-testid={`execution-mode-${opt.id}`}
-                      className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition-colors ${
+                      key={opt.id || 'default'}
+                      className={`flex items-center justify-center rounded-md text-[11px] font-medium cursor-pointer transition-colors ${
                         selected
-                          ? 'bg-white/[0.08] border-cyan-400/60 text-zinc-100'
-                          : 'bg-[#14161d] border-white/[0.08] text-zinc-300 hover:border-white/20'
+                          ? 'bg-white/12 text-white border border-cyan-400/50'
+                          : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04] border border-transparent'
                       }`}
                     >
                       <input
                         type="radio"
-                        name="execution_mode"
+                        name="reasoning_effort"
                         value={opt.id}
                         checked={selected}
-                        onChange={() => handleModeChange(opt.id)}
-                        className="mt-0.5 accent-cyan-400"
+                        onChange={() =>
+                          updateDraft((prev) => ({
+                            ...prev,
+                            llm: { ...prev.llm, reasoning_effort: opt.id || null },
+                          }))
+                        }
+                        className="sr-only"
                       />
-                      <span className="flex flex-col gap-0.5">
-                        <span className="text-xs font-semibold">{opt.label}</span>
-                        <span className="text-[11px] text-zinc-400 leading-snug">{opt.desc}</span>
-                      </span>
+                      <span>{opt.label}</span>
                     </label>
                   );
                 })}
               </div>
             </div>
-          </fieldset>
+          </div>
+        </fieldset>
 
-          {/* Section 2: Delegation Targets (Supervisors) */}
-          {(draft.execution_mode === 'supervisor' || draft.capabilities.allowed_subagents.length > 0) && (
-            <fieldset className="space-y-3 pt-5 border-t border-white/[0.08]">
-              <legend className="text-xs font-semibold text-zinc-200 uppercase tracking-wider">
-                2. Allowed Subagents (Delegation Targets)
-              </legend>
-              <p className="text-xs text-zinc-400">
-                Each checked agent becomes a dynamic <code className="font-mono text-zinc-200">delegate_to_&lt;id&gt;</code> handoff tool. Circular chains are rejected automatically.
-              </p>
+        {/* CORE GROUP 3: Instructions (prompt.md) */}
+        <fieldset className="space-y-3 pt-5 border-t border-white/[0.08]">
+          <legend className="text-xs font-semibold text-zinc-200 uppercase tracking-wider">
+            Instructions (<span className="font-mono normal-case">prompt.md</span>)
+          </legend>
+
+          <div className="space-y-1.5">
+            <label htmlFor="agent-prompt-md" className="text-xs font-medium text-zinc-200 block">
+              Prompt Markdown <span className="text-rose-400" aria-hidden="true">*</span>
+            </label>
+            <textarea
+              id="agent-prompt-md"
+              ref={promptRef}
+              data-testid="agent-prompt-textarea"
+              required
+              rows={8}
+              value={draft.prompt_md}
+              onChange={(e) => {
+                setPromptTouched(true);
+                updateDraft((prev) => ({ ...prev, prompt_md: e.target.value }));
+              }}
+              placeholder="Write clear role instructions in Markdown. Use {{workspace_name}}, {{objective}}, etc."
+              className="w-full min-h-[150px] resize-y bg-[#14161d] border border-white/15 rounded-lg p-3 text-xs font-mono text-zinc-100 leading-relaxed focus-visible:outline-2 focus-visible:outline-cyan-400"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="text-[11px] text-zinc-400">
+              Insert supported <code className="font-mono text-zinc-300">{'{{placeholder}}'}</code> variables at cursor:
+            </div>
+            <div className="flex flex-wrap gap-1.5" data-testid="placeholder-chips">
+              {allowedPlaceholders.map((ph) => (
+                <button
+                  key={ph}
+                  type="button"
+                  onClick={() => insertPlaceholder(ph)}
+                  className="px-2 py-0.5 text-[11px] font-mono rounded-md border border-white/15 bg-[#14161d] text-cyan-300 hover:bg-white/10 hover:border-cyan-400/40 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400"
+                >
+                  {`{{${ph}}}`}
+                </button>
+              ))}
+            </div>
+          </div>
+        </fieldset>
+
+        {/* CORE GROUP 4: Capabilities (Tools + Supervisor Delegation Targets) */}
+        <fieldset className="space-y-4 pt-5 border-t border-white/[0.08]">
+          <legend className="text-xs font-semibold text-zinc-200 uppercase tracking-wider">
+            Capabilities
+          </legend>
+
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-zinc-200">
+                Permitted Tools ({draft.capabilities.allowed_tools.length})
+              </span>
+              {isSupervisorRestricted && (
+                <span className="text-[11px] text-amber-300 font-mono">
+                  Execution tools locked (enable in Advanced Guardrails)
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {allTools.map((t) => {
+                const isChecked = draft.capabilities.allowed_tools.includes(t.id);
+                const privilege = t.privilege || 'read_only';
+                const privStyle = PRIVILEGE_STYLES[privilege] || PRIVILEGE_STYLES.read_only;
+                const isExecution = privilege === 'execution';
+                const isLockedForSupervisor = isSupervisorRestricted && isExecution && !isChecked;
+                const isBlockedButChecked = isSupervisorRestricted && isExecution && isChecked;
+                const isAutoPlanningTool =
+                  t.id === 'save_plan' && draft.planning_policy.require_plan_first !== 'never';
+
+                return (
+                  <div
+                    key={t.id}
+                    data-testid={`tool-card-${t.id}`}
+                    data-privilege={privilege}
+                    className={`flex flex-col gap-1.5 p-3 w-full rounded-xl border transition-colors ${
+                      isBlockedButChecked
+                        ? 'border-rose-500/50 bg-rose-500/10'
+                        : isLockedForSupervisor
+                          ? 'border-white/[0.06] bg-[#11131a] opacity-65'
+                          : isChecked
+                            ? 'border-emerald-500/35 bg-white/[0.05]'
+                            : 'border-white/[0.08] bg-[#14161d] hover:border-white/20'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2.5">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="text-xs font-semibold text-zinc-100 truncate">{t.name}</span>
+                          <span
+                            className={`text-[9px] px-1.5 py-0.5 rounded font-mono border shrink-0 ${privStyle.cls}`}
+                          >
+                            {privStyle.label}
+                          </span>
+                        </div>
+                        {t.id && t.id !== t.name && (
+                          <div className="text-[10px] font-mono text-zinc-400 truncate">{t.id}</div>
+                        )}
+                      </div>
+                      <div className="shrink-0 pt-0.5">
+                        <Toggle
+                          isChecked={isChecked}
+                          isDisabled={isLockedForSupervisor}
+                          onChange={() => {
+                            if (!isLockedForSupervisor) toggleTool(t.id);
+                          }}
+                          label={`Toggle ${t.name}`}
+                        />
+                      </div>
+                    </div>
+
+                    <p className="text-[11px] text-zinc-400 leading-snug line-clamp-2">{t.description}</p>
+
+                    {isLockedForSupervisor && (
+                      <div className="inline-flex items-center gap-1 text-[11px] text-amber-300 font-medium">
+                        <Lock size={11} className="shrink-0" aria-hidden="true" />
+                        <span>Locked for supervisor (enable direct execution)</span>
+                      </div>
+                    )}
+                    {isBlockedButChecked && (
+                      <div className="inline-flex items-center gap-1 text-[11px] text-rose-300 font-medium">
+                        <AlertTriangle size={11} className="shrink-0" aria-hidden="true" />
+                        <span>Blocked by supervisor guardrail (uncheck or enable direct execution)</span>
+                      </div>
+                    )}
+                    {isAutoPlanningTool && (
+                      <div className="text-[11px] text-cyan-300">
+                        Auto-bound during planning phase when require_plan_first is active.
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Delegation Targets (Supervisors ONLY — post_processor agents like Verifier excluded) */}
+          {draft.execution_mode === 'supervisor' && (
+            <div className="space-y-2.5 pt-4 border-t border-white/[0.08]" data-testid="delegation-targets-section">
+              <div className="space-y-0.5">
+                <div className="text-xs font-medium text-zinc-200">
+                  Delegation Targets ({draft.capabilities.allowed_subagents.length})
+                </div>
+                <p className="text-[11px] text-zinc-400">
+                  Checked specialists synthesize <code className="font-mono text-zinc-300">delegate_to_&lt;id&gt;</code> handoff tools. Post-processors run automatically after synthesis and are excluded.
+                </p>
+              </div>
 
               {delegateCandidates.length === 0 ? (
-                <p className="text-xs text-zinc-400 italic">No other configured agents available to delegate to.</p>
+                <p className="text-xs text-zinc-400 italic">No worker or sub-supervisor agents available to delegate to.</p>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   {delegateCandidates.map((cand) => {
@@ -1471,7 +1641,7 @@ function AgentEditorForm({
                       <label
                         key={cand.id}
                         data-testid={`subagent-option-${cand.id}`}
-                        className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition-colors ${
+                        className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-colors ${
                           checked
                             ? 'bg-white/[0.07] border-cyan-400/50 text-zinc-100'
                             : 'bg-[#14161d] border-white/[0.08] text-zinc-300 hover:border-white/20'
@@ -1502,31 +1672,138 @@ function AgentEditorForm({
                   })}
                 </div>
               )}
-            </fieldset>
+            </div>
           )}
+        </fieldset>
 
-          {/* Section 3: LLM & Nullable Temperature Controls */}
-          <fieldset className="space-y-4 pt-5 border-t border-white/[0.08]">
-            <legend className="text-xs font-semibold text-zinc-200 uppercase tracking-wider">
-              3. LLM, Nullable Temperature &amp; Reasoning Effort
-            </legend>
+        {/* LAYER 2: Collapsed-by-default Advanced Settings Accordion */}
+        <details
+          data-testid="advanced-settings-accordion"
+          open={showAdvanced}
+          className="bludai-disclosure rounded-xl border border-white/[0.1] bg-[#12141c]"
+        >
+          <summary
+            data-testid="advanced-settings-toggle"
+            onClick={(e) => {
+              e.preventDefault();
+              setShowAdvanced((prev) => !prev);
+            }}
+            className="flex items-center justify-between gap-3 px-4 py-3 cursor-pointer select-none rounded-xl hover:bg-white/[0.03] transition-colors focus-visible:outline-2 focus-visible:outline-cyan-400"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <ChevronDown
+                size={15}
+                className={`text-zinc-400 shrink-0 transition-transform duration-150 ${
+                  showAdvanced ? 'rotate-0' : '-rotate-90'
+                }`}
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <span className="text-xs font-semibold text-zinc-100 block">Advanced Settings</span>
+                <span className="text-[11px] text-zinc-400 block truncate">
+                  Execution mode, role title, aliases, fallback model, temperature, guardrails, context &amp; raw files
+                </span>
+              </div>
+            </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-1.5">
-                <span className="text-xs font-medium text-zinc-200 block">Primary Model</span>
-                <ModelSelector
-                  selectedModel={draft.llm.model}
-                  setSelectedModel={(val) =>
-                    updateDraft((prev) => ({ ...prev, llm: { ...prev.llm, model: val } }))
-                  }
-                  availableModels={models}
-                  label="Model"
-                  allowDefault={true}
-                  defaultLabel="Inherit Default Model"
-                  isFullWidth={true}
-                />
+            <div className="flex items-center gap-1.5 shrink-0">
+              {advancedHasError && (
+                <span
+                  data-testid="advanced-error-badge"
+                  className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-rose-500/40 bg-rose-500/15 text-rose-300"
+                >
+                  Needs attention
+                </span>
+              )}
+              {advancedOverrideCount > 0 && (
+                <span
+                  data-testid="advanced-overrides-badge"
+                  className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-cyan-500/30 bg-cyan-500/10 text-cyan-300"
+                >
+                  {advancedOverrideCount} custom
+                </span>
+              )}
+            </div>
+          </summary>
+
+          <div className="px-4 pb-4 pt-3 border-t border-white/[0.08] space-y-5">
+            {/* Execution Mode, Role Title & Aliases */}
+            <div className="space-y-3">
+              <div className="space-y-2">
+                <span className="text-xs font-medium text-zinc-200 block">Execution Mode</span>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5" role="radiogroup" aria-label="Execution Mode">
+                  {[
+                    { id: 'supervisor', label: 'Supervisor', desc: 'Plans and delegates to allowed subagents.' },
+                    { id: 'worker', label: 'Worker', desc: 'Executes scoped tool tasks for a supervisor.' },
+                    { id: 'post_processor', label: 'Post-Processor', desc: 'Verifies or formats final draft outputs.' },
+                  ].map((opt) => {
+                    const selected = draft.execution_mode === opt.id;
+                    return (
+                      <label
+                        key={opt.id}
+                        data-testid={`execution-mode-${opt.id}`}
+                        className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-colors ${
+                          selected
+                            ? 'bg-white/[0.08] border-cyan-400/60 text-zinc-100'
+                            : 'bg-[#14161d] border-white/[0.08] text-zinc-300 hover:border-white/20'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="execution_mode"
+                          value={opt.id}
+                          checked={selected}
+                          onChange={() => handleModeChange(opt.id)}
+                          className="mt-0.5 accent-cyan-400"
+                        />
+                        <span className="flex flex-col gap-0.5">
+                          <span className="text-xs font-semibold">{opt.label}</span>
+                          <span className="text-[11px] text-zinc-400 leading-snug">{opt.desc}</span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
               </div>
 
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="space-y-1.5 md:col-span-2">
+                  <label htmlFor="agent-title" className="text-xs font-medium text-zinc-200 block">
+                    Role Title
+                  </label>
+                  <input
+                    id="agent-title"
+                    name="title"
+                    type="text"
+                    value={draft.title}
+                    onChange={(e) => updateDraft((prev) => ({ ...prev, title: e.target.value }))}
+                    placeholder="e.g. Security & Vulnerability Auditor"
+                    className="w-full bg-[#14161d] border border-white/15 rounded-lg px-3 py-2 text-xs text-zinc-100 focus-visible:outline-2 focus-visible:outline-cyan-400"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="agent-aliases" className="text-xs font-medium text-zinc-200 block">
+                    Aliases (comma-separated)
+                  </label>
+                  <input
+                    id="agent-aliases"
+                    name="aliases"
+                    type="text"
+                    spellCheck={false}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    value={draft.aliasesText}
+                    onChange={(e) => updateDraft((prev) => ({ ...prev, aliasesText: e.target.value }))}
+                    placeholder="e.g. Auditor, SecBot"
+                    className="w-full bg-[#14161d] border border-white/15 rounded-lg px-3 py-2 text-xs text-zinc-100 font-mono focus-visible:outline-2 focus-visible:outline-cyan-400"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Fallback Model & Nullable Temperature Override */}
+            <div className="space-y-3 pt-4 border-t border-white/[0.08]">
               <div className="space-y-1.5">
                 <span className="text-xs font-medium text-zinc-200 block">Fallback Model</span>
                 <ModelSelector
@@ -1544,127 +1821,78 @@ function AgentEditorForm({
                   isFullWidth={true}
                 />
               </div>
-            </div>
 
-            {/* Nullable Temperature Control */}
-            <div className="rounded-xl bg-[#14161d] border border-white/[0.09] p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <div className="text-xs font-medium text-zinc-200">Temperature</div>
-                  <p className="text-[11px] text-zinc-400">
-                    Leave at model default (null) for reasoning and effort models to prevent upstream HTTP 400 errors.
-                  </p>
+              <div className="rounded-xl bg-[#14161d] border border-white/[0.09] p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-medium text-zinc-200">Temperature Override</div>
+                    <p className="text-[11px] text-zinc-400">
+                      Leave at model default (null) for reasoning models to prevent upstream HTTP 400 errors.
+                    </p>
+                  </div>
+                  <label className="inline-flex items-center gap-2 text-xs text-zinc-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      data-testid="temperature-null-toggle"
+                      checked={usesDefaultTemperature}
+                      onChange={(e) => {
+                        const useNull = e.target.checked;
+                        updateDraft((prev) => ({
+                          ...prev,
+                          llm: { ...prev.llm, temperature: useNull ? null : 0.2 },
+                        }));
+                      }}
+                      className="accent-cyan-400"
+                    />
+                    <span>Use model default (null)</span>
+                  </label>
                 </div>
-                <label className="inline-flex items-center gap-2 text-xs text-zinc-200 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    data-testid="temperature-null-toggle"
-                    checked={usesDefaultTemperature}
-                    onChange={(e) => {
-                      const useNull = e.target.checked;
-                      updateDraft((prev) => ({
-                        ...prev,
-                        llm: { ...prev.llm, temperature: useNull ? null : 0.2 },
-                      }));
-                    }}
-                    className="accent-cyan-400"
-                  />
-                  <span>Use model default (null)</span>
-                </label>
-              </div>
 
-              {!usesDefaultTemperature && (
-                <div className="flex items-center gap-3 pt-2 border-t border-white/[0.08]">
-                  <input
-                    type="range"
-                    min={0.0}
-                    max={2.0}
-                    step={0.05}
-                    aria-label="Temperature override slider"
-                    value={Number(draft.llm.temperature)}
-                    onChange={(e) =>
-                      updateDraft((prev) => ({
-                        ...prev,
-                        llm: { ...prev.llm, temperature: parseFloat(e.target.value) },
-                      }))
-                    }
-                    className="flex-1 h-1.5 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-zinc-200"
-                  />
-                  <input
-                    type="number"
-                    data-testid="temperature-override-input"
-                    aria-label="Temperature override value"
-                    min={0.0}
-                    max={2.0}
-                    step={0.05}
-                    value={draft.llm.temperature}
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      if (raw === '') {
-                        updateDraft((prev) => ({ ...prev, llm: { ...prev.llm, temperature: null } }));
-                        return;
+                {!usesDefaultTemperature && (
+                  <div className="flex items-center gap-3 pt-2 border-t border-white/[0.08]">
+                    <input
+                      type="range"
+                      min={0.0}
+                      max={2.0}
+                      step={0.05}
+                      aria-label="Temperature override slider"
+                      value={Number(draft.llm.temperature)}
+                      onChange={(e) =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          llm: { ...prev.llm, temperature: parseFloat(e.target.value) },
+                        }))
                       }
-                      const num = parseFloat(raw);
-                      if (!Number.isNaN(num)) {
-                        updateDraft((prev) => ({ ...prev, llm: { ...prev.llm, temperature: num } }));
-                      }
-                    }}
-                    className="w-20 bg-[#0d0e12] border border-white/15 rounded-lg px-2.5 py-1 text-xs font-mono text-zinc-100 focus-visible:outline-2 focus-visible:outline-cyan-400"
-                  />
-                </div>
-              )}
-            </div>
-
-            {/* Reasoning Effort Visible Radio Group */}
-            <div className="space-y-2">
-              <span className="text-xs font-medium text-zinc-200 block">Reasoning Effort</span>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2" role="radiogroup" aria-label="Reasoning Effort">
-                {[
-                  { id: '', label: 'Default (null)' },
-                  { id: 'low', label: 'low' },
-                  { id: 'medium', label: 'medium' },
-                  { id: 'high', label: 'high' },
-                ].map((opt) => {
-                  const currentVal = draft.llm.reasoning_effort || '';
-                  const selected = currentVal === opt.id;
-                  return (
-                    <label
-                      key={opt.id || 'default'}
-                      className={`flex items-center gap-2 px-3 py-2 rounded-lg border text-xs font-mono cursor-pointer transition-colors ${
-                        selected
-                          ? 'bg-white/[0.08] border-cyan-400/60 text-zinc-100'
-                          : 'bg-[#14161d] border-white/[0.08] text-zinc-300 hover:border-white/20'
-                      }`}
-                    >
-                      <input
-                        type="radio"
-                        name="reasoning_effort"
-                        value={opt.id}
-                        checked={selected}
-                        onChange={() =>
-                          updateDraft((prev) => ({
-                            ...prev,
-                            llm: { ...prev.llm, reasoning_effort: opt.id || null },
-                          }))
+                      className="flex-1 h-1.5 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-zinc-200"
+                    />
+                    <input
+                      type="number"
+                      data-testid="temperature-override-input"
+                      aria-label="Temperature override value"
+                      min={0.0}
+                      max={2.0}
+                      step={0.05}
+                      value={draft.llm.temperature}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (raw === '') {
+                          updateDraft((prev) => ({ ...prev, llm: { ...prev.llm, temperature: null } }));
+                          return;
                         }
-                        className="accent-cyan-400"
-                      />
-                      <span>{opt.label}</span>
-                    </label>
-                  );
-                })}
+                        const num = parseFloat(raw);
+                        if (!Number.isNaN(num)) {
+                          updateDraft((prev) => ({ ...prev, llm: { ...prev.llm, temperature: num } }));
+                        }
+                      }}
+                      className="w-20 bg-[#0d0e12] border border-white/15 rounded-lg px-2.5 py-1 text-xs font-mono text-zinc-100 focus-visible:outline-2 focus-visible:outline-cyan-400"
+                    />
+                  </div>
+                )}
               </div>
             </div>
-          </fieldset>
-
-          {/* Section 4: Planning Policy, Guardrails & Context Policy */}
-          <fieldset className="space-y-4 pt-5 border-t border-white/[0.08]">
-            <legend className="text-xs font-semibold text-zinc-200 uppercase tracking-wider">
-              4. Planning Policy, Guardrails &amp; Context
-            </legend>
 
             {/* Planning Policy */}
-            <div className="rounded-xl bg-[#14161d] border border-white/[0.09] p-4 space-y-3">
+            <div className="rounded-xl bg-[#14161d] border border-white/[0.09] p-3.5 space-y-3">
               <div className="text-xs font-semibold text-zinc-200">Planning Policy</div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2" role="radiogroup" aria-label="Require Plan First">
                 {[
@@ -1743,7 +1971,7 @@ function AgentEditorForm({
             </div>
 
             {/* Guardrails */}
-            <div className="rounded-xl bg-[#14161d] border border-white/[0.09] p-4 space-y-3">
+            <div className="rounded-xl bg-[#14161d] border border-white/[0.09] p-3.5 space-y-3">
               <div className="text-xs font-semibold text-zinc-200">Guardrails</div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div className="space-y-1">
@@ -1847,7 +2075,7 @@ function AgentEditorForm({
             </div>
 
             {/* Context Policy */}
-            <div className="rounded-xl bg-[#14161d] border border-white/[0.09] p-4 space-y-3">
+            <div className="rounded-xl bg-[#14161d] border border-white/[0.09] p-3.5 space-y-3">
               <div className="text-xs font-semibold text-zinc-200">Context Policy</div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="inline-flex items-center gap-2 text-xs text-zinc-200 cursor-pointer">
@@ -1902,133 +2130,112 @@ function AgentEditorForm({
                 </div>
               )}
             </div>
-          </fieldset>
 
-          {/* Section 5: Permitted Tools with Privilege Badges & Supervisor Locks */}
-          <fieldset className="space-y-3 pt-5 border-t border-white/[0.08]">
-            <legend className="text-xs font-semibold text-zinc-200 uppercase tracking-wider">
-              5. Permitted Capability Tools
-            </legend>
-            <p className="text-xs text-zinc-400">
-              Whitelisted tools for this bundle. Execution tools are locked for supervisors unless direct execution is enabled above.
-            </p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {allTools.map((t) => {
-                const isChecked = draft.capabilities.allowed_tools.includes(t.id);
-                const privilege = t.privilege || 'read_only';
-                const privStyle = PRIVILEGE_STYLES[privilege] || PRIVILEGE_STYLES.read_only;
-                const isExecution = privilege === 'execution';
-                const isLockedForSupervisor = isSupervisorRestricted && isExecution && !isChecked;
-                const isBlockedButChecked = isSupervisorRestricted && isExecution && isChecked;
-                const isAutoPlanningTool =
-                  t.id === 'save_plan' && draft.planning_policy.require_plan_first !== 'never';
-
-                return (
-                  <div
-                    key={t.id}
-                    data-testid={`tool-card-${t.id}`}
-                    data-privilege={privilege}
-                    className={`flex items-start justify-between p-3.5 w-full rounded-xl border transition-colors ${
-                      isBlockedButChecked
-                        ? 'border-rose-500/50 bg-rose-500/10'
-                        : isLockedForSupervisor
-                          ? 'border-white/[0.06] bg-[#11131a] opacity-65'
-                          : isChecked
-                            ? 'border-white/25 bg-white/[0.06]'
-                            : 'border-white/[0.08] bg-[#14161d] hover:border-white/20'
-                    }`}
-                  >
-                    <div className="flex-1 text-left min-w-0 pr-3 space-y-1">
-                      <div className="flex items-center flex-wrap gap-1.5">
-                        <span className="text-xs font-semibold text-zinc-100">{t.name}</span>
-                        {t.id && t.id !== t.name && (
-                          <span className="text-[10px] font-mono text-zinc-400">{t.id}</span>
-                        )}
-                        <span
-                          className={`text-[10px] px-1.5 py-0.5 rounded font-mono border shrink-0 ${privStyle.cls}`}
-                        >
-                          {privStyle.label}
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-zinc-400 leading-relaxed">{t.description}</p>
-                      {isLockedForSupervisor && (
-                        <div className="inline-flex items-center gap-1 text-[11px] text-amber-300 font-medium pt-0.5">
-                          <Lock size={11} aria-hidden="true" />
-                          <span>Locked for supervisor (enable direct execution)</span>
-                        </div>
-                      )}
-                      {isBlockedButChecked && (
-                        <div className="inline-flex items-center gap-1 text-[11px] text-rose-300 font-medium pt-0.5">
-                          <AlertTriangle size={11} aria-hidden="true" />
-                          <span>Blocked by supervisor guardrail (uncheck or enable direct execution)</span>
-                        </div>
-                      )}
-                      {isAutoPlanningTool && (
-                        <div className="text-[11px] text-cyan-300 pt-0.5">
-                          Auto-bound during planning phase when require_plan_first is active.
-                        </div>
-                      )}
-                    </div>
-                    <div className="shrink-0 pt-0.5">
-                      <Toggle
-                        isChecked={isChecked}
-                        isDisabled={isLockedForSupervisor}
-                        onChange={() => {
-                          if (!isLockedForSupervisor) toggleTool(t.id);
-                        }}
-                        label={`Toggle ${t.name}`}
-                      />
-                    </div>
+            {/* Raw Files Read-Only Inspector (existing saved bundles) */}
+            {!draft.isNew && (
+              <div className="rounded-xl bg-[#14161d] border border-white/[0.09] p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-zinc-200">Raw Bundle Files</div>
+                    <p className="text-[11px] text-zinc-400">
+                      Read-only snapshot of on-disk <code className="font-mono text-zinc-300">config.json</code> and{' '}
+                      <code className="font-mono text-zinc-300">prompt.md</code>.
+                    </p>
                   </div>
-                );
-              })}
-            </div>
-          </fieldset>
+                  <div className="flex items-center gap-2">
+                    {showRawFiles && (
+                      <button
+                        type="button"
+                        onClick={() => setWrapRawFiles((prev) => !prev)}
+                        aria-pressed={wrapRawFiles}
+                        className="px-2 py-1 text-[11px] font-mono rounded-md border border-white/15 bg-white/[0.04] text-zinc-300 hover:text-white hover:bg-white/10 cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400"
+                      >
+                        {wrapRawFiles ? 'Wrap: ON' : 'Wrap: OFF (Scroll)'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="toggle-raw-files-button"
+                      onClick={handleOpenRawFiles}
+                      aria-expanded={showRawFiles}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400 ${
+                        showRawFiles
+                          ? 'bg-white/10 border-white/25 text-zinc-100'
+                          : 'bg-white/[0.04] border-white/15 text-zinc-200 hover:bg-white/10'
+                      }`}
+                    >
+                      <FileCode2 size={13} aria-hidden="true" />
+                      <span>{showRawFiles ? 'Hide Raw Files' : 'Inspect Raw Files'}</span>
+                    </button>
+                  </div>
+                </div>
 
-          {/* Section 6: Markdown prompt.md Editor + Placeholder Chips */}
-          <fieldset className="space-y-3 pt-5 border-t border-white/[0.08]">
-            <legend className="text-xs font-semibold text-zinc-200 uppercase tracking-wider">
-              6. System Prompt (prompt.md)
-            </legend>
+                {showRawFiles && (
+                  <div className="space-y-4 pt-2 border-t border-white/[0.08]">
+                    {rawFilesLoading ? (
+                      <div className="py-6 text-center text-xs text-zinc-400">Loading raw bundle files...</div>
+                    ) : rawFilesError ? (
+                      <div role="alert" className="rounded-lg border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
+                        {rawFilesError}
+                      </div>
+                    ) : rawFiles ? (
+                      <>
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-mono font-semibold text-zinc-200 truncate">
+                              {rawFiles.config_path}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyText('config', rawFiles.config_json)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded-md border border-white/15 bg-white/[0.05] text-zinc-200 hover:bg-white/10 cursor-pointer shrink-0"
+                            >
+                              {copiedFile === 'config' ? <Check size={11} /> : <Copy size={11} />}
+                              <span>{copiedFile === 'config' ? 'Copied' : 'Copy JSON'}</span>
+                            </button>
+                          </div>
+                          <pre
+                            data-testid="raw-config-json"
+                            className={`rounded-lg border border-white/10 bg-[#0d0e12] p-3.5 text-xs font-mono text-zinc-200 max-h-64 overflow-y-auto overflow-x-auto custom-scrollbar leading-relaxed ${
+                              wrapRawFiles ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
+                            }`}
+                          >
+                            {rawFiles.config_json}
+                          </pre>
+                        </div>
 
-            <div className="space-y-1.5">
-              <div className="text-[11px] text-zinc-400">
-                Click any supported placeholder chip to insert it at the cursor. Unknown{' '}
-                <code className="font-mono text-zinc-300">{'{{variables}}'}</code> outside code fences are rejected.
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-mono font-semibold text-zinc-200 truncate">
+                              {rawFiles.prompt_path}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyText('prompt', rawFiles.prompt_md)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded-md border border-white/15 bg-white/[0.05] text-zinc-200 hover:bg-white/10 cursor-pointer shrink-0"
+                            >
+                              {copiedFile === 'prompt' ? <Check size={11} /> : <Copy size={11} />}
+                              <span>{copiedFile === 'prompt' ? 'Copied' : 'Copy Markdown'}</span>
+                            </button>
+                          </div>
+                          <pre
+                            data-testid="raw-prompt-md"
+                            className={`rounded-lg border border-white/10 bg-[#0d0e12] p-3.5 text-xs font-mono text-zinc-200 max-h-64 overflow-y-auto overflow-x-auto custom-scrollbar leading-relaxed ${
+                              wrapRawFiles ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
+                            }`}
+                          >
+                            {rawFiles.prompt_md}
+                          </pre>
+                        </div>
+                      </>
+                    ) : null}
+                  </div>
+                )}
               </div>
-              <div className="flex flex-wrap gap-1.5" data-testid="placeholder-chips">
-                {allowedPlaceholders.map((ph) => (
-                  <button
-                    key={ph}
-                    type="button"
-                    onClick={() => insertPlaceholder(ph)}
-                    className="px-2 py-0.5 text-[11px] font-mono rounded-md border border-white/15 bg-[#14161d] text-cyan-300 hover:bg-white/10 hover:border-cyan-400/40 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400"
-                  >
-                    {`{{${ph}}}`}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <label htmlFor="agent-prompt-md" className="text-xs font-medium text-zinc-200 block">
-                Prompt Markdown <span className="text-rose-400" aria-hidden="true">*</span>
-              </label>
-              <textarea
-                id="agent-prompt-md"
-                ref={promptRef}
-                data-testid="agent-prompt-textarea"
-                required
-                rows={9}
-                value={draft.prompt_md}
-                onChange={(e) => updateDraft((prev) => ({ ...prev, prompt_md: e.target.value }))}
-                placeholder="Write clear role instructions in Markdown. Use {{workspace_name}}, {{objective}}, etc."
-                className="w-full min-h-[160px] resize-y bg-[#14161d] border border-white/15 rounded-lg p-3 text-xs font-mono text-zinc-100 leading-relaxed focus-visible:outline-2 focus-visible:outline-cyan-400"
-              />
-            </div>
-          </fieldset>
-        </div>
-      )}
+            )}
+          </div>
+        </details>
+      </div>
 
       {/* Footer Actions */}
       <div className="px-5 py-3.5 border-t border-white/[0.08] bg-[#14161d] flex flex-wrap items-center justify-between gap-3 shrink-0">
@@ -2080,6 +2287,8 @@ function AgentEditorForm({
             data-testid="validate-agent-button"
             onClick={() => {
               setHasEdited(true);
+              setPromptTouched(true);
+              setValidationRequested(true);
               runDryRunValidation(draft, true);
             }}
             className="px-3 py-1.5 text-xs font-medium text-zinc-200 bg-white/[0.05] border border-white/15 hover:bg-white/10 rounded-lg transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400"

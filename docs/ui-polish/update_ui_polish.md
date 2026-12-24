@@ -89,15 +89,32 @@ Chronological log of all changes made during [plan_ui_polish.md](plan_ui_polish.
 
 ## Step 3 — Progressive-Disclosure Agent Editor Simplification
 
-- **Date:** *(pending)*
-- **Status:** Pending
-- **Commit:** *(awaiting user commit message)*
+- **Date:** 2026-12-24 (`[UI]`)
+- **Status:** `[UI]` Complete, Verified & Pushed
+- **Commit:** `[UI]` `Msg ui update`
 
 ### Changes Applied
-- *(To be written by executing agent before commit/push.)*
+- **`[UI]` `web-ui/src/components/AgentWorkplaceModal.jsx` [MODIFIED]:**
+  - Restructured `AgentEditorForm` into two progressive-disclosure layers following Claude Code / Dify / n8n conventions with zero section numbering (eliminating skipped numbers in worker mode):
+    - **Always-Visible Core (4 unnumbered groups):**
+      - **Identity:** `Display Name`, inline `Enabled` switch (`data-testid="agent-enabled-toggle"`), compact `agents/<id>/` slug pill (auto-slugified, editable on create only), and `Role Description`.
+      - **Model:** Primary `ModelSelector` (with live Ping from Step 2) and compact 4-option `Reasoning Effort` segmented selector (`Default`, `Low`, `Medium`, `High`).
+      - **Instructions (`prompt.md`):** Resizable Markdown `<textarea>` + clickable `{{placeholder}}` insertion chips.
+      - **Capabilities:** Compact tool toggle cards putting `t.name` + privilege badge on row 1 and monospace `t.id` on its own subline (fixing `Semantic Code Search semantic_code_search` wrapping while keeping supervisor execution locks) + `Delegation Targets` (`data-testid="delegation-targets-section"`) rendered strictly when `execution_mode === "supervisor"` and filtering out `post_processor` agents (`Verifier` / `citation_verifier`).
+    - **Collapsed-by-Default `Advanced Settings` Accordion (`data-testid="advanced-settings-accordion"`):**
+      - Built with native `<details className="bludai-disclosure">` and left-aligned rotating `ChevronDown` marker next to the summary label (aligned with Modern Web Guidance `accordion` practices), displaying custom-override count (`data-testid="advanced-overrides-badge"`) and error badge (`data-testid="advanced-error-badge"`).
+      - Houses `execution_mode`, `Role Title`, `Aliases`, `Fallback Model`, nullable `temperature` override, `planning_policy`, `guardrails`, `context_policy`, and inline `Raw Files` viewer (`config.json` & `prompt.md` with `Wrap: ON` / `Wrap: OFF (Scroll)` toggle and `custom-scrollbar` so long lines never clip silently).
+  - Added `hasAdvancedValidationError()` so validation or save failures targeting any advanced field (`guardrails.*`, `planning_policy.*`, `context_policy.*`, `llm.fallback_model`, `llm.temperature`, `execution_mode`, `title`, `aliases`, or `SUPERVISOR_EXECUTION_TOOL`) automatically expand `Advanced Settings`, and stopped silently clamping numeric guardrail inputs in `buildBundlePayload` so out-of-range values validate cleanly.
+  - Stopped premature auto `POST /api/agents/validate` on freshly opened blank `New Specialist` forms (and while typing identity before touching `prompt.md`), firing validation only once the prompt is touched, a template is applied, an existing agent is edited, or `Validate`/`Save` is clicked.
+  - Replaced literal backticks in the Roster subtitle (`data-testid="roster-subtitle"`) with styled inline `<code>` badges for `config.json` and `prompt.md`.
+  - Upgraded `Toggle` switches across Roster cards and the Agent Editor to high-contrast emerald ON fills (`bg-emerald-600 border-emerald-400/80` + crisp white thumb) and visible OFF borders (`bg-[#1f222d] border-zinc-500` + `bg-zinc-300` thumb).
+- **`[UI]` `web-ui/tests/e2e_phase4.mjs` [MODIFIED]:**
+  - Expanded mock `validateMockCandidate` (`INVALID_GUARDRAILS`, `INVALID_TEMPERATURE`, `INVALID_SUBAGENT_TARGET`) and Scenario 8 asserting: backtick-free Roster subtitle with `<code>` tags, zero auto-validate / zero premature `[EMPTY_PROMPT]` on `New Specialist`, collapsed-by-default `Advanced Settings`, high-contrast emerald switch fill, `Verifier` excluded from supervisor `allowed_subagents`, out-of-range `guardrails.max_steps` auto-expanding collapsed `Advanced Settings`, Raw Files inspection inside `Advanced Settings`, and full create -> validate -> save -> delete round-trip.
+- **`[UI]` Knowledge Graph & Contrast Check:**
+  - Verified WCAG AA non-text contrast for `Toggle` ON/OFF states (`#059669` on `#14161d` = `4.79:1`, `#ffffff` on `#059669` = `3.77:1`, `#71717a` border on `#14161d` = `3.74:1`, `#a1a1aa` on `#27272a` = `5.81:1` — all PASS >= `3.0:1`) and refreshed `graphify-out/` via `graphify update .`.
 
 ### Verification Snapshot
-- *(Link to [result_ui_polish.md](result_ui_polish.md#step-3--progressive-disclosure-agent-editor-simplification).)*
+- **`[UI]` PASS** — `npm run lint`: `0 errors, 0 warnings` (`81ms`, exit `0`); `npm run build`: `built in 397ms` (exit `0`); `node --test tests/thinkingParser.test.mjs`: `9/9` passed (exit `0`); `node tests/e2e_phase4.mjs`: `11/11` scenarios passed with `0` page/console errors (`20s`, exit `0`); `graphify update .`: exit `0`. See [result_ui_polish.md](result_ui_polish.md#step-3--progressive-disclosure-agent-editor-simplification).
 
 ---
 

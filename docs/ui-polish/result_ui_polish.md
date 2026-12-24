@@ -77,18 +77,21 @@ Tracks real verification outputs, edge-case findings, and fix recommendations fo
 
 ## Step 3 — Progressive-Disclosure Agent Editor Simplification
 
-- **Status:** Pending
+- **Status:** `[UI]` PASS
 
 ### Commands & Observed Results
-| Check | Command | Exit Code | Result |
-| :--- | :--- | :--- | :--- |
-| Frontend lint | `npm run lint` | - | - |
-| Frontend build | `npm run build` | - | - |
-| Frontend unit tests | `node --test tests/thinkingParser.test.mjs` | - | - |
-| Frontend E2E | `node tests/e2e_phase4.mjs` | - | - |
+| Scope | Check | Command | Exit Code | Result |
+| :--- | :--- | :--- | :--- | :--- |
+| `[UI]` | WCAG AA switch contrast check | `python "C:\Users\harla\.gemini\config\plugins\anti-slop\skills\antislop-human\contrast-check.py"` on `#059669/#14161d`, `#ffffff/#059669`, `#71717a/#14161d`, `#a1a1aa/#27272a` | `0` | **PASS** — `4.79:1`, `3.77:1`, `3.74:1`, `5.81:1` (all PASS WCAG 1.4.11 `>= 3.0:1` non-text contrast) |
+| `[UI]` | Frontend lint | `Set-Location d:\Bludai\web-ui; npm run lint` | `0` | **PASS** — `Found 0 warnings and 0 errors.` (`81ms` on `31` files, `104` rules) |
+| `[UI]` | Frontend production build | `Set-Location d:\Bludai\web-ui; npm run build` | `0` | **PASS** — `✓ 3720 modules transformed`, `✓ built in 397ms` |
+| `[UI]` | Frontend unit tests | `Set-Location d:\Bludai\web-ui; node --test tests/thinkingParser.test.mjs` | `0` | **PASS** — `tests 9, pass 9, fail 0` (`53.99ms`) |
+| `[UI]` | Frontend Playwright E2E | `Set-Location d:\Bludai\web-ui; node tests/e2e_phase4.mjs` | `0` | **PASS** — `ALL 11 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!` (`20s`, covers collapsed `Advanced Settings`, zero premature `[EMPTY_PROMPT]` on `New Specialist`, `Verifier` excluded from `allowed_subagents`, error auto-expanding `Advanced Settings`, backtick-free Roster subtitle, high-contrast emerald switch fill, and full create -> validate -> save -> delete cycle) |
+| `[UI]` | Knowledge graph sync & `.gitignore` audit | `Set-Location d:\Bludai; graphify update .; git status --short; git check-ignore -v backend/.env backend/.bludai_settings.json graphify-out/graph.json web-ui/dist` | `0` | **PASS** — `graphify-out/` refreshed; only `web-ui/src/components/AgentWorkplaceModal.jsx`, `web-ui/tests/e2e_phase4.mjs` (plus `docs/ui-polish/`) modified; secrets, runtime `.bludai_settings.json`, `graphify-out/`, and `web-ui/dist` confirmed ignored; `0` changes in `backend/` |
 
 ### Bugs, Edge Cases & Fix Recommendations
-- *(To be recorded by executing agent.)*
+- **`[UI]` Caught during E2E verification (`e2e_phase4.mjs`):** Tailwind CSS v4 outputs `oklch(0.596 0.145 163.225)` for `bg-emerald-600` rather than `rgb(5, 150, 105)`; updated the E2E switch contrast assertion to accept both computed color spaces and re-ran full checks cleanly.
+- **`[UI]` Note on local dev servers:** Ports `8000` and `5173` were not listening after the server restart (`Get-NetTCPConnection` returned empty); full headless Chromium verification ran via `vite preview` + local mock API inside `e2e_phase4.mjs`. Live browser visual verification across Steps 1–4 is scheduled in Step 4.
 
 ---
 
