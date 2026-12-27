@@ -106,13 +106,18 @@ const ThinkingIndicator = ({ liveTrace = null, elapsedSeconds = 0, liveStatus = 
   const verifier = liveTrace?.verifier || null;
 
   const runningSubagents = subagents.filter((s) => s.status === 'running').length;
-  const headerStatus =
+  const rawHeaderStatus =
     liveStatus ||
     (verifier?.status === 'running'
       ? 'Verifying citations...'
       : runningSubagents > 0
         ? `Running ${runningSubagents} parallel ${runningSubagents === 1 ? 'subagent' : 'subagents'}...`
         : 'Lead Agent reasoning...');
+
+  const leadThoughtMatchesHeader =
+    leadThoughts.length === 1 &&
+    leadThoughts[0].content.trim().toLowerCase() === rawHeaderStatus.trim().toLowerCase();
+  const headerStatus = leadThoughtMatchesHeader ? 'Lead Agent reasoning...' : rawHeaderStatus;
 
   const hasDetails =
     plan.length > 0 ||
@@ -125,37 +130,52 @@ const ThinkingIndicator = ({ liveTrace = null, elapsedSeconds = 0, liveStatus = 
       className="w-full min-w-[280px] sm:min-w-[380px] rounded-xl bg-[#0f1118] border border-white/[0.08] overflow-hidden"
       data-testid="thinking-indicator"
     >
-      {/* Disclosure Header */}
-      <button
-        type="button"
-        aria-expanded={isExpanded}
-        onClick={() => setIsExpanded((prev) => !prev)}
-        className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5 text-left hover:bg-white/[0.03] focus-visible:outline-2 focus-visible:outline-cyan-400 focus-visible:-outline-offset-2 transition-colors cursor-pointer"
-      >
-        <div className="flex items-center gap-2 min-w-0">
-          {isExpanded ? (
-            <ChevronDown size={14} className="text-zinc-400 shrink-0" aria-hidden="true" />
-          ) : (
-            <ChevronRight size={14} className="text-zinc-400 shrink-0" aria-hidden="true" />
-          )}
-          <Loader2 size={13} className="text-amber-400 animate-spin shrink-0" aria-hidden="true" />
-          <span className="text-xs font-medium text-zinc-200 truncate">{headerStatus}</span>
-        </div>
+      {/* Disclosure Header (renders as non-collapsible status row until structured trace arrives) */}
+      {hasDetails ? (
+        <button
+          type="button"
+          aria-expanded={isExpanded}
+          onClick={() => setIsExpanded((prev) => !prev)}
+          className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5 text-left hover:bg-white/[0.03] focus-visible:outline-2 focus-visible:outline-cyan-400 focus-visible:-outline-offset-2 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {isExpanded ? (
+              <ChevronDown size={14} className="text-zinc-400 shrink-0" aria-hidden="true" />
+            ) : (
+              <ChevronRight size={14} className="text-zinc-400 shrink-0" aria-hidden="true" />
+            )}
+            <Loader2 size={13} className="text-amber-400 animate-spin shrink-0" aria-hidden="true" />
+            <span className="text-xs font-medium text-zinc-200 truncate">{headerStatus}</span>
+          </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          {subagents.length > 0 && (
-            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.05] text-zinc-300 border border-white/[0.08]">
-              {subagents.length} {subagents.length === 1 ? 'agent' : 'agents'}
+          <div className="flex items-center gap-2 shrink-0">
+            {subagents.length > 0 && (
+              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.05] text-zinc-300 border border-white/[0.08]">
+                {subagents.length} {subagents.length === 1 ? 'agent' : 'agents'}
+              </span>
+            )}
+            <span className="text-[11px] font-mono tabular-nums text-zinc-400">
+              {Number(elapsedSeconds || 0).toFixed(1)}s
             </span>
-          )}
-          <span className="text-[11px] font-mono tabular-nums text-zinc-400">
+          </div>
+        </button>
+      ) : (
+        <div
+          data-testid="thinking-indicator-status-row"
+          className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Loader2 size={13} className="text-amber-400 animate-spin shrink-0" aria-hidden="true" />
+            <span className="text-xs font-medium text-zinc-200 truncate">{headerStatus}</span>
+          </div>
+          <span className="text-[11px] font-mono tabular-nums text-zinc-400 shrink-0">
             {Number(elapsedSeconds || 0).toFixed(1)}s
           </span>
         </div>
-      </button>
+      )}
 
-      {/* Expanded Live Trace Body */}
-      {isExpanded && (
+      {/* Expanded Live Trace Body — rendered only when structured trace details exist */}
+      {isExpanded && hasDetails && (
         <div className="px-3.5 pb-3.5 pt-2 border-t border-white/[0.06] space-y-3">
           {/* 1. Active Plan Checklist */}
           {plan.length > 0 && (
@@ -356,12 +376,6 @@ const ThinkingIndicator = ({ liveTrace = null, elapsedSeconds = 0, liveStatus = 
             </div>
           )}
 
-          {/* Minimal placeholder before first structured event arrives */}
-          {!hasDetails && (
-            <div className="text-xs text-zinc-400 px-1">
-              {liveStatus || 'Preparing execution...'}
-            </div>
-          )}
         </div>
       )}
     </div>

@@ -81,6 +81,7 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
   const [testingConnection, setTestingConnection] = useState(false);
   const [testResult, setTestResult] = useState(null);
   const [modelsList, setModelsList] = useState([]);
+  const [modelsStatus, setModelsStatus] = useState('loading');
   const [agentsList, setAgentsList] = useState([]);
   const [roleAssignments, setRoleAssignments] = useState({});
   const [dirtyRoles, setDirtyRoles] = useState({});
@@ -95,6 +96,7 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
   }, [onClose]);
 
   const fetchModelsAndRoles = async (force = false) => {
+    setModelsStatus('loading');
     try {
       const [modelsRes, rolesRes, agentsRes] = await Promise.all([
         fetch(`${API_BASE}/models${force ? '?refresh=true' : ''}`),
@@ -105,6 +107,7 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
       const models = Array.isArray(modelsData?.data) ? modelsData.data : [];
       const isOnline = modelsData?.router_online !== undefined ? Boolean(modelsData.router_online) : models.length > 0;
       setModelsList(isOnline ? models : []);
+      setModelsStatus(isOnline && models.length > 0 ? 'online' : 'offline');
       const rolesData = await rolesRes.json();
       if (rolesData) {
         setRoleAssignments(rolesData);
@@ -116,18 +119,21 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
         }
       }
     } catch (err) {
+      if (err?.name === 'AbortError') return;
       console.error('Failed to fetch models/roles in settings', err);
       setModelsList([]);
+      setModelsStatus('offline');
     }
   };
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
 
-    fetch(`${API_BASE}/settings`)
+    fetch(`${API_BASE}/settings`, { signal })
       .then((res) => res.json())
       .then((data) => {
-        if (cancelled) return;
+        if (signal.aborted) return;
         if (data.nine_router_api_key) {
           setApiKeyPreview(data.nine_router_api_key);
           setApiKey('');
@@ -161,19 +167,27 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
         if (data.search_provider) setSearchProvider(data.search_provider);
         if (data.searxng_url !== undefined) setSearxngUrl(data.searxng_url || '');
       })
-      .catch((err) => console.error('Failed to fetch settings', err));
+      .catch((err) => {
+        if (err?.name === 'AbortError' || signal.aborted) return;
+        console.error('Failed to fetch settings', err);
+      });
 
-    Promise.all([fetch(`${API_BASE}/models`), fetch(`${API_BASE}/roles`), fetch(`${API_BASE}/agents`)])
+    Promise.all([
+      fetch(`${API_BASE}/models`, { signal }),
+      fetch(`${API_BASE}/roles`, { signal }),
+      fetch(`${API_BASE}/agents`, { signal }),
+    ])
       .then(async ([modelsRes, rolesRes, agentsRes]) => {
         const [modelsData, rolesData, agentsData] = await Promise.all([
           modelsRes.json(),
           rolesRes.json(),
           agentsRes.ok ? agentsRes.json() : Promise.resolve({ data: [] }),
         ]);
-        if (cancelled) return;
+        if (signal.aborted) return;
         const models = Array.isArray(modelsData?.data) ? modelsData.data : [];
         const isOnline = modelsData?.router_online !== undefined ? Boolean(modelsData.router_online) : models.length > 0;
         setModelsList(isOnline ? models : []);
+        setModelsStatus(isOnline && models.length > 0 ? 'online' : 'offline');
         if (rolesData) {
           setRoleAssignments(rolesData);
         }
@@ -182,12 +196,14 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
         }
       })
       .catch((err) => {
+        if (err?.name === 'AbortError' || signal.aborted) return;
         console.error('Failed to fetch models/roles in settings', err);
-        if (!cancelled) setModelsList([]);
+        setModelsList([]);
+        setModelsStatus('offline');
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, []);
 
@@ -210,6 +226,7 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
         fetchModelsAndRoles(true);
       } else {
         setModelsList([]);
+        setModelsStatus('offline');
       }
     } catch {
       setTestResult({ status: 'error', message: 'Backend unreachable or request timed out.' });
@@ -373,8 +390,8 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
             {activeTab === 'agent' && (
               <div className="space-y-6">
                 <div>
-                  <h2 className="text-base font-bold text-gray-100 mb-1">Agent System Rules &amp; Parallelism</h2>
-                  <p className="text-sm text-gray-400">
+                  <h2 className="text-sm font-semibold text-zinc-100 mb-1">Agent System Rules &amp; Parallelism</h2>
+                  <p className="text-xs text-zinc-400">
                     Define global instructions, safety gates, parallel subagent limits, and citation verification.
                   </p>
                 </div>
@@ -386,7 +403,7 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
                   value={systemInstructions}
                   onChange={setSystemInstructions}
                   placeholder="E.g., Always use TypeScript, follow functional programming patterns..."
-                  fieldClassName="font-mono text-sm"
+                  inputClassName="font-mono text-xs leading-relaxed"
                 />
 
                 <div className="flex flex-wrap items-end gap-4">
@@ -487,6 +504,7 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
                     </p>
                   </div>
                   <Switch
+                    data-testid="settings-verify-citations-switch"
                     isSelected={verifyCitations}
                     onChange={setVerifyCitations}
                     aria-label="Verify Citations"
@@ -639,7 +657,7 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
 
             {/* TAB 2: CONNECTIVITY & SEARCH */}
             {activeTab === 'connectivity' && (
-              <div className="space-y-6">
+              <div className="space-y-6" data-testid="settings-connectivity-pane">
                 <div>
                   <h2 className="text-sm font-semibold text-zinc-100 mb-1">Provider &amp; Router Connectivity</h2>
                   <p className="text-xs text-zinc-400">
@@ -648,15 +666,16 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
                 </div>
 
                 <Input
+                  name="nine_router_base_url"
                   label="API Base URL"
                   hint="Endpoint for OpenAI-compatible services (default: http://localhost:20128/v1)."
                   placeholder="http://localhost:20128/v1"
                   value={baseUrl}
                   onChange={setBaseUrl}
-                  fieldClassName="text-xs bg-[#14161d] border border-white/[0.08] text-zinc-200 focus-within:border-white/30"
+                  inputClassName="font-mono text-xs"
                 />
 
-                <div className="space-y-2">
+                <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
                     <label
                       htmlFor="setting-router-key"
@@ -673,6 +692,7 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
                   <div className="relative flex items-center">
                     <input
                       id="setting-router-key"
+                      name="nine_router_api_key"
                       type={showKey ? 'text' : 'password'}
                       value={apiKey}
                       onChange={(e) => {
@@ -695,7 +715,7 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
                       {showKey ? <EyeOff size={15} /> : <Eye size={15} />}
                     </button>
                   </div>
-                  <p className="text-[11px] text-zinc-500">
+                  <p className="text-[11px] text-zinc-400">
                     Saved strictly to backend/.env. Untouched secret fields preserve existing keys.
                   </p>
                 </div>
@@ -881,7 +901,11 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
                       Default Lead Model
                     </label>
                     <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/5 text-zinc-300 border border-white/[0.08] uppercase font-mono tracking-wider">
-                      {modelsList.length > 0 ? `${modelsList.length} Models` : 'Router offline'}
+                      {modelsStatus === 'loading'
+                        ? 'Loading...'
+                        : modelsList.length > 0
+                          ? `${modelsList.length} Models`
+                          : 'Router offline'}
                     </span>
                   </div>
 
@@ -1104,6 +1128,7 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
                     </p>
                   </div>
                   <Switch
+                    data-testid="settings-show-thinking-switch"
                     isSelected={showThinking}
                     onChange={setShowThinking}
                     aria-label="Show Reasoning and Multi-Agent Traces"

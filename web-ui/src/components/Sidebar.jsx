@@ -34,19 +34,36 @@ const Sidebar = ({
 
   useEffect(() => {
     if (hasPropAgents) return undefined;
-    let cancelled = false;
-    fetch('http://localhost:8000/api/agents')
+    const controller = new AbortController();
+    const { signal } = controller;
+    fetch('http://localhost:8000/api/agents', { signal })
       .then(res => res.json())
       .then(json => {
-        if (!cancelled && json && json.data) setFetchedAgents(json.data);
+        if (!signal.aborted && json && json.data) setFetchedAgents(json.data);
       })
-      .catch(err => console.error("Sidebar agents fetch error", err));
+      .catch(err => {
+        if (err?.name === 'AbortError' || signal.aborted) return;
+        console.error("Sidebar agents fetch error", err);
+      });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [hasPropAgents]);
 
-  const activeAgents = agents.filter(a => a.enabled);
+  const sortedAgents = useMemo(() => {
+    const modeRank = { supervisor: 0, worker: 1, post_processor: 2 };
+    return [...agents].sort((a, b) => {
+      const rankDiff = (modeRank[a.execution_mode || 'worker'] ?? 1) - (modeRank[b.execution_mode || 'worker'] ?? 1);
+      if (rankDiff !== 0) return rankDiff;
+      if ((a.execution_mode || 'worker') === 'supervisor') {
+        if (a.id === 'lead_orchestrator' && b.id !== 'lead_orchestrator') return -1;
+        if (b.id === 'lead_orchestrator' && a.id !== 'lead_orchestrator') return 1;
+      }
+      return String(a.name || a.id || '').localeCompare(String(b.name || b.id || ''));
+    });
+  }, [agents]);
+
+  const activeAgents = sortedAgents.filter(a => a.enabled);
 
   const groupSessionsByDate = (sessionList) => {
     const groups = {};
@@ -143,7 +160,7 @@ const Sidebar = ({
       </div>
       
       {/* Action / New Chat Button */}
-      <div className="p-3">
+      <div className="px-3 py-2.5">
         <button 
           className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-zinc-200 bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] hover:border-white/20 rounded-lg transition-all cursor-pointer"
           onClick={handleNewChat}
@@ -153,8 +170,8 @@ const Sidebar = ({
       </div>
 
       {/* 1. Multi-Agent Fleet Roster */}
-      <div className="px-3 pb-3 border-b border-white/[0.08]">
-        <div className="flex items-center justify-between px-2.5 py-1.5 mb-2 bg-[#0d0e12]/50 border border-white/[0.08] rounded-lg">
+      <div className="px-3 pb-2.5 border-b border-white/[0.08]">
+        <div className="flex items-center justify-between px-2.5 py-1.5 mb-1.5 bg-[#0d0e12]/50 border border-white/[0.08] rounded-lg">
           <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-300 uppercase tracking-wider">
             <Users size={12} className="text-zinc-400" />
             <span>Active Fleet</span>
@@ -172,26 +189,30 @@ const Sidebar = ({
           </button>
         </div>
 
-        <div className="space-y-1 max-h-48 overflow-y-auto custom-scrollbar pr-1">
-          {agents.length === 0 ? (
+        <div
+          data-testid="sidebar-active-fleet-list"
+          className="space-y-1 max-h-[268px] overflow-y-auto custom-scrollbar pr-0.5"
+        >
+          {sortedAgents.length === 0 ? (
             <div className="text-[11px] text-zinc-400 text-center py-2 italic">Loading fleet...</div>
           ) : (
-            agents.map((a) => {
+            sortedAgents.map((a) => {
               const mode = a.execution_mode || 'worker';
               const modeShort = mode === 'supervisor' ? 'SUP' : mode === 'post_processor' ? 'POST' : null;
               return (
                 <button
                   key={a.id}
                   type="button"
+                  data-testid={`sidebar-agent-${a.id}`}
                   onClick={() => (onSelectAgent ? onSelectAgent(a) : setShowWorkplace(true))}
                   title={`Configure ${a.name}`}
-                  className={`w-full text-left flex items-center justify-between px-2.5 py-1.5 rounded-lg border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400 ${
+                  className={`w-full text-left flex items-center justify-between px-2.5 py-1 rounded-lg border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400 ${
                     a.enabled
                       ? 'bg-white/[0.02] border-white/[0.08] hover:border-white/20'
                       : 'bg-transparent border-transparent opacity-50 hover:opacity-85'
                   }`}
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex items-center gap-2 min-w-0">
                     <span
                       className="w-1.5 h-1.5 rounded-full shrink-0"
                       style={{
@@ -200,7 +221,7 @@ const Sidebar = ({
                       aria-hidden="true"
                     />
                     <div className="flex flex-col min-w-0">
-                      <span className="text-xs font-medium text-zinc-200 truncate flex items-center gap-1.5">
+                      <span className="text-xs font-medium text-zinc-200 leading-tight truncate flex items-center gap-1.5">
                         <span className="truncate">{a.name}</span>
                         {modeShort && (
                           <span className="text-[9px] font-mono px-1 py-0.2 rounded border border-white/15 bg-white/[0.06] text-zinc-300 shrink-0">
@@ -208,7 +229,7 @@ const Sidebar = ({
                           </span>
                         )}
                       </span>
-                      <span className="text-[11px] text-zinc-400 truncate">{a.title || 'Specialist'}</span>
+                      <span className="text-[10px] leading-tight text-zinc-400 truncate">{a.title || 'Specialist'}</span>
                     </div>
                   </div>
                   <span

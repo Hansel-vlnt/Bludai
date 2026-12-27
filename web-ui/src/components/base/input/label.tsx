@@ -46,7 +46,7 @@ export function Label({
       {...props}
       className={cx(
         "flex cursor-default items-center gap-0.5",
-        "text-body-medium text-text-primary",
+        "text-xs font-medium text-zinc-300 uppercase tracking-wider",
         className,
       )}
     >
@@ -54,14 +54,14 @@ export function Label({
       {isRequired && (
         <span
           aria-hidden="true"
-          className="text-body-medium text-text-error-primary"
+          className="text-xs font-medium text-rose-400"
         >
           *
         </span>
       )}
       {tooltip && (
         <RiInformationFill
-          className="size-4 shrink-0 text-foreground-icon-quaternary"
+          className="size-4 shrink-0 text-zinc-400"
           aria-hidden
         />
       )}

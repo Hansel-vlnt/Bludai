@@ -320,6 +320,9 @@ function validateMockCandidate(payload, existingId = null) {
 // Controllable gates for pausing chunked SSE streams mid-flight
 let releaseParallelStream = null;
 let parallelStreamStarted = null;
+let releaseAnalyzingStream = null;
+let analyzingStreamStarted = null;
+let modelsResponseDelayMs = 0;
 let routerOnline = true;
 let errorStreamAttempts = 0;
 let currentSettings = {
@@ -491,6 +494,14 @@ function createMockBackend() {
       });
     }
     if (url.pathname === '/api/models') {
+      if (modelsResponseDelayMs > 0) {
+        let aborted = false;
+        req.on('close', () => {
+          if (!res.writableEnded) aborted = true;
+        });
+        await new Promise((r) => setTimeout(r, modelsResponseDelayMs));
+        if (aborted || res.writableEnded) return;
+      }
       const models = routerOnline
         ? [
             { id: 'ag/gemini-4-hydrogen', name: 'gemini-4-hydrogen', provider: 'ag', tag: 'Fast', is_default: currentSettings.default_model === 'ag/gemini-4-hydrogen' },
@@ -973,6 +984,31 @@ function createMockBackend() {
         return;
       }
 
+      // Scenario 12: Status-only analyzing phase before structured events arrive
+      if (msg.includes('analyzing status check')) {
+        res.write(sse({ type: 'status', text: 'Lead Agent analyzing request...' }));
+        if (analyzingStreamStarted) analyzingStreamStarted();
+        await new Promise((resolve) => {
+          releaseAnalyzingStream = resolve;
+        });
+        res.write(sse({ type: 'content', delta: 'Analysis finished cleanly.' }));
+        res.write(
+          sse({
+            type: 'done',
+            reply: 'Analysis finished cleanly.',
+            trace: null,
+            thinking: '',
+            duration: 0.5,
+            tokens: { input: 15, output: 10, total: 25 },
+            plan: [],
+            artifacts: [],
+            sources: [],
+          })
+        );
+        res.end();
+        return;
+      }
+
       res.write(sse({ type: 'done', reply: 'OK', trace: null, thinking: '', duration: 0.1, tokens: { input: 5, output: 2, total: 7 } }));
       res.end();
       return;
@@ -1070,7 +1106,7 @@ async function main() {
     assert.equal(await page.locator('[data-testid="thinking-block"]').count(), 0, 'Direct fast-path must NOT render ThinkingBlock');
     assert.equal(recorded.streamRequests[0].lead_model, 'ag/gemini-4-hydrogen-high', 'Stream request must send active lead_model');
     assert.ok((await page.locator('[data-testid="router-status-badge"]').textContent()).includes('5 Models'), 'Online router badge must show live model count');
-    console.log('PASS [1/11]: Direct fast-path renders without fake ThinkingBlock and sends lead_model');
+    console.log('PASS [1/12]: Direct fast-path renders without fake ThinkingBlock and sends lead_model');
 
     // --- Scenario 2: Parallel multi-subagent stream + Constellation Graph + Telemetry + Artifact Preview ---
     const startedPromise = new Promise((resolve) => {
@@ -1172,7 +1208,7 @@ async function main() {
     await page.waitForSelector('[data-testid="artifact-preview-content"]', { state: 'detached' });
     // Close TelemetryPanel
     await page.keyboard.press('Control+b');
-    console.log('PASS [2/11]: Parallel lanes, Constellation Graph live nodes/popover, collapsed ThinkingBlock, Telemetry & Artifact Preview modal');
+    console.log('PASS [2/12]: Parallel lanes, Constellation Graph live nodes/popover, collapsed ThinkingBlock, Telemetry & Artifact Preview modal');
 
     // --- Scenario 3: Reload session restores ThinkingBlock from /history & filters system role ---
     await page.goto(`http://127.0.0.1:${WEB_PORT}/?thread=hist_thread_1`, { waitUntil: 'networkidle' });
@@ -1184,7 +1220,7 @@ async function main() {
     const histBlock = page.locator('[data-testid="thinking-block"]').first();
     await histBlock.waitFor();
     assert.equal(await histBlock.locator('button[aria-expanded]').first().getAttribute('aria-expanded'), 'false');
-    console.log('PASS [3/11]: Session reload restores ThinkingBlock from /history, preserves code <think>, avoids <pre>-in-<p>, and filters system bubbles');
+    console.log('PASS [3/12]: Session reload restores ThinkingBlock from /history, preserves code <think>, avoids <pre>-in-<p>, and filters system bubbles');
 
     // --- Scenario 4: Settings v2 fields + masked secret preservation + show_thinking = false ---
     await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
@@ -1213,7 +1249,7 @@ async function main() {
     assert.equal(savedPayload.tavily_api_key, undefined, 'Untouched masked tavily_api_key must NOT be sent');
     // ThinkingBlock must now be hidden
     assert.equal(await page.locator('[data-testid="thinking-block"]').count(), 0, 'ThinkingBlock must hide when show_thinking=false');
-    console.log('PASS [4/11]: Settings v2 fields, masked secret preservation, and show_thinking=false hides ThinkingBlock');
+    console.log('PASS [4/12]: Settings v2 fields, masked secret preservation, and show_thinking=false hides ThinkingBlock');
 
     // --- Scenario 5: Stop button aborts stream, sends POST /api/chat/stop, and hides ThinkingIndicator when show_thinking=false ---
     await page.fill('textarea', 'Start long running task');
@@ -1235,7 +1271,7 @@ async function main() {
     await page.waitForSelector('[data-testid="send-button"]');
     assert.equal(await page.locator('textarea').isDisabled(), false, 'New Orchestration must unlock textarea immediately');
     assert.equal(await page.locator('text=Execution stopped by user.').count(), 0, 'Aborted prior run must not bleed into new chat');
-    console.log('PASS [5/11]: Stop button and New Orchestration abort cleanly, post /api/chat/stop, unlock textarea, and hide ThinkingIndicator');
+    console.log('PASS [5/12]: Stop button and New Orchestration abort cleanly, post /api/chat/stop, unlock textarea, and hide ThinkingIndicator');
 
     // --- Scenario 6: Interrupt approval [2] Yes, don't ask again sends always_allow + scope ---
     await page.fill('textarea', 'Please run pytest now');
@@ -1266,7 +1302,7 @@ async function main() {
     await page.waitForSelector('[data-testid="agent-workplace-modal"]');
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-testid="agent-workplace-modal"]', { state: 'detached' });
-    console.log('PASS [6/11]: [2] Yes, dont ask again sends always_allow+scope to /api/chat/resume, and Workplace Modal exposes v2 tools');
+    console.log('PASS [6/12]: [2] Yes, dont ask again sends always_allow+scope to /api/chat/resume, and Workplace Modal exposes v2 tools');
 
     // --- Scenario 7: Offline Router Badge & SSE Error Retry Recovery (TS-14) ---
     // Point settings to unreachable port -> top-bar badge must switch to Offline
@@ -1294,7 +1330,7 @@ async function main() {
     await page.click('[data-testid="retry-button"]');
     await page.waitForSelector('text=Recovered after retry!');
     assert.equal(await page.locator('[data-testid="stream-error-banner"]').count(), 0, 'Error banner must clear after successful retry');
-    console.log('PASS [7/11]: Offline router badge switches to Offline immediately and SSE error renders clickable Retry button');
+    console.log('PASS [7/12]: Offline router badge switches to Offline immediately and SSE error renders clickable Retry button');
 
     // --- Scenario 8: Step 6 Hybrid Agent Editor, Hierarchy Graph, Nullable Temp, Validation (Placeholder + Cycle), Raw Files, Delete Guard & Reset Built-ins ---
     await page.getByRole('button', { name: /Edit Roster/i }).click();
@@ -1534,7 +1570,7 @@ async function main() {
     assert.deepEqual(recorded.agentDeletes, ['sub_lead']);
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-testid="agent-workplace-modal"]', { state: 'detached' });
-    console.log('PASS [8/11]: Hybrid editor create/validate (placeholder + cycle)/nullable temp/raw files/dependency delete guard/non-destructive reset + hierarchy graph');
+    console.log('PASS [8/12]: Hybrid editor create/validate (placeholder + cycle)/nullable temp/raw files/dependency delete guard/non-destructive reset + hierarchy graph');
 
     // --- Scenario 9: SettingsModal Unified Role Assignments (LeadAgent + Verifier + Workers) & Nullable Temperature Note ---
     await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
@@ -1558,7 +1594,7 @@ async function main() {
     await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached', timeout: 5000 });
     const lastSettingsSave = recorded.settingsSaves[recorded.settingsSaves.length - 1];
     assert.equal(lastSettingsSave.default_temperature, null, 'Nullable temperature toggle in Settings must save default_temperature: null');
-    console.log('PASS [9/11]: SettingsModal unified role assignments (LeadAgent + Verifier + Workers) and nullable temperature toggle/note');
+    console.log('PASS [9/12]: SettingsModal unified role assignments (LeadAgent + Verifier + Workers) and nullable temperature toggle/note');
 
     // --- Scenario 10 (UI Step 1): Single Telemetry toggle, solid dark Select popover, 5-worker graph fit-to-view, and <lg drawer Manage modal stacking ---
     // 10a. Single Telemetry toggle in top header only + unclipped Workplace Active on bottom status bar
@@ -1664,6 +1700,18 @@ async function main() {
     assert.ok(fiveWorkerAudit.count >= 7, `Expected >= 7 nodes with 5th worker added, got ${fiveWorkerAudit.count}`);
     assert.deepEqual(fiveWorkerAudit.overlaps, [], `5-worker hierarchy overlapped: ${fiveWorkerAudit.overlaps.join(', ')}`);
     assert.deepEqual(fiveWorkerAudit.clipped, [], `5-worker hierarchy clipped horizontally: ${fiveWorkerAudit.clipped.join(', ')}`);
+
+    // Clean up temporary ExtraWorker so built-in 6-agent fleet is restored for subsequent scenarios
+    await page.click('[data-testid="edit-agent-lead_orchestrator"]');
+    await page.waitForSelector('[data-testid="agent-editor-drawer"]');
+    await page.click('[data-testid="subagent-option-extra_worker"]');
+    await page.click('[data-testid="save-agent-button"]');
+    await page.waitForSelector('[data-testid="agent-workplace-modal"]');
+    await page.click('[data-testid="edit-agent-extra_worker"]');
+    await page.waitForSelector('[data-testid="agent-editor-drawer"]');
+    await page.click('[data-testid="delete-agent-button"]');
+    await page.click('[data-testid="confirm-delete-agent-button"]');
+    await page.waitForSelector('[data-testid="agent-workplace-modal"]');
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-testid="agent-workplace-modal"]', { state: 'detached' });
 
@@ -1697,7 +1745,7 @@ async function main() {
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached' });
     await page.setViewportSize({ width: 1440, height: 900 });
-    console.log('PASS [10/11]: Single Telemetry toggle, opaque dark Select popover, 5-worker graph fit-to-view, and <lg drawer modal stacking');
+    console.log('PASS [10/12]: Single Telemetry toggle, opaque dark Select popover, 5-worker graph fit-to-view, and <lg drawer modal stacking');
 
     // --- Scenario 11 (UI Step 2): ModelSelector live Ping UI, upstream prefix, Medium tag, tooltip, throttled Ping visible, and sessionStorage persistence ---
     await page.locator('[data-testid="model-selector-trigger"]').first().click();
@@ -1785,11 +1833,167 @@ async function main() {
       (await page.locator('[data-testid="model-selector-trigger"]').first().textContent()).includes('gemini-4-hydrogen-medium'),
       'Clicking model row must update active selected model'
     );
-    console.log('PASS [11/11]: ModelSelector live Ping UI, upstream prefix, Medium tag, focus tooltip, throttled Ping visible, and sessionStorage persistence');
+    console.log('PASS [11/12]: ModelSelector live Ping UI, upstream prefix, Medium tag, focus tooltip, throttled Ping visible, and sessionStorage persistence');
+
+    // --- Scenario 12 (UI Step 4): Settings switches & labels, Sidebar ordering & fold visibility, top-bar breadcrumb, deduplicated analyzing status, and loading vs offline router state ---
+    // 12a. SettingsModal high-contrast switches + consistent Connectivity & Search label styles
+    await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
+    await page.waitForSelector('[data-testid="settings-modal"]');
+
+    const verifyTrackOnBg = await page
+      .locator('[data-testid="settings-verify-citations-switch"] [data-checked="true"]')
+      .evaluate((el) => window.getComputedStyle(el).backgroundColor);
+    assert.ok(
+      verifyTrackOnBg === 'rgb(5, 150, 105)' || verifyTrackOnBg.startsWith('oklch(0.596'),
+      `Verify Citations ON switch must use high-contrast emerald fill, got: ${verifyTrackOnBg}`
+    );
+    await page.locator('[data-testid="settings-verify-citations-switch"]').click();
+    await page.waitForFunction(() => {
+      const el = document.querySelector('[data-testid="settings-verify-citations-switch"] [data-checked="false"]');
+      return el && window.getComputedStyle(el).backgroundColor === 'rgb(31, 34, 45)';
+    }, { timeout: 2000 });
+    await page.locator('[data-testid="settings-verify-citations-switch"]').click();
+    await page.waitForFunction(() => {
+      const el = document.querySelector('[data-testid="settings-verify-citations-switch"] [data-checked="true"]');
+      const bg = el ? window.getComputedStyle(el).backgroundColor : '';
+      return bg === 'rgb(5, 150, 105)' || bg.startsWith('oklch(0.596');
+    }, { timeout: 2000 });
+
+    // Check uniform uppercase/size/weight labels across Connectivity & Search
+    await page.getByRole('button', { name: /Connectivity & Search/i }).click();
+    await page.waitForSelector('[data-testid="settings-connectivity-pane"]');
+    const connectivityLabels = await page.evaluate(() => {
+      const pane = document.querySelector('[data-testid="settings-connectivity-pane"]');
+      const labels = Array.from(pane.querySelectorAll('label'));
+      return labels.map((el) => {
+        const cs = window.getComputedStyle(el);
+        return {
+          text: el.textContent.trim(),
+          textTransform: cs.textTransform,
+          fontSize: cs.fontSize,
+          fontWeight: cs.fontWeight,
+        };
+      });
+    });
+    assert.ok(connectivityLabels.length >= 6, `Expected >= 6 labels in Connectivity & Search, got ${connectivityLabels.length}`);
+    for (const lbl of connectivityLabels) {
+      assert.equal(lbl.textTransform, 'uppercase', `Label '${lbl.text}' must be uppercase`);
+      assert.equal(lbl.fontSize, '12px', `Label '${lbl.text}' must be 12px`);
+      assert.equal(lbl.fontWeight, '500', `Label '${lbl.text}' must have font-weight 500`);
+    }
+
+    // Re-enable show_thinking on Interface & Theme tab via high-contrast Switch
+    await page.getByRole('button', { name: /Interface & Theme/i }).click();
+    await page.locator('[data-testid="settings-show-thinking-switch"]').click();
+    await page.waitForFunction(() => {
+      const el = document.querySelector('[data-testid="settings-show-thinking-switch"] [data-checked="true"]');
+      const bg = el ? window.getComputedStyle(el).backgroundColor : '';
+      return bg === 'rgb(5, 150, 105)' || bg.startsWith('oklch(0.596');
+    }, { timeout: 2000 });
+    await page.click('[data-testid="settings-save-button"]');
+    await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached', timeout: 5000 });
+
+    // 12b. Sidebar Active Fleet canonical order (supervisor -> workers A-Z -> post_processor) & all 6 visible at 1440x900
+    const sidebarFleetAudit = await page.evaluate(() => {
+      const list = document.querySelector('[data-testid="sidebar-active-fleet-list"]');
+      const items = Array.from(list.querySelectorAll('[data-testid^="sidebar-agent-"]'));
+      return {
+        ids: items.map((el) => el.getAttribute('data-testid').replace('sidebar-agent-', '')),
+        scrollHeight: list.scrollHeight,
+        clientHeight: list.clientHeight,
+        allInsideViewport: items.every((el) => el.getBoundingClientRect().bottom <= window.innerHeight),
+      };
+    });
+    assert.deepEqual(
+      sidebarFleetAudit.ids,
+      ['lead_orchestrator', 'codebase_explorer', 'coder', 'code_reviewer', 'researcher', 'citation_verifier'],
+      `Sidebar Active Fleet must sort supervisor -> workers A-Z -> post_processor, got: ${sidebarFleetAudit.ids.join(', ')}`
+    );
+    assert.ok(
+      sidebarFleetAudit.scrollHeight <= sidebarFleetAudit.clientHeight + 2,
+      `All 6 Active Fleet agents must fit without scroll clipping (scrollHeight=${sidebarFleetAudit.scrollHeight}, clientHeight=${sidebarFleetAudit.clientHeight})`
+    );
+    assert.equal(sidebarFleetAudit.allInsideViewport, true, 'All 6 Active Fleet agents must remain above the fold at 1440x900');
+
+    // 12c. Top-bar breadcrumb renders "Multi-Agent Workspace" unclipped on empty welcome view
+    await page.getByRole('button', { name: /New Orchestration/i }).click();
+    const breadcrumbAudit = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="topbar-breadcrumb-text"]');
+      return el
+        ? { text: el.textContent.trim(), scrollWidth: el.scrollWidth, clientWidth: el.clientWidth }
+        : null;
+    });
+    assert.ok(breadcrumbAudit, 'Top-bar breadcrumb must render at 1440x900');
+    assert.equal(breadcrumbAudit.text, 'Multi-Agent Workspace');
+    assert.ok(
+      breadcrumbAudit.scrollWidth <= breadcrumbAudit.clientWidth + 1,
+      `Top-bar breadcrumb must not truncate 'Multi-Agent Workspace' (scrollWidth=${breadcrumbAudit.scrollWidth}, clientWidth=${breadcrumbAudit.clientWidth})`
+    );
+
+    // 12d. Deduplicate "Lead Agent analyzing request..." while streaming before structured trace events arrive
+    const analyzingStartedPromise = new Promise((resolve) => {
+      analyzingStreamStarted = resolve;
+    });
+    await page.fill('textarea', 'Run analyzing status check');
+    await page.click('[data-testid="send-button"]');
+    await analyzingStartedPromise;
+    await page.locator('[data-testid="thinking-indicator-status-row"]', { hasText: 'Lead Agent analyzing request...' }).waitFor();
+    const indicatorText = await page.locator('[data-testid="thinking-indicator"]').textContent();
+    const matches = indicatorText.match(/Lead Agent analyzing request\.\.\./g) || [];
+    assert.equal(
+      matches.length,
+      1,
+      `Expected 'Lead Agent analyzing request...' exactly once in ThinkingIndicator, got ${matches.length} in: ${indicatorText}`
+    );
+    releaseAnalyzingStream();
+    await page.waitForSelector('text=Analysis finished cleanly.');
+
+    // 12e. Fresh mount shows neutral 'loading' state (never premature 'Offline') while /api/models is in-flight, and aborts cleanly on unmount
+    modelsResponseDelayMs = 280;
+    const freshPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const freshPageErrors = [];
+    const freshConsoleErrors = [];
+    freshPage.on('pageerror', (err) => freshPageErrors.push(err.message));
+    freshPage.on('console', (msg) => {
+      if (msg.type() === 'error') freshConsoleErrors.push(msg.text());
+    });
+    if (actualApiPort !== API_PORT) {
+      await freshPage.addInitScript((mockPort) => {
+        const origFetch = window.fetch.bind(window);
+        window.fetch = (input, init) => {
+          if (typeof input === 'string' && input.startsWith('http://localhost:8000/')) {
+            return origFetch(input.replace('http://localhost:8000/', `http://127.0.0.1:${mockPort}/`), init);
+          }
+          if (input instanceof Request && input.url.startsWith('http://localhost:8000/')) {
+            return origFetch(new Request(input.url.replace('http://localhost:8000/', `http://127.0.0.1:${mockPort}/`), input), init);
+          }
+          return origFetch(input, init);
+        };
+      }, actualApiPort);
+    }
+    await freshPage.goto(`http://127.0.0.1:${WEB_PORT}/`, { waitUntil: 'domcontentloaded' });
+    await freshPage.waitForSelector('[data-testid="router-status-badge"]');
+    const initialRouterBadge = await freshPage.evaluate(() => {
+      const el = document.querySelector('[data-testid="router-status-badge"]');
+      return { status: el?.getAttribute('data-router-status'), text: el?.textContent?.trim() };
+    });
+    assert.equal(
+      initialRouterBadge.status,
+      'loading',
+      `Router badge must start in 'loading' state while /api/models is pending, got: ${JSON.stringify(initialRouterBadge)}`
+    );
+    assert.ok(!initialRouterBadge.text.includes('Offline'), `Router badge must NOT flash Offline while loading, got: ${initialRouterBadge.text}`);
+    await freshPage.waitForSelector('[data-testid="router-status-badge"][data-router-status="online"]');
+    assert.ok((await freshPage.locator('[data-testid="router-status-badge"]').textContent()).includes('5 Models'));
+    await freshPage.close();
+    modelsResponseDelayMs = 0;
+    assert.deepEqual(freshPageErrors, [], `Fresh mount page errors: ${freshPageErrors.join('; ')}`);
+    assert.deepEqual(freshConsoleErrors, [], `Fresh mount console errors: ${freshConsoleErrors.join('; ')}`);
+    console.log('PASS [12/12]: Settings high-contrast switches & uniform labels, sorted 6-agent Sidebar fit, unclipped breadcrumb, deduplicated analyzing status, and clean loading->online router badge');
 
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
-    console.log('ALL 11 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!');
+    console.log('ALL 12 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!');
   } finally {
     if (browser) await browser.close();
     if (typeof backend.closeAllConnections === 'function') {

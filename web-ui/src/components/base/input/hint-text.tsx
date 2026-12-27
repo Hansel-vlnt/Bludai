@@ -32,8 +32,8 @@ export function HintText({
       slot={isInvalid ? "errorMessage" : "description"}
       {...props}
       className={cx(
-        "pt-px text-caption-1-medium text-text-secondary",
-        isInvalid && "text-text-error-primary",
+        "pt-0.5 text-[11px] text-zinc-400",
+        isInvalid && "text-rose-400",
         className,
       )}
     />

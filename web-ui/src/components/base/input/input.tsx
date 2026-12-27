@@ -81,7 +81,7 @@ export function TextField({
         {...props}
         data-input-size={size}
         className={cx(
-          "group flex h-max w-full flex-col items-start gap-1",
+          "group flex h-max w-full flex-col items-start gap-1.5",
           className,
         )}
       >
@@ -115,21 +115,19 @@ export interface InputBaseProps extends Omit<AriaInputProps, "size" | "className
 const inputStyles = sortCx({
   field: [
     "relative flex w-full items-center",
-    "rounded-2lg",
-    "bg-background-tertiary-default text-foreground-icon-tertiary",
-    "ring-2 ring-inset ring-transparent",
-    "transition-[background-color,box-shadow,color] duration-[var(--input-transition-ms)] ease",
+    "rounded-lg border border-white/[0.08]",
+    "bg-[#14161d] text-zinc-200",
+    "transition-colors duration-150 ease",
   ].join(" "),
 
   fieldSize: {
-    medium: "p-2",                // 8px all sides → h auto = 36
-    small:  "h-8 px-1.5 py-2",    // 32 / 6 / 8
+    medium: "px-3 py-2",
+    small: "h-8 px-2 py-1.5",
   },
 
-  // When a leadingAddon is present (Phone basic): tighten left padding.
   fieldWithAddonSize: {
-    medium: "h-9 pl-1 pr-2 py-2", // 36 / 4 / 8 / 8
-    small:  "h-8 pl-1 pr-1.5 py-2",
+    medium: "h-9 pl-1 pr-2 py-2",
+    small: "h-8 pl-1 pr-1.5 py-2",
   },
 
   content: "flex w-full items-center gap-2 min-w-0",
@@ -137,15 +135,14 @@ const inputStyles = sortCx({
 
   input: [
     "min-w-0 flex-1 bg-transparent border-0 outline-none p-0 m-0",
-    "font-sans text-body-regular text-text-primary pl-1",
-    "placeholder:text-text-tertiary",
-    "focus:placeholder:text-text-primary",
-    "disabled:text-input-disabled-text disabled:placeholder:text-input-disabled-text",
+    "font-sans text-xs text-zinc-200",
+    "placeholder:text-zinc-500",
+    "disabled:text-zinc-500 disabled:placeholder:text-zinc-600",
     "disabled:cursor-not-allowed",
-    "aria-invalid:placeholder:text-text-error-placeholder",
+    "aria-invalid:placeholder:text-rose-300",
   ].join(" "),
 
-  icon: "size-5 shrink-0",
+  icon: "size-5 shrink-0 text-zinc-400",
 });
 
 export function InputBase({
@@ -172,22 +169,20 @@ export function InputBase({
           hasAddon
             ? inputStyles.fieldWithAddonSize[size]
             : inputStyles.fieldSize[size],
-          // Hover: idle, no focus, no disabled, no invalid
           isHovered &&
             !isFocusWithin &&
             !isDisabled &&
             !isInvalid &&
-            "ring-border-button-hover",
+            "border-white/20",
           // Focus wins over hover
           isFocusWithin &&
             !isDisabled &&
             !isInvalid &&
-            "ring-border-button-active",
+            "border-white/30",
           // Disabled
-          isDisabled &&
-            "bg-input-disabled-background text-input-disabled-foreground",
+          isDisabled && "opacity-50",
           // Invalid
-          isInvalid && "bg-background-tertiary-error text-foreground-icon-error",
+          isInvalid && "border-rose-500/50 bg-rose-500/5 text-rose-200",
           ctx.fieldClassName,
           fieldClassName,
         )

@@ -38,37 +38,28 @@ export type SwitchShape = "pill" | "rectangle";
 
 const switchSizes = sortCx({
   sm: {
-    track: "h-4 w-7",
-    trackRadius: { pill: "rounded-full", rectangle: "rounded-[3px]" },
-    onShadow: "shadow-[inset_0_1px_0_0_rgb(255_255_255/0.25),inset_0_0_0_0.5px_var(--color-accent-500)]",
-    thumb: "size-3",
-    thumbRadius: { pill: "rounded-full", rectangle: "rounded-[1px]" },
-    offset: "left-0.5 top-0.5",
-    travel: "translate-x-3",
-    chip: "size-[5px] border-[0.25px] shadow-[0_2px_2px_0_rgb(0_0_0/0.03)]",
-    chipRadius: { pill: "rounded-full", rectangle: "rounded-[0.5px]" },
+    track: "h-5 w-9",
+    trackRadius: { pill: "rounded-full", rectangle: "rounded-[4px]" },
+    thumb: "size-3.5",
+    thumbRadius: { pill: "rounded-full", rectangle: "rounded-[2px]" },
+    offset: "left-[2px] top-[2px]",
+    travel: "translate-x-4",
   },
   md: {
-    track: "h-6 w-[42px]",
-    trackRadius: { pill: "rounded-full", rectangle: "rounded-[4.5px]" },
-    onShadow: "shadow-[inset_0_1.5px_0_0_rgb(255_255_255/0.25),inset_0_0_0_0.75px_var(--color-accent-500)]",
+    track: "h-6 w-11",
+    trackRadius: { pill: "rounded-full", rectangle: "rounded-[5px]" },
     thumb: "size-[18px]",
-    thumbRadius: { pill: "rounded-full", rectangle: "rounded-[1.5px]" },
-    offset: "left-[3px] top-[3px]",
-    travel: "translate-x-[18px]",
-    chip: "size-[7.5px] border-[0.375px] shadow-[0_3px_3px_0_rgb(0_0_0/0.03)]",
-    chipRadius: { pill: "rounded-full", rectangle: "rounded-[0.75px]" },
+    thumbRadius: { pill: "rounded-full", rectangle: "rounded-[2px]" },
+    offset: "left-[2px] top-[2px]",
+    travel: "translate-x-5",
   },
   lg: {
     track: "h-8 w-14",
     trackRadius: { pill: "rounded-full", rectangle: "rounded-md" },
-    onShadow: "shadow-checkbox-selected",
     thumb: "size-6",
     thumbRadius: { pill: "rounded-full", rectangle: "rounded-xs" },
-    offset: "left-1 top-1",
+    offset: "left-[3px] top-[3px]",
     travel: "translate-x-6",
-    chip: "size-[10px] border-[0.5px] shadow-[0_4px_4px_0_rgb(0_0_0/0.03)]",
-    chipRadius: { pill: "rounded-full", rectangle: "rounded-[1px]" },
   },
 });
 
@@ -79,7 +70,7 @@ export interface SwitchVisualState {
 }
 
 /**
- * The track + thumb + chip visual. Pure presentation — the react-aria Switch
+ * The track + thumb visual. Pure presentation — the react-aria Switch
  * (in `Switch` or `SwitchCard`) owns the input and passes its render state in.
  */
 export function SwitchTrack({
@@ -96,45 +87,29 @@ export function SwitchTrack({
   return (
     <span
       aria-hidden
+      data-checked={state.isSelected ? "true" : "false"}
       className={cx(
-        "relative shrink-0 transition-colors duration-200 ease",
+        "relative inline-block shrink-0 border transition-colors duration-200 ease",
         s.track,
         s.trackRadius[shape],
         state.isSelected
-          ? cx("bg-linear-to-b from-accent-500 to-accent-600", s.onShadow)
-          : "bg-background-tertiary-default",
+          ? "bg-emerald-600 border-emerald-400/80 shadow-[inset_0_1px_0_0_rgb(255_255_255/0.2)]"
+          : "bg-[#1f222d] border-zinc-500",
         state.isDisabled && "opacity-50",
-        state.isFocusVisible && "ring-2 ring-border-focus-ring ring-offset-2",
+        state.isFocusVisible && "ring-2 ring-cyan-400 ring-offset-2 ring-offset-[#14161d]",
       )}
     >
       {/* Thumb */}
       <span
         className={cx(
-          "absolute flex items-center justify-center",
-          "bg-linear-to-b from-control-indicator-background from-[43.837%] to-control-indicator-background-subtle",
-          "shadow-[0_3px_3px_0_rgb(0_0_0/0.03),0_0.75px_0_0_rgb(0_0_0/0.05)]",
-          "transition-transform duration-200 ease",
+          "absolute block shadow-sm transition-transform duration-200 ease",
+          state.isSelected ? "bg-white" : "bg-zinc-300",
           s.thumb,
           s.thumbRadius[shape],
           s.offset,
           state.isSelected && s.travel,
         )}
-      >
-        {/* Embossed inner chip. Gradient runs bottom→top (`to-t`) — equivalent
-            to the Figma layer's vertical flip — but WITHOUT a transform, so the
-            chip stays pixel-snapped/centred (no blurry 1px shift at sub-pixel
-            sizes) and its drop shadow points down instead of up. */}
-        <span
-          className={cx(
-            "border-solid bg-linear-to-t from-[43.837%]",
-            s.chip,
-            s.chipRadius[shape],
-            state.isSelected
-              ? "border-accent-600 from-switch-on-chip-start to-switch-on-chip-end"
-              : "border-border-button-default/50 from-switch-off-chip-start to-switch-off-chip-end",
-          )}
-        />
-      </span>
+      />
     </span>
   );
 }
@@ -163,7 +138,7 @@ export function Switch({ className, children, size = "md", shape = "pill", ref, 
         <>
           <SwitchTrack state={state} size={size} shape={shape} />
           {children != null && children !== false && (
-            <span className="text-body-medium text-text-primary">{children}</span>
+            <span className="text-xs font-medium text-zinc-200">{children}</span>
           )}
         </>
       )}

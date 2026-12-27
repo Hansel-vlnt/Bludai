@@ -120,12 +120,32 @@ Chronological log of all changes made during [plan_ui_polish.md](plan_ui_polish.
 
 ## Step 4 — Remaining Visual Polish, Fetch Cleanup & Live Final Check
 
-- **Date:** *(pending)*
-- **Status:** Pending
-- **Commit:** *(awaiting user commit message)*
+- **Date:** 2026-12-27 (`[UI]`)
+- **Status:** `[UI]` Complete, Verified & Pushed
+- **Commit:** `[UI]` `msg ui update`
 
 ### Changes Applied
-- *(To be written by executing agent before commit/push.)*
+- **`[UI]` `web-ui/src/components/base/switch/switch.tsx`, `input/label.tsx`, `input/hint-text.tsx`, `input/input.tsx`, & `textarea/textarea.tsx` [MODIFIED]:**
+  - Replaced undefined BoardUI token classes (`from-accent-500`, `bg-background-tertiary-default`, `from-switch-on-chip-start`, `text-body-medium`, `text-text-primary`, `rounded-2lg`, `ring-border-focus-ring`) directly in the shared form primitives so `SettingsModal` toggles and fields inherit cohesive dark-theme styles without per-caller overrides (informed by Modern Web Guidance `switch`, `forms`, and `accessibility` practices).
+  - Upgraded `SwitchTrack` to match the WCAG-AA-verified Agent Editor switch (`bg-emerald-600 border-emerald-400/80` + crisp white thumb ON, `bg-[#1f222d] border-zinc-500` + `bg-zinc-300` thumb OFF, `ring-cyan-400` focus-visible ring, `data-checked="true"|"false"`), eliminating the hollow-circle switch artifact on `Verify Citations` and `Show Reasoning & Multi-Agent Traces`.
+  - Unified `Label` (`text-xs font-medium text-zinc-300 uppercase tracking-wider`), `HintText` (`text-[11px] text-zinc-400`), `InputBase`, and `TextareaBase` (`bg-[#14161d] border border-white/[0.08] text-zinc-200`) so `API Base URL` and `System Instructions` match neighboring fields across Settings.
+- **`[UI]` `web-ui/src/components/SettingsModal.jsx` [MODIFIED]:**
+  - Added `AbortController` cleanup across all initial mount fetches (`/api/settings`, `/api/models`, `/api/roles`, `/api/agents`), silently ignoring `AbortError` / `signal.aborted`, and introduced `modelsStatus` (`'loading' | 'online' | 'offline'`) so `Defaults & Models` shows `Loading...` instead of flashing `Router offline` before `/api/models` settles.
+  - Added `data-testid` hooks (`settings-verify-citations-switch`, `settings-show-thinking-switch`, `settings-connectivity-pane`), normalized Tab 1 header scale (`text-sm font-semibold text-zinc-100` / `text-xs text-zinc-400`), and aligned `Connectivity & Search` input/hint spacing and `name` attributes.
+- **`[UI]` `web-ui/src/components/Sidebar.jsx` [MODIFIED]:**
+  - Added deterministic `sortedAgents` ordering (`supervisor` with `lead_orchestrator` first -> `worker`s alphabetically -> `post_processor` last) as defense-in-depth alongside backend sorting.
+  - Tightened fleet card vertical padding (`px-2.5 py-1`, `text-[10px] leading-tight`) and raised the fleet list cap from `max-h-48` to `max-h-[268px]` (`data-testid="sidebar-active-fleet-list"`, `data-testid="sidebar-agent-<id>"`) so all 6 built-in agents fit cleanly above the fold at `1440×900` with zero scrollbar clipping.
+  - Replaced manual `cancelled` flag with `AbortController` cleanup on the fallback `/api/agents` fetch.
+- **`[UI]` `web-ui/src/components/ThinkingIndicator.jsx` [MODIFIED]:**
+  - Deduplicated `Lead Agent analyzing request...` (and any initial status text) during streaming by rendering a single non-collapsible status header row (`data-testid="thinking-indicator-status-row"`) while `!hasDetails` instead of repeating `liveStatus` inside an empty expanded body, and guarded `headerStatus` against repeating an identical single `leadThoughts` entry once structured events arrive.
+- **`[UI]` `web-ui/src/App.jsx` [MODIFIED]:**
+  - Added `routerStatus` (`'loading' | 'online' | 'offline'`) driving `router-status-badge` (`data-router-status`, neutral `Loading...` -> `N Models` / `Offline`) so initial load never flashes `Offline` prematurely.
+  - Added `AbortController` cancellation across initial parallel mount fetches (`fetchCurrentWorkspace`, `fetchSettings`, `fetchModels`, `fetchAgents`, `fetchSessions`, and initial `loadSession`), silently ignoring intentional `AbortError` on React `StrictMode` unmount/remount.
+  - Widened top-bar breadcrumb container (`data-testid="topbar-breadcrumb"`, `max-w-[230px] 2xl:max-w-[300px]`) so `Multi-Agent Workspace` displays unclipped at `1440×900`, and added `id="chat-prompt-input" name="prompt"` to the main chat `<textarea>`.
+- **`[UI]` `web-ui/tests/e2e_phase4.mjs` [MODIFIED]:**
+  - Restored temporary `ExtraWorker` cleanup at the end of Scenario 10c and added Scenario 12 verifying: `SettingsModal` high-contrast ON/OFF switches + uniform 12px uppercase `Connectivity & Search` labels, canonical 6-agent `Sidebar` ordering fitting cleanly above the fold at `1440×900`, unclipped `Multi-Agent Workspace` breadcrumb, single-occurrence `Lead Agent analyzing request...` during SSE status-only streaming, and delayed initial `/api/models` showing `loading` (never `Offline`) before transitioning cleanly to `online` (`5 Models`) with `0` console/page errors.
+- **`[UI]` Knowledge Graph, Contrast & StrictMode Visual Verification:**
+  - Verified new dark-theme text/control contrast pairings via WCAG AA contrast checker (`13.05:1`, `7.53:1`, `7.05:1`, `10.72:1`, `10.00:1` — all PASS), verified `0` console/page errors and `loading -> online` transition in Vite dev mode (`React.StrictMode` active) with visual screenshot review at `1440×900`, and refreshed `graphify-out/` via `graphify update .`.
 
 ### Verification Snapshot
-- *(Link to [result_ui_polish.md](result_ui_polish.md#step-4--remaining-visual-polish-fetch-cleanup--live-final-check).)*
+- **`[UI]` PASS** — Backend suite (read-only): `77/77` passed (`11.197s`, exit `0`); `npm run lint`: `0 errors, 0 warnings` (`110ms`, exit `0`); `npm run build`: `built in 536ms` (exit `0`); `node --test tests/thinkingParser.test.mjs`: `9/9` passed (exit `0`); `node tests/e2e_phase4.mjs`: `12/12` scenarios passed with `0` page/console errors (`28s`, exit `0`); Vite dev (`StrictMode`) headless Chromium visual inspection at `1440×900`: `0` console/page errors, `loading -> online` verified; `graphify update .`: exit `0`. See [result_ui_polish.md](result_ui_polish.md#step-4--remaining-visual-polish-fetch-cleanup--live-final-check).

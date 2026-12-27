@@ -73,27 +73,23 @@ export interface TextareaBaseProps
 const textareaStyles = sortCx({
   field: [
     "relative flex w-full flex-col",
-    "rounded-2lg",
-    "bg-background-tertiary-default text-foreground-icon-tertiary",
-    "ring-2 ring-inset ring-transparent",
-    "transition-[background-color,box-shadow,color] duration-[var(--input-transition-ms)] ease",
+    "rounded-lg border border-white/[0.08]",
+    "bg-[#14161d] text-zinc-200",
+    "transition-colors duration-150 ease",
   ].join(" "),
 
-  // Matches Input's insets, so a stacked input and textarea share one edge:
-  // 8px shell + 4px on the control = 12px to the text (10px at `small`).
   fieldSize: {
-    medium: "p-2",
-    small: "px-1.5 py-2",
+    medium: "px-3 py-2",
+    small: "px-2 py-1.5",
   },
 
   textarea: [
-    "block w-full min-w-0 bg-transparent border-0 outline-none m-0 p-0 px-1",
-    "font-sans text-body-regular text-text-primary",
-    "placeholder:text-text-tertiary",
-    "focus:placeholder:text-text-primary",
-    "disabled:text-input-disabled-text disabled:placeholder:text-input-disabled-text",
+    "block w-full min-w-0 bg-transparent border-0 outline-none m-0 p-0",
+    "font-sans text-xs text-zinc-200",
+    "placeholder:text-zinc-500",
+    "disabled:text-zinc-500 disabled:placeholder:text-zinc-600",
     "disabled:cursor-not-allowed",
-    "aria-invalid:placeholder:text-text-error-placeholder",
+    "aria-invalid:placeholder:text-rose-300",
   ].join(" "),
 
   resize: {
@@ -102,7 +98,7 @@ const textareaStyles = sortCx({
   },
 
   footer: "flex w-full items-start justify-between gap-3",
-  count: "ml-auto shrink-0 pt-px text-caption-1-medium text-text-tertiary tabular-nums",
+  count: "ml-auto shrink-0 pt-0.5 text-[11px] text-zinc-400 tabular-nums",
 });
 
 /** Fallback line box for `text-body-regular` (14/20) before styles resolve. */
@@ -165,22 +161,20 @@ export function TextareaBase({
         cx(
           textareaStyles.field,
           textareaStyles.fieldSize[size],
-          // Hover: idle, no focus, no disabled, no invalid
           isHovered &&
             !isFocusWithin &&
             !isDisabled &&
             !isInvalid &&
-            "ring-border-button-hover",
+            "border-white/20",
           // Focus wins over hover
           isFocusWithin &&
             !isDisabled &&
             !isInvalid &&
-            "ring-border-button-active",
+            "border-white/30",
           // Disabled
-          isDisabled &&
-            "bg-input-disabled-background text-input-disabled-foreground",
+          isDisabled && "opacity-50",
           // Invalid
-          isInvalid && "bg-background-tertiary-error text-foreground-icon-error",
+          isInvalid && "border-rose-500/50 bg-rose-500/5 text-rose-200",
           ctx.fieldClassName,
           fieldClassName,
         )
@@ -306,7 +300,7 @@ export function Textarea({
                 <span
                   className={cx(
                     textareaStyles.count,
-                    isInvalid && "text-text-error-primary",
+                    isInvalid && "text-rose-400",
                   )}
                 >
                   {maxLength ? `${count}/${maxLength}` : count}

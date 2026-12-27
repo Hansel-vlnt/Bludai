@@ -161,6 +161,7 @@ function App() {
   const [selectedModel, setSelectedModel] = useState('');
   const [temperature, setTemperature] = useState(null);
   const [availableModels, setAvailableModels] = useState([]);
+  const [routerStatus, setRouterStatus] = useState('loading');
   const [isRefreshingModels, setIsRefreshingModels] = useState(false);
 
   const chatRef = useRef(null);
@@ -197,24 +198,26 @@ function App() {
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
   }, []);
 
-  const fetchSessions = useCallback(async () => {
+  const fetchSessions = useCallback(async (signal = undefined) => {
     try {
-      const res = await fetch(`${API_BASE}/sessions`);
+      const res = await fetch(`${API_BASE}/sessions`, signal ? { signal } : undefined);
       const data = await res.json();
-      if (Array.isArray(data)) setSessions(data);
+      if (!signal?.aborted && Array.isArray(data)) setSessions(data);
     } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) return;
       console.error('Failed to fetch sessions', err);
     }
   }, []);
 
-  const fetchCurrentWorkspace = useCallback(async () => {
+  const fetchCurrentWorkspace = useCallback(async (signal = undefined) => {
     try {
-      const res = await fetch(`${API_BASE}/workspace`);
+      const res = await fetch(`${API_BASE}/workspace`, signal ? { signal } : undefined);
       if (res.ok) {
         const data = await res.json();
-        setCurrentWorkspace(data);
+        if (!signal?.aborted) setCurrentWorkspace(data);
       }
     } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) return;
       console.error('Failed to load workspace', err);
     }
   }, []);
@@ -246,20 +249,22 @@ function App() {
     }
   }, [fetchSessions]);
 
-  const fetchAgents = useCallback(async () => {
+  const fetchAgents = useCallback(async (signal = undefined) => {
     try {
-      const res = await fetch(`${API_BASE}/agents`);
+      const res = await fetch(`${API_BASE}/agents`, signal ? { signal } : undefined);
       const data = await res.json();
-      if (data && data.data) setAgents(data.data);
+      if (!signal?.aborted && data && data.data) setAgents(data.data);
     } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) return;
       console.error('Failed to load agents', err);
     }
   }, []);
 
-  const fetchSettings = useCallback(async () => {
+  const fetchSettings = useCallback(async (signal = undefined) => {
     try {
-      const res = await fetch(`${API_BASE}/settings`);
+      const res = await fetch(`${API_BASE}/settings`, signal ? { signal } : undefined);
       const data = await res.json();
+      if (signal?.aborted) return;
       if (data.theme_accent) {
         document.documentElement.setAttribute('data-theme', data.theme_accent);
       }
@@ -273,22 +278,28 @@ function App() {
         setShowThinking(Boolean(data.show_thinking));
       }
     } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) return;
       console.error('Failed to load settings in App', err);
     }
   }, []);
 
-  const fetchModels = useCallback(async (force = false) => {
+  const fetchModels = useCallback(async (force = false, signal = undefined) => {
     setIsRefreshingModels(true);
     try {
-      const res = await fetch(`${API_BASE}/models${force ? '?refresh=true' : ''}`);
+      const res = await fetch(
+        `${API_BASE}/models${force ? '?refresh=true' : ''}`,
+        signal ? { signal } : undefined
+      );
       if (!res.ok) {
         throw new Error(`Models HTTP ${res.status}`);
       }
       const data = await res.json();
+      if (signal?.aborted) return;
       const models = Array.isArray(data?.data) ? data.data : [];
       const isOnline = data?.router_online !== undefined ? Boolean(data.router_online) : models.length > 0;
       if (isOnline && models.length > 0) {
         setAvailableModels(models);
+        setRouterStatus('online');
         setSelectedModel((prev) => {
           if (prev && models.find((m) => m.id === prev)) {
             return prev;
@@ -297,15 +308,20 @@ function App() {
         });
       } else {
         setAvailableModels([]);
+        setRouterStatus('offline');
         if (data?.active_model) {
           setSelectedModel((prev) => prev || data.active_model);
         }
       }
     } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) return;
       console.error('Failed to fetch models', err);
       setAvailableModels([]);
+      setRouterStatus('offline');
     } finally {
-      setIsRefreshingModels(false);
+      if (!signal?.aborted) {
+        setIsRefreshingModels(false);
+      }
     }
   }, []);
 
@@ -340,7 +356,7 @@ function App() {
     setPeerDelegation(null);
   }, []);
 
-  const loadSession = useCallback(async (threadId, autoSwitchWorkspace = true) => {
+  const loadSession = useCallback(async (threadId, autoSwitchWorkspace = true, signal = undefined) => {
     cancelActiveStream();
     setCurrentThread(threadId);
     activeThreadRef.current = threadId;
@@ -349,8 +365,12 @@ function App() {
     setLiveTrace(createEmptyLiveTrace());
 
     try {
-      const res = await fetch(`${API_BASE}/sessions/${threadId}/history`);
+      const res = await fetch(
+        `${API_BASE}/sessions/${threadId}/history`,
+        signal ? { signal } : undefined
+      );
       const data = await res.json();
+      if (signal?.aborted) return;
       const loadedMessages = (data.messages || [])
         .filter((m) => m && m.role !== 'system')
         .map((m) => ({
@@ -390,24 +410,35 @@ function App() {
         setLastDuration(null);
       }
     } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) return;
       console.error('Failed to fetch session history', err);
     }
   }, [cancelActiveStream, handleWorkspaceChange]);
 
   useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+
     const init = async () => {
-      await fetchCurrentWorkspace();
-      await fetchSettings();
-      await fetchModels();
-      await fetchAgents();
-      await fetchSessions();
+      await Promise.all([
+        fetchCurrentWorkspace(signal),
+        fetchSettings(signal),
+        fetchModels(false, signal),
+        fetchAgents(signal),
+        fetchSessions(signal),
+      ]);
+      if (signal.aborted) return;
       const initialThread =
         typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('thread') : null;
       if (initialThread) {
-        await loadSession(initialThread);
+        await loadSession(initialThread, true, signal);
       }
     };
     init();
+
+    return () => {
+      controller.abort();
+    };
   }, [fetchCurrentWorkspace, fetchSettings, fetchModels, fetchAgents, fetchSessions, loadSession]);
 
   useEffect(() => {
@@ -1315,11 +1346,14 @@ function App() {
               externalTriggerRef={bottomIndicatorRef}
             />
 
-            <span className="text-zinc-700 hidden xl:inline">/</span>
+            <span className="text-zinc-700 hidden xl:inline shrink-0">/</span>
 
-            <span className="text-zinc-200 font-medium hidden xl:flex items-center gap-1.5 truncate max-w-[140px] 2xl:max-w-[200px] text-xs">
+            <span
+              data-testid="topbar-breadcrumb"
+              className="text-zinc-200 font-medium hidden xl:flex items-center gap-1.5 min-w-0 max-w-[230px] 2xl:max-w-[300px] text-xs"
+            >
               <Cpu size={14} className="text-zinc-400 shrink-0" aria-hidden="true" />
-              <span className="truncate">
+              <span data-testid="topbar-breadcrumb-text" className="truncate">
                 {sessions.find((s) => s.thread_id === currentThread)?.title || 'Multi-Agent Workspace'}
               </span>
             </span>
@@ -1379,19 +1413,32 @@ function App() {
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <div
               data-testid="router-status-badge"
+              data-router-status={routerStatus}
               className="hidden md:flex items-center gap-1.5 text-xs font-medium text-zinc-400 bg-white/[0.04] px-2 py-1.5 border border-white/[0.08] rounded-lg shrink-0 cursor-default"
               title={
-                availableModels.length > 0
-                  ? `${availableModels.length} models loaded via 9Router proxy`
-                  : '9Router offline or unreachable'
+                routerStatus === 'loading'
+                  ? 'Checking 9Router connection...'
+                  : routerStatus === 'online'
+                    ? `${availableModels.length} models loaded via 9Router proxy`
+                    : '9Router offline or unreachable'
               }
             >
               <span
-                className={`w-1.5 h-1.5 rounded-full shrink-0 ${availableModels.length > 0 ? 'bg-emerald-400' : 'bg-amber-400'}`}
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  routerStatus === 'online'
+                    ? 'bg-emerald-400'
+                    : routerStatus === 'loading'
+                      ? 'bg-zinc-400 animate-pulse'
+                      : 'bg-amber-400'
+                }`}
                 aria-hidden="true"
               />
               <span className="font-mono text-[11px]">
-                {availableModels.length > 0 ? `${availableModels.length} Models` : 'Offline'}
+                {routerStatus === 'loading'
+                  ? 'Loading...'
+                  : routerStatus === 'online'
+                    ? `${availableModels.length} Models`
+                    : 'Offline'}
               </span>
             </div>
 
@@ -1766,6 +1813,8 @@ function App() {
               <div className="flex items-center gap-2 bg-[#0d0e12] border border-white/[0.08] rounded-xl px-4 py-3 focus-within:border-white/20 transition-all">
                 <textarea
                   ref={inputRef}
+                  id="chat-prompt-input"
+                  name="prompt"
                   className="flex-1 bg-transparent border-none outline-none text-zinc-200 text-sm resize-none font-sans placeholder:text-zinc-500"
                   placeholder={
                     pendingInterrupt

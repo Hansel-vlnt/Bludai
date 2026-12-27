@@ -97,15 +97,22 @@ Tracks real verification outputs, edge-case findings, and fix recommendations fo
 
 ## Step 4 — Remaining Visual Polish, Fetch Cleanup & Live Final Check
 
-- **Status:** Pending
+- **Status:** `[UI]` PASS
 
 ### Commands & Observed Results
-| Check | Command | Exit Code | Result |
-| :--- | :--- | :--- | :--- |
-| Full backend suite | `python -m unittest discover -s tests -v` | - | - |
-| Full frontend suite | `npm run lint; npm run build; node --test tests/thinkingParser.test.mjs; node tests/e2e_phase4.mjs` | - | - |
-| Live browser verification | *(pending)* | - | - |
-| Graphify update | `graphify update .` | - | - |
+| Scope | Check | Command | Exit Code | Result |
+| :--- | :--- | :--- | :--- | :--- |
+| `[UI]` | WCAG AA contrast check | `python "C:\Users\harla\.gemini\config\plugins\anti-slop\skills\antislop-human\contrast-check.py"` on `#d4d4d8/#0d0e12`, `#a1a1aa/#0d0e12`, `#a1a1aa/#14161d`, `#d4d4d8/#1f222d`, `#22d3ee/#14161d` | `0` | **PASS** — `13.05:1`, `7.53:1`, `7.05:1`, `10.72:1`, `10.00:1` (all PASS WCAG AA normal `4.5:1` and non-text `3.0:1`) |
+| `[UI]` | Full backend unittest suite (read-only verification) | `Set-Location d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v` | `0` | **PASS** — `Ran 77 tests in 11.197s — OK` (`0` failures, `0` errors; `backend/` untouched) |
+| `[UI]` | Frontend lint | `Set-Location d:\Bludai\web-ui; npm run lint` | `0` | **PASS** — `Found 0 warnings and 0 errors.` (`110ms` on `31` files, `104` rules) |
+| `[UI]` | Frontend production build | `Set-Location d:\Bludai\web-ui; npm run build` | `0` | **PASS** — `✓ 3720 modules transformed`, `✓ built in 536ms` |
+| `[UI]` | Frontend unit tests | `Set-Location d:\Bludai\web-ui; node --test tests/thinkingParser.test.mjs` | `0` | **PASS** — `tests 9, pass 9, fail 0` (`74.88ms`) |
+| `[UI]` | Frontend Playwright E2E | `Set-Location d:\Bludai\web-ui; node tests/e2e_phase4.mjs` | `0` | **PASS** — `ALL 12 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!` (`28s`, includes Step 4 Scenario 12 covering Settings switches & uniform labels, sorted 6-agent Sidebar fold visibility, unclipped `Multi-Agent Workspace` breadcrumb, deduplicated `Lead Agent analyzing request...`, and `loading -> online` router badge) |
+| `[UI]` | Knowledge graph sync | `Set-Location d:\Bludai; graphify update .` | `0` | **PASS** — `graphify-out/` refreshed |
+| `[UI]` | `.gitignore` & working tree audit | `Set-Location d:\Bludai; git status --short; git check-ignore -v backend/.env backend/.bludai_settings.json graphify-out/graph.json web-ui/dist` | `0` | **PASS** — Only 10 intended `web-ui/` files (plus `docs/ui-polish/` logs) modified; secrets, runtime `.bludai_settings.json`, `graphify-out/`, and `web-ui/dist` confirmed ignored; `0` changes in `backend/` |
+| `[UI]` | Vite dev (`React.StrictMode`) & visual screenshot inspection | Playwright Chromium at `1440×900` against `vite` dev server (`StrictMode` active) + local mock API, inspecting workspace & Settings tabs (`Agent & Rules`, `Connectivity & Search`, `Interface & Theme`) | `0` | **PASS** — `strictModeInitialStatus: "loading"`, `sawOfflineDuringLoad: false`, `0` console/page errors; visually verified sorted 6-agent `Active Fleet` fitting cleanly above fold, unclipped `Multi-Agent Workspace` breadcrumb, uniform uppercase `Connectivity & Search` labels, and crisp high-contrast emerald switches |
 
 ### Final Notes & Fix Recommendations
-- *(To be recorded by executing agent.)*
+- **`[UI]` Caught & fixed during Step 4 E2E authoring (`e2e_phase4.mjs`):** (1) `SwitchTrack` uses `transition-colors duration-200`, so asserting computed `backgroundColor` immediately after click caught an intermediate `oklab(...)` transition color; updated Scenario 12a to wait for the settled OFF (`rgb(31, 34, 45)`) and ON emerald states. (2) Scenario 12d initially read `[data-testid="thinking-indicator"]` before the browser processed the streamed SSE `status` chunk (`Analyzing request...`); updated to wait for `Lead Agent analyzing request...` inside `thinking-indicator-status-row` before verifying single-occurrence count `=== 1`.
+- **`[UI]` Note on live dev ports during Step 4:** Local ports `8000`, `5173`, and `20128` were not running during this session (`Get-NetTCPConnection` returned empty); visual and `React.StrictMode` double-mount verification ran cleanly via `vite` dev server + Playwright Chromium at `1440×900` (with screenshots saved strictly outside the repo in scratch artifacts).
+- **`[UI]` Optional post-plan polish (P3):** Unused BoardUI primitives `web-ui/src/components/base/switch/switch-card.tsx` and `web-ui/src/components/base/badges/badge.tsx` (zero active imports in `web-ui/src/`) still contain legacy tokens; either delete them or update them if adopted later. Also `docs/ui-polish/plan_ui_polish.md` remains untracked (`??`) and is excluded from staging unless requested.
