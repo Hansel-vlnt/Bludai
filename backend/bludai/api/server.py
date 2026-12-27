@@ -1156,14 +1156,14 @@ def get_models(refresh: bool = False):
         provider = parts[0] if len(parts) > 1 else "local"
 
         low_mid = mid.lower()
-        if any(w in low_mid for w in ("-medium", "_medium", "/medium")):
-            tag = "Medium"
-        elif any(w in low_mid for w in ("pro", "opus", "high", "ultra", "thinking")):
+        if any(w in low_mid for w in ("-xhigh", "-max", "-high")):
             tag = "High"
-        elif "medium" in low_mid:
+        elif any(w in low_mid for w in ("-medium", "_medium", "/medium", "medium")):
             tag = "Medium"
-        elif any(w in low_mid for w in ("flash", "mini", "lightning", "light", "small", "-low")):
+        elif any(w in low_mid for w in ("-low", "-lite", "-mini", "-small", "-flash")):
             tag = "Fast"
+        elif any(w in low_mid for w in ("pro", "opus", "ultra", "thinking")):
+            tag = "High"
         else:
             tag = "Fast"
 

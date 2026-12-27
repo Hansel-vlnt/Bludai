@@ -1473,9 +1473,12 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
                 self.assertNotIn("sk-third-party-leak-88888", r_401.text)
                 self.assertIn("[REDACTED]", d_401["message"])
 
-        # 6. GET /api/models tag classification: High / Medium / Fast
+        # 6. GET /api/models tag classification: High / Medium / Fast (explicit effort suffixes before family fallbacks)
         sample_models = [
+            "ag/gemini-4-hydrogen-xhigh",
             "ag/gemini-4-hydrogen-high",
+            "ag/claude-sonnet-5-5-max",
+            "ag/gemini-3.8-flash-high",
             "ag/gemini-2.5-pro",
             "ag/claude-opus-4-6",
             "ag/gemini-4-hydrogen-medium",
@@ -1483,8 +1486,11 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
             "ag/gemini-2.5-pro-medium",
             "openai/o3_medium",
             "ag/gemini-4-hydrogen-low",
+            "ag/gemini-3.1-pro-low",
+            "ag/claude-opus-5-5-low",
             "ag/gemini-3.8-flash",
             "openai/gpt-4o-mini",
+            "openrouter/minimax/minimax-m3:free",
             "ag/gemini-4-hydrogen",
         ]
         with (
@@ -1498,7 +1504,10 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
         self.assertEqual(
             tags_by_id,
             {
+                "ag/gemini-4-hydrogen-xhigh": "High",
                 "ag/gemini-4-hydrogen-high": "High",
+                "ag/claude-sonnet-5-5-max": "High",
+                "ag/gemini-3.8-flash-high": "High",
                 "ag/gemini-2.5-pro": "High",
                 "ag/claude-opus-4-6": "High",
                 "ag/gemini-4-hydrogen-medium": "Medium",
@@ -1506,8 +1515,11 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
                 "ag/gemini-2.5-pro-medium": "Medium",
                 "openai/o3_medium": "Medium",
                 "ag/gemini-4-hydrogen-low": "Fast",
+                "ag/gemini-3.1-pro-low": "Fast",
+                "ag/claude-opus-5-5-low": "Fast",
                 "ag/gemini-3.8-flash": "Fast",
                 "openai/gpt-4o-mini": "Fast",
+                "openrouter/minimax/minimax-m3:free": "Fast",
                 "ag/gemini-4-hydrogen": "Fast",
             },
         )
