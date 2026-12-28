@@ -771,21 +771,27 @@ const SettingsModal = ({ onClose, onSettingsUpdated }) => {
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="space-y-1.5">
-                      <label htmlFor="setting-search-provider" className="text-xs font-medium text-zinc-300 uppercase tracking-wider block">
+                      <label
+                        id="setting-search-provider-label"
+                        className="text-xs font-medium text-zinc-300 uppercase tracking-wider block"
+                      >
                         Search Provider
                       </label>
-                      <select
+                      <Select
                         id="setting-search-provider"
-                        value={searchProvider}
-                        onChange={(e) => setSearchProvider(e.target.value)}
-                        className="w-full bg-[#14161d] border border-white/[0.08] text-zinc-200 px-3 py-2 rounded-lg outline-none focus:border-white/30 text-xs"
+                        data-testid="setting-search-provider-select"
+                        selectedKey={searchProvider}
+                        onSelectionChange={(key) => setSearchProvider(String(key))}
+                        aria-labelledby="setting-search-provider-label"
+                        className="w-full"
+                        renderValue={(items) => items[0]?.textValue}
                       >
                         {SEARCH_PROVIDERS.map((p) => (
-                          <option key={p.id} value={p.id} className="bg-[#14161d]">
+                          <SelectItem key={p.id} id={p.id} textValue={p.label}>
                             {p.label}
-                          </option>
+                          </SelectItem>
                         ))}
-                      </select>
+                      </Select>
                     </div>
 
                     <div className="space-y-1.5">

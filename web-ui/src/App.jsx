@@ -39,7 +39,42 @@ const AgentWorkplaceGraph = lazy(() => import('./components/AgentWorkplaceGraph'
 
 const API_BASE = 'http://localhost:8000/api';
 
+function getSafeMarkdownHref(rawHref) {
+  if (typeof rawHref !== 'string') return null;
+  const trimmed = rawHref.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return { href: parsed.href, external: true };
+    }
+    if (parsed.protocol === 'mailto:') {
+      return { href: parsed.href, external: false };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 const MARKDOWN_COMPONENTS = {
+  a({ href, children, ...props }) {
+    const safe = getSafeMarkdownHref(href);
+    if (!safe) {
+      return <span className="text-zinc-300">{children}</span>;
+    }
+    return (
+      <a
+        {...props}
+        href={safe.href}
+        target={safe.external ? '_blank' : undefined}
+        rel={safe.external ? 'noopener noreferrer' : undefined}
+        className="text-cyan-300 hover:text-cyan-200 underline underline-offset-2 decoration-cyan-400/60 hover:decoration-cyan-300 transition-colors focus-visible:outline-2 focus-visible:outline-cyan-400 rounded-xs"
+      >
+        {children}
+      </a>
+    );
+  },
   pre({ children, ...props }) {
     return (
       <pre
@@ -1478,16 +1513,21 @@ function App() {
                       {liveTrace.subagentOrder.length > 0
                         ? (() => {
                             const totalSubs = liveTrace.subagentOrder.length;
-                            const runningSubs = liveTrace.subagentOrder.filter(
-                              (id) => liveTrace.subagents?.[id]?.status === 'running'
-                            ).length;
+                            const subList = liveTrace.subagentOrder
+                              .map((id) => liveTrace.subagents?.[id])
+                              .filter(Boolean);
+                            const runningSubs = subList.filter((s) => s.status === 'running').length;
                             if (runningSubs > 0) {
                               return `${runningSubs} Live ${runningSubs === 1 ? 'Subagent' : 'Subagents'}`;
                             }
-                            const allCompleted = liveTrace.subagentOrder.every(
-                              (id) => liveTrace.subagents?.[id]?.status === 'completed'
-                            );
-                            if (allCompleted) {
+                            const finishedSubs = subList.filter(
+                              (s) => s.status === 'completed' || s.status === 'budget_reached'
+                            ).length;
+                            const budgetSubs = subList.filter((s) => s.status === 'budget_reached').length;
+                            if (finishedSubs === totalSubs) {
+                              if (budgetSubs > 0) {
+                                return `${totalSubs} Completed (${budgetSubs} budget limit)`;
+                              }
                               return `${totalSubs} Completed ${totalSubs === 1 ? 'Subagent' : 'Subagents'}`;
                             }
                             return `${totalSubs} ${totalSubs === 1 ? 'Subagent' : 'Subagents'}`;
@@ -1880,7 +1920,7 @@ function App() {
           data-testid="ambient-status-bar"
           className="h-[28px] px-4 flex items-center justify-between border-t border-white/[0.08] bg-[#14161d] text-[11px] font-mono text-zinc-400 select-none shrink-0 z-10 gap-3"
         >
-          <div className="flex items-center gap-2.5 min-w-0 overflow-hidden whitespace-nowrap">
+          <div className="flex items-center gap-2.5 flex-1 min-w-0 overflow-hidden whitespace-nowrap">
             <button
               ref={bottomIndicatorRef}
               type="button"
@@ -1889,7 +1929,7 @@ function App() {
               title={`Workspace: ${currentWorkspace?.path || 'No Workspace'} (Click to change)`}
             >
               <FolderGit2 size={12} className="text-cyan-400 shrink-0" aria-hidden="true" />
-              <span className="truncate max-w-[130px] sm:max-w-[200px] font-semibold">
+              <span className="truncate max-w-[110px] sm:max-w-[150px] lg:max-w-[200px] font-semibold">
                 {currentWorkspace?.name || 'No Workspace'}
               </span>
               {currentWorkspace?.git_branch && (
@@ -1905,8 +1945,12 @@ function App() {
               )}
             </button>
             <span className="text-zinc-600 shrink-0">|</span>
-            <span className="flex items-center gap-1 text-zinc-300 min-w-0">
-              <span className="truncate max-w-[140px] sm:max-w-[200px]" title={selectedModel || 'Default Model'}>
+            <span className="flex items-center gap-1 text-zinc-300 min-w-[72px] shrink">
+              <span
+                data-testid="status-bar-model"
+                className="truncate max-w-[140px] sm:max-w-[180px] lg:max-w-[220px]"
+                title={selectedModel || 'Default Model'}
+              >
                 {selectedModel ? selectedModel.split('/').pop() : 'Default Model'}
               </span>
             </span>
@@ -1922,12 +1966,15 @@ function App() {
               tokens
             </span>
             <span className="text-zinc-600 hidden md:inline shrink-0">|</span>
-            <span className="hidden md:inline shrink-0">{totalToolsExecuted} tools</span>
+            <span data-testid="status-bar-tools" className="hidden md:inline shrink-0">
+              {totalToolsExecuted} tools
+            </span>
           </div>
 
           <span
             data-testid="workplace-status-label"
-            className="hidden sm:inline text-zinc-300 shrink-0 whitespace-nowrap"
+            title={isTyping ? liveStatus || 'Streaming...' : 'Workplace Active'}
+            className="hidden sm:inline text-zinc-300 truncate max-w-[200px] md:max-w-[260px] lg:max-w-[340px]"
           >
             {isTyping ? liveStatus || 'Streaming...' : 'Workplace Active'}
           </span>

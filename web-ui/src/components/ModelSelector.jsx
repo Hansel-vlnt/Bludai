@@ -15,7 +15,6 @@ const API_BASE = 'http://localhost:8000/api';
 const PING_CACHE_STORAGE_KEY = 'bludai_model_ping_cache_v1';
 const PING_CACHE_TTL_MS = 15 * 60 * 1000;
 const BATCH_PING_CONCURRENCY = 3;
-const MAX_BATCH_PING_MODELS = 12;
 
 // Shared in-memory subscribers so multiple ModelSelector instances stay in sync across modals
 const pingCacheSubscribers = new Set();
@@ -198,11 +197,20 @@ const ModelSelector = ({
     });
   }, []);
 
+  const clearTooltip = useCallback(() => {
+    if (tooltipCloseTimerRef.current) {
+      clearTimeout(tooltipCloseTimerRef.current);
+      tooltipCloseTimerRef.current = null;
+    }
+    tooltipAnchorRef.current = null;
+    setActiveTooltip(null);
+  }, []);
+
   const closeMenu = useCallback(() => {
     abortAllPings();
-    setActiveTooltip(null);
+    clearTooltip();
     setShowModelMenu(false);
-  }, [abortAllPings]);
+  }, [abortAllPings, clearTooltip]);
 
   useEffect(() => {
     return () => {
@@ -224,7 +232,7 @@ const ModelSelector = ({
       if (e.key === 'Escape') {
         e.stopPropagation();
         if (activeTooltip) {
-          setActiveTooltip(null);
+          clearTooltip();
           return;
         }
         closeMenu();
@@ -236,14 +244,14 @@ const ModelSelector = ({
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [showModelMenu, activeTooltip, closeMenu]);
+  }, [showModelMenu, activeTooltip, clearTooltip, closeMenu]);
 
   const handleToggleMenu = () => {
     if (showModelMenu) {
       closeMenu();
       return;
     }
-    setPingStates((prev) => ({ ...readPingCache(), ...prev }));
+    setPingStates(readPingCache());
     if (dropdownRef.current) {
       const rect = dropdownRef.current.getBoundingClientRect();
       if (!dropUp) {
@@ -379,14 +387,26 @@ const ModelSelector = ({
     }
   }, []);
 
+  const untestedFilteredModels = useMemo(
+    () =>
+      filteredModels.filter((m) => {
+        const status = pingStates[m.id]?.status;
+        return status !== 'ok' && status !== 'error';
+      }),
+    [filteredModels, pingStates]
+  );
+
   const handlePingVisible = async (e) => {
     e.stopPropagation();
+    clearTooltip();
     if (batchProgress) {
       abortAllPings();
       return;
     }
 
-    const targets = filteredModels.slice(0, MAX_BATCH_PING_MODELS).map((m) => m.id);
+    const batchTargets =
+      untestedFilteredModels.length > 0 ? untestedFilteredModels : filteredModels;
+    const targets = batchTargets.map((m) => m.id);
     if (targets.length === 0) return;
 
     const batchCtrl = new AbortController();
@@ -469,7 +489,20 @@ const ModelSelector = ({
     ? formatPingTooltip(activeTooltip.modelId, pingStates[activeTooltip.modelId])
     : '';
 
-  const visiblePingCap = Math.min(filteredModels.length, MAX_BATCH_PING_MODELS);
+  const untestedCount = untestedFilteredModels.length;
+  const batchButtonLabel =
+    untestedCount === 0
+      ? `Re-ping all (${filteredModels.length})`
+      : untestedCount < filteredModels.length
+        ? `Ping untested (${untestedCount})`
+        : `Ping all (${filteredModels.length})`;
+  const batchButtonTitle = batchProgress
+    ? 'Abort remaining model pings'
+    : untestedCount === 0
+      ? `Re-ping all ${filteredModels.length} visible ${filteredModels.length === 1 ? 'model' : 'models'} (max ${BATCH_PING_CONCURRENCY} concurrent)`
+      : untestedCount < filteredModels.length
+        ? `Ping ${untestedCount} untested visible ${untestedCount === 1 ? 'model' : 'models'} (max ${BATCH_PING_CONCURRENCY} concurrent)`
+        : `Ping all ${filteredModels.length} visible ${filteredModels.length === 1 ? 'model' : 'models'} (max ${BATCH_PING_CONCURRENCY} concurrent)`;
 
   return (
     <div className={`relative ${isFullWidth ? 'w-full' : 'inline-block'} ${className}`} ref={dropdownRef}>
@@ -532,13 +565,7 @@ const ModelSelector = ({
                       ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
                       : 'border-white/[0.12] bg-white/[0.04] text-zinc-200 hover:bg-white/[0.1] hover:text-white'
                   }`}
-                  title={
-                    batchProgress
-                      ? 'Abort remaining model pings'
-                      : filteredModels.length > MAX_BATCH_PING_MODELS
-                        ? `Ping first ${MAX_BATCH_PING_MODELS} visible models (max ${BATCH_PING_CONCURRENCY} concurrent)`
-                        : `Ping ${visiblePingCap} visible ${visiblePingCap === 1 ? 'model' : 'models'} (max ${BATCH_PING_CONCURRENCY} concurrent)`
-                  }
+                  title={batchButtonTitle}
                 >
                   {batchProgress ? (
                     <>
@@ -550,11 +577,7 @@ const ModelSelector = ({
                   ) : (
                     <>
                       <Activity size={11} className="text-cyan-400" aria-hidden="true" />
-                      <span>
-                        {filteredModels.length > MAX_BATCH_PING_MODELS
-                          ? `Ping visible (${MAX_BATCH_PING_MODELS})`
-                          : 'Ping visible'}
-                      </span>
+                      <span>{batchButtonLabel}</span>
                     </>
                   )}
                 </button>
@@ -590,7 +613,7 @@ const ModelSelector = ({
                 placeholder="Search model, provider (ag, openrouter), or tier..."
                 value={searchQuery}
                 onChange={(e) => {
-                  setActiveTooltip(null);
+                  clearTooltip();
                   setSearchQuery(e.target.value);
                 }}
                 autoFocus

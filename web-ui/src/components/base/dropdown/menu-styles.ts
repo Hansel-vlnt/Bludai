@@ -7,10 +7,10 @@
  */
 export const MENU_POPOVER_SURFACE = [
   "z-[70] max-w-[calc(100vw-32px)] overflow-y-auto",
-  "rounded-xl border border-white/[0.12] bg-[#14161d] p-2 shadow-2xl shadow-black/80 text-zinc-100",
-  "transition duration-150 ease-out",
-  "data-[entering]:opacity-0 data-[entering]:scale-95",
-  "data-[exiting]:opacity-0 data-[exiting]:scale-95",
+  "rounded-xl border border-white/[0.16] bg-[#1b1f2a] backdrop-blur-none p-2 shadow-2xl shadow-black/90 ring-1 ring-black/60 text-zinc-100",
+  "transition-transform duration-100 ease-out",
+  "data-[entering]:scale-[0.98]",
+  "data-[exiting]:opacity-0 data-[exiting]:scale-[0.98]",
   "data-[placement=bottom]:origin-top-left data-[placement=top]:origin-bottom-left",
   "data-[placement=left]:origin-right data-[placement=right]:origin-left",
 ].join(" ");

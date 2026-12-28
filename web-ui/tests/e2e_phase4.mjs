@@ -322,7 +322,10 @@ let releaseParallelStream = null;
 let parallelStreamStarted = null;
 let releaseAnalyzingStream = null;
 let analyzingStreamStarted = null;
+let releaseBudgetStream = null;
+let budgetStreamStarted = null;
 let modelsResponseDelayMs = 0;
+let useExpandedModels = false;
 let routerOnline = true;
 let errorStreamAttempts = 0;
 let currentSettings = {
@@ -502,15 +505,23 @@ function createMockBackend() {
         await new Promise((r) => setTimeout(r, modelsResponseDelayMs));
         if (aborted || res.writableEnded) return;
       }
-      const models = routerOnline
-        ? [
-            { id: 'ag/gemini-4-hydrogen', name: 'gemini-4-hydrogen', provider: 'ag', tag: 'Fast', is_default: currentSettings.default_model === 'ag/gemini-4-hydrogen' },
-            { id: 'ag/gemini-4-hydrogen-high', name: 'gemini-4-hydrogen-high', provider: 'ag', tag: 'High', is_default: currentSettings.default_model === 'ag/gemini-4-hydrogen-high' },
-            { id: 'ag/gemini-4-hydrogen-medium', name: 'gemini-4-hydrogen-medium', provider: 'ag', tag: 'Medium', is_default: currentSettings.default_model === 'ag/gemini-4-hydrogen-medium' },
-            { id: 'ag/gemini-4-hydrogen-low', name: 'gemini-4-hydrogen-low', provider: 'ag', tag: 'Fast', is_default: currentSettings.default_model === 'ag/gemini-4-hydrogen-low' },
-            { id: 'ag/gemini-3.8-flash', name: 'gemini-3.8-flash', provider: 'ag', tag: 'Fast', is_default: currentSettings.default_model === 'ag/gemini-3.8-flash' },
-          ]
+      const baseModels = [
+        { id: 'ag/gemini-4-hydrogen', name: 'gemini-4-hydrogen', provider: 'ag', tag: 'Fast', is_default: currentSettings.default_model === 'ag/gemini-4-hydrogen' },
+        { id: 'ag/gemini-4-hydrogen-high', name: 'gemini-4-hydrogen-high', provider: 'ag', tag: 'High', is_default: currentSettings.default_model === 'ag/gemini-4-hydrogen-high' },
+        { id: 'ag/gemini-4-hydrogen-medium', name: 'gemini-4-hydrogen-medium', provider: 'ag', tag: 'Medium', is_default: currentSettings.default_model === 'ag/gemini-4-hydrogen-medium' },
+        { id: 'ag/gemini-4-hydrogen-low', name: 'gemini-4-hydrogen-low', provider: 'ag', tag: 'Fast', is_default: currentSettings.default_model === 'ag/gemini-4-hydrogen-low' },
+        { id: 'ag/gemini-3.8-flash', name: 'gemini-3.8-flash', provider: 'ag', tag: 'Fast', is_default: currentSettings.default_model === 'ag/gemini-3.8-flash' },
+      ];
+      const extraModels = useExpandedModels
+        ? Array.from({ length: 10 }, (_, idx) => ({
+            id: `openrouter/extra-model-${idx + 1}`,
+            name: `extra-model-${idx + 1}`,
+            provider: 'openrouter',
+            tag: idx % 3 === 0 ? 'High' : idx % 3 === 1 ? 'Medium' : 'Fast',
+            is_default: false,
+          }))
         : [];
+      const models = routerOnline ? [...baseModels, ...extraModels] : [];
       return json({
         data: models,
         active_model: currentSettings.default_model,
@@ -1009,6 +1020,126 @@ function createMockBackend() {
         return;
       }
 
+      // Scenario 13a: Markdown external link + unsafe scheme sanitization
+      if (msg.includes('external links check')) {
+        const reply =
+          'Read [OWASP Guide](https://owasp.org), email [Security](mailto:sec@example.org), and ignore [UnsafeJS](javascript:alert(1)) or [UnsafeData](data:text/html,<h1>x</h1>).';
+        res.write(sse({ type: 'content', delta: reply }));
+        res.write(
+          sse({
+            type: 'done',
+            reply,
+            trace: null,
+            thinking: '',
+            duration: 0.3,
+            tokens: { input: 20, output: 18, total: 38 },
+            plan: [],
+            artifacts: [],
+            sources: [],
+          })
+        );
+        res.end();
+        return;
+      }
+
+      // Scenario 13b: Long liveStatus + 3 parallel subagents finishing with budget_reached
+      if (msg.includes('budget limit long status check')) {
+        const longBanner =
+          'Lead Agent coordinating 3 parallel deep-audit subagents across authentication, routing, and persistence layers...';
+        res.write(sse({ type: 'status', text: longBanner }));
+        res.write(
+          sse({
+            type: 'subagent_start',
+            subagent_id: 'sub_b1',
+            role: 'CodebaseExplorer',
+            objective: 'Inspect authentication and routing modules across backend',
+            budget: 5,
+            model: 'ag/gemini-4-hydrogen-low',
+          })
+        );
+        res.write(
+          sse({
+            type: 'subagent_start',
+            subagent_id: 'sub_b2',
+            role: 'CodeReviewer',
+            objective: 'Review middleware guards and error boundaries',
+            budget: 5,
+            model: 'ag/gemini-4-hydrogen-low',
+          })
+        );
+        res.write(
+          sse({
+            type: 'subagent_start',
+            subagent_id: 'sub_b3',
+            role: 'Researcher',
+            objective: 'Verify external framework recommendations',
+            budget: 5,
+            model: 'ag/gemini-4-hydrogen-low',
+          })
+        );
+        res.write(
+          sse({
+            type: 'subagent_tool',
+            subagent_id: 'sub_b1',
+            role: 'CodebaseExplorer',
+            tool: 'grep_search',
+            tool_call_id: 'tc_b1',
+            status: 'completed',
+            tools_used: 5,
+            budget: 5,
+          })
+        );
+        res.write(sse({ type: 'status', text: longBanner }));
+        if (budgetStreamStarted) budgetStreamStarted();
+        await new Promise((resolve) => {
+          releaseBudgetStream = resolve;
+        });
+
+        for (const [sid, role] of [
+          ['sub_b1', 'CodebaseExplorer'],
+          ['sub_b2', 'CodeReviewer'],
+          ['sub_b3', 'Researcher'],
+        ]) {
+          res.write(
+            sse({
+              type: 'subagent_done',
+              subagent_id: sid,
+              role,
+              status: 'budget_reached',
+              tools_used: 5,
+              budget: 5,
+              tokens: { input: 120, output: 60, total: 180 },
+            })
+          );
+        }
+        const budgetTrace = {
+          plan: [],
+          lead_thoughts: [],
+          subagents: [
+            { subagent_id: 'sub_b1', role: 'CodebaseExplorer', model: 'ag/gemini-4-hydrogen-low', objective: 'Inspect auth', status: 'budget_reached', budget: 5, tools_used: 5, tools: [] },
+            { subagent_id: 'sub_b2', role: 'CodeReviewer', model: 'ag/gemini-4-hydrogen-low', objective: 'Review guards', status: 'budget_reached', budget: 5, tools_used: 5, tools: [] },
+            { subagent_id: 'sub_b3', role: 'Researcher', model: 'ag/gemini-4-hydrogen-low', objective: 'Verify recs', status: 'budget_reached', budget: 5, tools_used: 5, tools: [] },
+          ],
+          verifier: null,
+        };
+        res.write(sse({ type: 'content', delta: 'Budget audit synthesized cleanly.' }));
+        res.write(
+          sse({
+            type: 'done',
+            reply: 'Budget audit synthesized cleanly.',
+            trace: budgetTrace,
+            thinking: '',
+            duration: 2.1,
+            tokens: { input: 360, output: 180, total: 540 },
+            plan: [],
+            artifacts: [],
+            sources: [],
+          })
+        );
+        res.end();
+        return;
+      }
+
       res.write(sse({ type: 'done', reply: 'OK', trace: null, thinking: '', duration: 0.1, tokens: { input: 5, output: 2, total: 7 } }));
       res.end();
       return;
@@ -1106,7 +1237,7 @@ async function main() {
     assert.equal(await page.locator('[data-testid="thinking-block"]').count(), 0, 'Direct fast-path must NOT render ThinkingBlock');
     assert.equal(recorded.streamRequests[0].lead_model, 'ag/gemini-4-hydrogen-high', 'Stream request must send active lead_model');
     assert.ok((await page.locator('[data-testid="router-status-badge"]').textContent()).includes('5 Models'), 'Online router badge must show live model count');
-    console.log('PASS [1/12]: Direct fast-path renders without fake ThinkingBlock and sends lead_model');
+    console.log('PASS [1/13]: Direct fast-path renders without fake ThinkingBlock and sends lead_model');
 
     // --- Scenario 2: Parallel multi-subagent stream + Constellation Graph + Telemetry + Artifact Preview ---
     const startedPromise = new Promise((resolve) => {
@@ -1208,7 +1339,7 @@ async function main() {
     await page.waitForSelector('[data-testid="artifact-preview-content"]', { state: 'detached' });
     // Close TelemetryPanel
     await page.keyboard.press('Control+b');
-    console.log('PASS [2/12]: Parallel lanes, Constellation Graph live nodes/popover, collapsed ThinkingBlock, Telemetry & Artifact Preview modal');
+    console.log('PASS [2/13]: Parallel lanes, Constellation Graph live nodes/popover, collapsed ThinkingBlock, Telemetry & Artifact Preview modal');
 
     // --- Scenario 3: Reload session restores ThinkingBlock from /history & filters system role ---
     await page.goto(`http://127.0.0.1:${WEB_PORT}/?thread=hist_thread_1`, { waitUntil: 'networkidle' });
@@ -1220,7 +1351,7 @@ async function main() {
     const histBlock = page.locator('[data-testid="thinking-block"]').first();
     await histBlock.waitFor();
     assert.equal(await histBlock.locator('button[aria-expanded]').first().getAttribute('aria-expanded'), 'false');
-    console.log('PASS [3/12]: Session reload restores ThinkingBlock from /history, preserves code <think>, avoids <pre>-in-<p>, and filters system bubbles');
+    console.log('PASS [3/13]: Session reload restores ThinkingBlock from /history, preserves code <think>, avoids <pre>-in-<p>, and filters system bubbles');
 
     // --- Scenario 4: Settings v2 fields + masked secret preservation + show_thinking = false ---
     await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
@@ -1249,7 +1380,7 @@ async function main() {
     assert.equal(savedPayload.tavily_api_key, undefined, 'Untouched masked tavily_api_key must NOT be sent');
     // ThinkingBlock must now be hidden
     assert.equal(await page.locator('[data-testid="thinking-block"]').count(), 0, 'ThinkingBlock must hide when show_thinking=false');
-    console.log('PASS [4/12]: Settings v2 fields, masked secret preservation, and show_thinking=false hides ThinkingBlock');
+    console.log('PASS [4/13]: Settings v2 fields, masked secret preservation, and show_thinking=false hides ThinkingBlock');
 
     // --- Scenario 5: Stop button aborts stream, sends POST /api/chat/stop, and hides ThinkingIndicator when show_thinking=false ---
     await page.fill('textarea', 'Start long running task');
@@ -1271,7 +1402,7 @@ async function main() {
     await page.waitForSelector('[data-testid="send-button"]');
     assert.equal(await page.locator('textarea').isDisabled(), false, 'New Orchestration must unlock textarea immediately');
     assert.equal(await page.locator('text=Execution stopped by user.').count(), 0, 'Aborted prior run must not bleed into new chat');
-    console.log('PASS [5/12]: Stop button and New Orchestration abort cleanly, post /api/chat/stop, unlock textarea, and hide ThinkingIndicator');
+    console.log('PASS [5/13]: Stop button and New Orchestration abort cleanly, post /api/chat/stop, unlock textarea, and hide ThinkingIndicator');
 
     // --- Scenario 6: Interrupt approval [2] Yes, don't ask again sends always_allow + scope ---
     await page.fill('textarea', 'Please run pytest now');
@@ -1302,7 +1433,7 @@ async function main() {
     await page.waitForSelector('[data-testid="agent-workplace-modal"]');
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-testid="agent-workplace-modal"]', { state: 'detached' });
-    console.log('PASS [6/12]: [2] Yes, dont ask again sends always_allow+scope to /api/chat/resume, and Workplace Modal exposes v2 tools');
+    console.log('PASS [6/13]: [2] Yes, dont ask again sends always_allow+scope to /api/chat/resume, and Workplace Modal exposes v2 tools');
 
     // --- Scenario 7: Offline Router Badge & SSE Error Retry Recovery (TS-14) ---
     // Point settings to unreachable port -> top-bar badge must switch to Offline
@@ -1330,7 +1461,7 @@ async function main() {
     await page.click('[data-testid="retry-button"]');
     await page.waitForSelector('text=Recovered after retry!');
     assert.equal(await page.locator('[data-testid="stream-error-banner"]').count(), 0, 'Error banner must clear after successful retry');
-    console.log('PASS [7/12]: Offline router badge switches to Offline immediately and SSE error renders clickable Retry button');
+    console.log('PASS [7/13]: Offline router badge switches to Offline immediately and SSE error renders clickable Retry button');
 
     // --- Scenario 8: Step 6 Hybrid Agent Editor, Hierarchy Graph, Nullable Temp, Validation (Placeholder + Cycle), Raw Files, Delete Guard & Reset Built-ins ---
     await page.getByRole('button', { name: /Edit Roster/i }).click();
@@ -1570,7 +1701,7 @@ async function main() {
     assert.deepEqual(recorded.agentDeletes, ['sub_lead']);
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-testid="agent-workplace-modal"]', { state: 'detached' });
-    console.log('PASS [8/12]: Hybrid editor create/validate (placeholder + cycle)/nullable temp/raw files/dependency delete guard/non-destructive reset + hierarchy graph');
+    console.log('PASS [8/13]: Hybrid editor create/validate (placeholder + cycle)/nullable temp/raw files/dependency delete guard/non-destructive reset + hierarchy graph');
 
     // --- Scenario 9: SettingsModal Unified Role Assignments (LeadAgent + Verifier + Workers) & Nullable Temperature Note ---
     await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
@@ -1594,7 +1725,7 @@ async function main() {
     await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached', timeout: 5000 });
     const lastSettingsSave = recorded.settingsSaves[recorded.settingsSaves.length - 1];
     assert.equal(lastSettingsSave.default_temperature, null, 'Nullable temperature toggle in Settings must save default_temperature: null');
-    console.log('PASS [9/12]: SettingsModal unified role assignments (LeadAgent + Verifier + Workers) and nullable temperature toggle/note');
+    console.log('PASS [9/13]: SettingsModal unified role assignments (LeadAgent + Verifier + Workers) and nullable temperature toggle/note');
 
     // --- Scenario 10 (UI Step 1): Single Telemetry toggle, solid dark Select popover, 5-worker graph fit-to-view, and <lg drawer Manage modal stacking ---
     // 10a. Single Telemetry toggle in top header only + unclipped Workplace Active on bottom status bar
@@ -1646,12 +1777,14 @@ async function main() {
       const topEl = document.elementFromPoint(rect.left + rect.width / 2, rect.top + 16);
       return {
         bg: cs.backgroundColor,
+        opacity: cs.opacity,
         zIndex: cs.zIndex,
         onTop: Boolean(topEl && popover.contains(topEl)),
       };
     });
     assert.ok(popoverStyle, 'Select popover must mount when Default Lead Model is clicked');
-    assert.equal(popoverStyle.bg, 'rgb(20, 22, 29)', `Select popover must use solid dark background (#14161d), got: ${popoverStyle.bg}`);
+    assert.equal(popoverStyle.bg, 'rgb(27, 31, 42)', `Select popover must use elevated opaque dark surface (#1b1f2a), got: ${popoverStyle.bg}`);
+    assert.equal(popoverStyle.opacity, '1', `Select popover must render fully opaque, got: ${popoverStyle.opacity}`);
     assert.equal(popoverStyle.onTop, true, 'Select popover must render on top of SettingsModal');
     await page.keyboard.press('Escape');
     await page.keyboard.press('Escape');
@@ -1745,7 +1878,7 @@ async function main() {
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached' });
     await page.setViewportSize({ width: 1440, height: 900 });
-    console.log('PASS [10/12]: Single Telemetry toggle, opaque dark Select popover, 5-worker graph fit-to-view, and <lg drawer modal stacking');
+    console.log('PASS [10/13]: Single Telemetry toggle, opaque dark Select popover, 5-worker graph fit-to-view, and <lg drawer modal stacking');
 
     // --- Scenario 11 (UI Step 2): ModelSelector live Ping UI, upstream prefix, Medium tag, tooltip, throttled Ping visible, and sessionStorage persistence ---
     await page.locator('[data-testid="model-selector-trigger"]').first().click();
@@ -1833,7 +1966,7 @@ async function main() {
       (await page.locator('[data-testid="model-selector-trigger"]').first().textContent()).includes('gemini-4-hydrogen-medium'),
       'Clicking model row must update active selected model'
     );
-    console.log('PASS [11/12]: ModelSelector live Ping UI, upstream prefix, Medium tag, focus tooltip, throttled Ping visible, and sessionStorage persistence');
+    console.log('PASS [11/13]: ModelSelector live Ping UI, upstream prefix, Medium tag, focus tooltip, throttled Ping visible, and sessionStorage persistence');
 
     // --- Scenario 12 (UI Step 4): Settings switches & labels, Sidebar ordering & fold visibility, top-bar breadcrumb, deduplicated analyzing status, and loading vs offline router state ---
     // 12a. SettingsModal high-contrast switches + consistent Connectivity & Search label styles
@@ -1864,7 +1997,9 @@ async function main() {
     await page.waitForSelector('[data-testid="settings-connectivity-pane"]');
     const connectivityLabels = await page.evaluate(() => {
       const pane = document.querySelector('[data-testid="settings-connectivity-pane"]');
-      const labels = Array.from(pane.querySelectorAll('label'));
+      const labels = Array.from(pane.querySelectorAll('label')).filter(
+        (el) => !el.closest('[aria-hidden="true"]')
+      );
       return labels.map((el) => {
         const cs = window.getComputedStyle(el);
         return {
@@ -1989,11 +2124,161 @@ async function main() {
     modelsResponseDelayMs = 0;
     assert.deepEqual(freshPageErrors, [], `Fresh mount page errors: ${freshPageErrors.join('; ')}`);
     assert.deepEqual(freshConsoleErrors, [], `Fresh mount console errors: ${freshConsoleErrors.join('; ')}`);
-    console.log('PASS [12/12]: Settings high-contrast switches & uniform labels, sorted 6-agent Sidebar fit, unclipped breadcrumb, deduplicated analyzing status, and clean loading->online router badge');
+    console.log('PASS [12/13]: Settings high-contrast switches & uniform labels, sorted 6-agent Sidebar fit, unclipped breadcrumb, deduplicated analyzing status, and clean loading->online router badge');
+
+    // --- Scenario 13 (UI Round 2): External links, >12 model batch ping + Stop, unclipped status bar, elevated Select, budget_reached badge, unclipped CodebaseExplorer, Search Provider Select ---
+    // 13a. External markdown links open in new tab & unsafe schemes render as non-clickable text
+    await page.fill('textarea', 'Run external links check');
+    await page.click('[data-testid="send-button"]');
+    await page.waitForSelector('text=OWASP Guide');
+    const owaspLink = page.locator('.markdown-body a', { hasText: 'OWASP Guide' });
+    assert.equal(await owaspLink.count(), 1, 'Safe https link must render as <a>');
+    assert.equal(await owaspLink.getAttribute('href'), 'https://owasp.org/');
+    assert.equal(await owaspLink.getAttribute('target'), '_blank', 'External link must set target="_blank"');
+    assert.equal(await owaspLink.getAttribute('rel'), 'noopener noreferrer', 'External link must set rel="noopener noreferrer"');
+    const mailLink = page.locator('.markdown-body a', { hasText: 'Security' });
+    assert.equal(await mailLink.getAttribute('href'), 'mailto:sec@example.org');
+    assert.equal(await mailLink.getAttribute('target'), null, 'mailto link should not force _blank');
+    assert.equal(await page.locator('.markdown-body a', { hasText: 'UnsafeJS' }).count(), 0, 'javascript: link must NOT render as clickable <a>');
+    assert.equal(await page.locator('.markdown-body a', { hasText: 'UnsafeData' }).count(), 0, 'data: link must NOT render as clickable <a>');
+    assert.ok((await page.locator('.markdown-body').last().textContent()).includes('UnsafeJS'), 'Blocked link label should still render safely as plain text');
+
+    // 13b. Batch ping >12 models (no 12 cap) + Stop mid-batch + resume untested + concurrency <= 3
+    useExpandedModels = true;
+    await page.evaluate(() => window.sessionStorage.removeItem('bludai_model_ping_cache_v1'));
+    await page.locator('[data-testid="model-selector-trigger"]').first().click();
+    await page.waitForSelector('[data-testid="model-selector-menu"]');
+    await page.click('[aria-label="Refresh models from 9Router"]');
+    await page.locator('[data-testid="ping-visible-button"]', { hasText: 'Ping all (15)' }).waitFor();
+
+    recorded.peakConcurrentModelTests = 0;
+    const testsBefore15 = recorded.modelTests.length;
+    await page.click('[data-testid="ping-visible-button"]');
+    await page.locator('[data-testid="ping-visible-button"]', { hasText: /Stop \(\d+\/15\)/ }).waitFor();
+    await page.waitForTimeout(160);
+    await page.click('[data-testid="ping-visible-button"]'); // Stop mid-batch
+    await page.locator('[data-testid="ping-visible-button"]', { hasText: /Ping untested \(\d+\)/ }).waitFor();
+    const afterStopLabel = await page.locator('[data-testid="ping-visible-button"]').textContent();
+    const remainingMatch = afterStopLabel.match(/Ping untested \((\d+)\)/);
+    assert.ok(remainingMatch && Number(remainingMatch[1]) > 0 && Number(remainingMatch[1]) < 15, `Expected partial remaining count after Stop, got: ${afterStopLabel}`);
+
+    // Resume remaining untested models -> completes all 15 with concurrency <= 3
+    await page.click('[data-testid="ping-visible-button"]');
+    await page.locator('[data-testid="ping-visible-button"]', { hasText: 'Re-ping all (15)' }).waitFor({ timeout: 10000 });
+    assert.ok(
+      recorded.peakConcurrentModelTests >= 2 && recorded.peakConcurrentModelTests <= 3,
+      `>12 batch ping concurrency must stay <= 3, got peak: ${recorded.peakConcurrentModelTests}`
+    );
+    assert.ok(
+      recorded.modelTests.length - testsBefore15 >= 15,
+      `Expected >= 15 model probes across full batch, got ${recorded.modelTests.length - testsBefore15}`
+    );
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-testid="model-selector-menu"]', { state: 'detached' });
+    useExpandedModels = false;
+
+    // 13c. Unclipped bottom status bar during long liveStatus (850px & 1440px) + budget_reached completion badge + unclipped CodebaseExplorer card
+    const budgetStartedPromise = new Promise((resolve) => {
+      budgetStreamStarted = resolve;
+    });
+    await page.fill('textarea', 'Run budget limit long status check');
+    await page.click('[data-testid="send-button"]');
+    await budgetStartedPromise;
+    await page.waitForSelector('[data-testid="workplace-status-label"][title*="deep-audit"]');
+
+    for (const width of [850, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      const barAudit = await page.evaluate(() => {
+        const bar = document.querySelector('[data-testid="ambient-status-bar"]')?.getBoundingClientRect();
+        const model = document.querySelector('[data-testid="status-bar-model"]')?.getBoundingClientRect();
+        const tools = document.querySelector('[data-testid="status-bar-tools"]')?.getBoundingClientRect();
+        const status = document.querySelector('[data-testid="workplace-status-label"]');
+        const statusRect = status?.getBoundingClientRect();
+        return {
+          bar,
+          modelWidth: model?.width || 0,
+          toolsWidth: tools?.width || 0,
+          toolsFits: Boolean(bar && tools && tools.right <= bar.right + 1 && tools.width >= 35),
+          statusFits: Boolean(bar && statusRect && statusRect.right <= bar.right + 1),
+          statusTitle: status?.getAttribute('title') || '',
+        };
+      });
+      assert.ok(barAudit.modelWidth >= 60, `Status bar model blanked/crushed at ${width}px (width=${barAudit.modelWidth})`);
+      assert.equal(barAudit.toolsFits, true, `Status bar tools clipped at ${width}px (width=${barAudit.toolsWidth})`);
+      assert.equal(barAudit.statusFits, true, `Status label overflowed status bar at ${width}px`);
+      assert.ok(barAudit.statusTitle.includes('deep-audit'), 'Status label must expose full liveStatus via title attribute');
+    }
+
+    releaseBudgetStream();
+    await page.waitForSelector('text=Budget audit synthesized cleanly.');
+
+    // Switch to Fleet Graph and verify budget_reached completion badge, unclipped CodebaseExplorer, and Lead summary title
+    await page.getByRole('button', { name: /Fleet Graph/i }).click();
+    await page.waitForSelector('[data-testid="graph-subagent-node-sub_b1"]');
+    const budgetHeaderBadge = (await page.locator('[data-testid="fleet-graph-status-badge"]').textContent()).trim();
+    assert.equal(budgetHeaderBadge, '3 Completed (3 budget limit)', `Unexpected budget_reached header badge: ${budgetHeaderBadge}`);
+    const budgetHudCount = (await page.locator('[data-testid="graph-hud-count"]').textContent()).trim();
+    assert.equal(budgetHudCount, '3 completed (3 budget limit)', `Unexpected budget_reached HUD count: ${budgetHudCount}`);
+
+    const liveCardAudit = await page.evaluate(() => {
+      const roleEl = document.querySelector('[data-testid="graph-subagent-role-sub_b1"]');
+      const leadSummary = document.querySelector('[data-testid="graph-lead-summary"]');
+      const nodes = ['sub_b1', 'sub_b2', 'sub_b3'].map((id) =>
+        document.querySelector(`[data-testid="graph-subagent-node-${id}"]`)?.getBoundingClientRect()
+      );
+      const sorted = nodes.filter(Boolean).sort((a, b) => a.left - b.left);
+      const overlaps = sorted.some((rect, idx) => idx > 0 && sorted[idx - 1].right > rect.left + 1);
+      return {
+        roleText: roleEl?.textContent?.trim(),
+        roleClipped: !roleEl || roleEl.scrollWidth > roleEl.clientWidth + 1,
+        leadTitle: leadSummary?.getAttribute('title') || '',
+        overlaps,
+      };
+    });
+    assert.equal(liveCardAudit.roleText, 'CodebaseExplorer');
+    assert.equal(liveCardAudit.roleClipped, false, 'CodebaseExplorer title must NOT truncate beside budget limit badge');
+    assert.equal(liveCardAudit.overlaps, false, '3 live subagent cards must not overlap horizontally');
+    assert.ok(liveCardAudit.leadTitle.length > 0, 'Lead Orchestrator summary must include title tooltip');
+    await page.getByRole('button', { name: /Task Stream/i }).click();
+
+    // 13d. Elevated Select popover on Settings Agent & Rules + shared <Select> for Search Provider on Connectivity & Search
+    await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
+    await page.waitForSelector('[data-testid="settings-modal"]');
+    await page.locator('[data-testid="role-assignment-LeadAgent"] button').first().click();
+    await page.waitForSelector('[role="listbox"]');
+    const rolePopover = await page.evaluate(() => {
+      const listbox = document.querySelector('[role="listbox"]');
+      const popover = listbox?.closest('.react-aria-Popover') || listbox?.parentElement;
+      if (!popover) return null;
+      const cs = window.getComputedStyle(popover);
+      const rect = popover.getBoundingClientRect();
+      const topEl = document.elementFromPoint(rect.left + rect.width / 2, rect.top + 16);
+      return { bg: cs.backgroundColor, opacity: cs.opacity, onTop: Boolean(topEl && popover.contains(topEl)) };
+    });
+    assert.equal(rolePopover?.bg, 'rgb(27, 31, 42)', `Role assignment Select popover must use #1b1f2a, got: ${rolePopover?.bg}`);
+    assert.equal(rolePopover?.opacity, '1', `Role assignment Select popover must be fully opaque, got: ${rolePopover?.opacity}`);
+    assert.equal(rolePopover?.onTop, true, 'Role assignment Select popover must sit on top of cards');
+    await page.keyboard.press('Escape');
+
+    await page.getByRole('button', { name: /Connectivity & Search/i }).click();
+    await page.waitForSelector('[data-testid="setting-search-provider-select"]');
+    const searchTrigger = page.locator('[data-testid="setting-search-provider-select"] button').first();
+    await searchTrigger.click();
+    await page.waitForSelector('[role="listbox"]');
+    await page.locator('[role="option"]', { hasText: 'Tavily API' }).click();
+    assert.ok((await searchTrigger.textContent()).includes('Tavily API'), 'Search Provider custom Select must update trigger text');
+    await page.click('[data-testid="settings-save-button"]');
+    await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached', timeout: 5000 });
+    assert.equal(
+      recorded.settingsSaves[recorded.settingsSaves.length - 1].search_provider,
+      'tavily',
+      'Saving Search Provider via custom <Select> must send search_provider="tavily"'
+    );
+    console.log('PASS [13/13]: External links target=_blank/scheme guard, >12 batch ping + Stop, unclipped status bar, elevated Select, budget_reached completion badge, unclipped CodebaseExplorer, and Search Provider Select');
 
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
-    console.log('ALL 12 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!');
+    console.log('ALL 13 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!');
   } finally {
     if (browser) await browser.close();
     if (typeof backend.closeAllConnections === 'function') {

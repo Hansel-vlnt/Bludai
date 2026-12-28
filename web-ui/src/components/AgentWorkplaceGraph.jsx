@@ -147,13 +147,13 @@ const HIERARCHY_MIN_GAP = 32;
 const HIERARCHY_MIN_SPACING = HIERARCHY_CARD_WIDTH + HIERARCHY_MIN_GAP; // 248px (>= cardWidth + 24px)
 const HIERARCHY_ROW_GAP = 144;
 
-const LIVE_CARD_WIDTH = 224;
-const LIVE_CARD_HEIGHT = 100;
+const LIVE_CARD_WIDTH = 256;
+const LIVE_CARD_HEIGHT = 104;
 const LIVE_MIN_GAP = 32;
-const LIVE_MIN_SPACING = LIVE_CARD_WIDTH + LIVE_MIN_GAP; // 256px (>= cardWidth + 24px)
-const LEAD_LIVE_WIDTH = 280;
-const LEAD_LIVE_HEIGHT = 96;
-const LIVE_ROW_GAP = 166;
+const LIVE_MIN_SPACING = LIVE_CARD_WIDTH + LIVE_MIN_GAP; // 288px (>= cardWidth + 24px)
+const LEAD_LIVE_WIDTH = 296;
+const LEAD_LIVE_HEIGHT = 108;
+const LIVE_ROW_GAP = 176;
 
 /**
  * Compute deterministic hierarchical node coordinates & directed edges from
@@ -481,7 +481,7 @@ function buildLiveTopDownLayout(liveSubagents, dimensions, pendingInterrupt) {
   const count = liveSubagents.length;
   const spacing =
     count > 1
-      ? Math.max(LIVE_MIN_SPACING, Math.min(284, (usableWidth - 36) / count))
+      ? Math.max(LIVE_MIN_SPACING, Math.min(312, (usableWidth - 36) / count))
       : 0;
   const rowWidth = spacing * (count - 1);
   const firstX = -rowWidth / 2;
@@ -674,7 +674,10 @@ export default function AgentWorkplaceGraph({
   }, [showLiveSubagentMode, isExecuting, peerDelegation, hierarchy.nodes]);
 
   const runningSubagentCount = liveSubagents.filter((s) => s.status === 'running').length;
-  const completedSubagentCount = liveSubagents.filter((s) => s.status === 'completed').length;
+  const finishedSubagentCount = liveSubagents.filter(
+    (s) => s.status === 'completed' || s.status === 'budget_reached'
+  ).length;
+  const budgetSubagentCount = liveSubagents.filter((s) => s.status === 'budget_reached').length;
   const inspectedSubagent = activeInspectedSubagentId ? liveTrace?.subagents?.[activeInspectedSubagentId] || null : null;
   const realRosterNodes = hierarchy.nodes.filter((n) => !n.isVirtual);
   const enabledCount = realRosterNodes.filter((n) => n.enabled).length;
@@ -785,8 +788,10 @@ export default function AgentWorkplaceGraph({
             {showLiveSubagentMode
               ? runningSubagentCount > 0
                 ? `${runningSubagentCount} running / ${liveSubagents.length} total`
-                : completedSubagentCount === liveSubagents.length
-                  ? `${liveSubagents.length} completed`
+                : finishedSubagentCount === liveSubagents.length
+                  ? budgetSubagentCount > 0
+                    ? `${liveSubagents.length} completed (${budgetSubagentCount} budget limit)`
+                    : `${liveSubagents.length} completed`
                   : `${liveSubagents.length} ${liveSubagents.length === 1 ? 'subagent' : 'subagents'}`
               : `${enabledCount}/${realRosterNodes.length} enabled`}
           </span>
@@ -972,53 +977,59 @@ export default function AgentWorkplaceGraph({
         {showLiveSubagentMode ? (
           <>
             {/* Top-Tier Lead Orchestrator Node in Live Mode */}
-            <div
-              data-testid="graph-lead-node"
-              className="absolute transform -translate-x-1/2 -translate-y-1/2 z-30 select-none"
-              style={{ left: `${liveLayout.leadNode.x}px`, top: `${liveLayout.leadNode.y}px` }}
-            >
-              <div
-                className={`bg-[#121319] border ${
-                  isExecuting ? 'border-cyan-400 bg-[#141824] ring-1 ring-cyan-400/35' : 'border-zinc-700/80'
-                } rounded-xl px-4 py-2.5 shadow-xl shadow-black/80 flex flex-col items-center gap-1 min-w-[248px] max-w-[360px] text-center`}
-              >
-                <div className="flex items-center gap-1.5 text-xs font-semibold tracking-wide whitespace-nowrap">
-                  <span className="text-cyan-400 font-bold text-xs leading-none" aria-hidden="true">
-                    &#9670;
-                  </span>
-                  <span className="text-zinc-100 text-xs font-mono">Lead Orchestrator</span>
-                </div>
-                <div className="text-[11px] text-cyan-400 font-mono font-medium whitespace-nowrap">
-                  {liveSubagents.length} parallel {liveSubagents.length === 1 ? 'lane' : 'lanes'}
-                </div>
+            {(() => {
+              const leadSummaryText = isExecuting
+                ? liveStatus
+                  ? liveStatus
+                  : runningSubagentCount > 0
+                    ? `${runningSubagentCount} active`
+                    : liveTrace?.verifier?.status === 'running'
+                      ? 'verifying citations'
+                      : 'coordinating'
+                : liveTrace?.verifier?.status === 'completed'
+                  ? 'citations verified'
+                  : 'completed';
+              return (
                 <div
-                  data-testid="graph-lead-summary"
-                  className="flex items-center justify-center gap-1.5 mt-0.5 text-[10px] leading-snug whitespace-normal break-words"
+                  data-testid="graph-lead-node"
+                  className="absolute transform -translate-x-1/2 -translate-y-1/2 z-30 select-none"
+                  style={{ left: `${liveLayout.leadNode.x}px`, top: `${liveLayout.leadNode.y}px` }}
                 >
-                  {isExecuting ? (
-                    <>
-                      <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse shrink-0" aria-hidden="true" />
-                      <span className="text-cyan-200 font-mono">
-                        {liveStatus
-                          ? liveStatus
-                          : runningSubagentCount > 0
-                            ? `${runningSubagentCount} active`
-                            : liveTrace?.verifier?.status === 'running'
-                              ? 'verifying citations'
-                              : 'coordinating'}
+                  <div
+                    className={`bg-[#121319] border ${
+                      isExecuting ? 'border-cyan-400 bg-[#141824] ring-1 ring-cyan-400/35' : 'border-zinc-700/80'
+                    } rounded-xl px-4 py-3 shadow-xl shadow-black/80 flex flex-col items-center gap-1.5 min-w-[256px] max-w-[360px] text-center`}
+                  >
+                    <div className="flex items-center gap-1.5 text-xs font-semibold tracking-wide whitespace-nowrap">
+                      <span className="text-cyan-400 font-bold text-xs leading-none" aria-hidden="true">
+                        &#9670;
                       </span>
-                    </>
-                  ) : (
-                    <>
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" aria-hidden="true" />
-                      <span className="text-zinc-300 font-mono">
-                        {liveTrace?.verifier?.status === 'completed' ? 'citations verified' : 'completed'}
+                      <span className="text-zinc-100 text-xs font-mono">Lead Orchestrator</span>
+                    </div>
+                    <div className="text-[11px] text-cyan-400 font-mono font-medium whitespace-nowrap">
+                      {liveSubagents.length} parallel {liveSubagents.length === 1 ? 'lane' : 'lanes'}
+                    </div>
+                    <div
+                      data-testid="graph-lead-summary"
+                      title={leadSummaryText}
+                      className="flex items-start justify-center gap-1.5 w-full px-1 text-[10px] leading-snug"
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 mt-1 rounded-full shrink-0 ${
+                          isExecuting ? 'bg-cyan-400 animate-pulse' : 'bg-emerald-400'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <span
+                        className={`${isExecuting ? 'text-cyan-200' : 'text-zinc-300'} font-mono line-clamp-2 break-words`}
+                      >
+                        {leadSummaryText}
                       </span>
-                    </>
-                  )}
+                    </div>
+                  </div>
                 </div>
-              </div>
-            </div>
+              );
+            })()}
 
             {/* Bottom-Tier Live Parallel Subagent Nodes */}
             {liveLayout.nodes.map((node) => {
@@ -1042,12 +1053,17 @@ export default function AgentWorkplaceGraph({
                   <div
                     className={`border ${colors.border} ${
                       isSelected ? 'ring-2 ring-cyan-400/70' : ''
-                    } rounded-lg px-3 py-2.5 w-[224px] shadow-xl shadow-black/80 transition-colors flex flex-col gap-1.5`}
+                    } rounded-lg px-3 py-2.5 w-[256px] shadow-xl shadow-black/80 transition-colors flex flex-col gap-1.5`}
                   >
                     <div className="flex items-center justify-between gap-2 min-w-0">
-                      <span className="text-xs font-sans font-semibold text-zinc-100 truncate">{sub.role}</span>
                       <span
-                        className={`inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded border shrink-0 ${colors.badge}`}
+                        data-testid={`graph-subagent-role-${sub.subagent_id}`}
+                        className="text-xs font-sans font-semibold text-zinc-100 truncate"
+                      >
+                        {sub.role}
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded border shrink-0 whitespace-nowrap ${colors.badge}`}
                       >
                         {sub.status === 'running' && (
                           <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" aria-hidden="true" />

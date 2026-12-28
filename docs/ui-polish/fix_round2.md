@@ -108,11 +108,37 @@ Generated from the `2026-12-27` live browser test (`http://localhost:5173`, `850
 *(Executing agents: write changed files, exact command results, and commit message here instead of summarizing in chat.)*
 
 ### `[UI]` Changes & Results
-- **Date:** *(pending)*
-- **Status:** Pending
-- **Commit:** *(awaiting user commit message)*
-- **Changes Applied:** *(pending)*
-- **Verification:** *(pending)*
+- **Date:** 2026-12-28
+- **Status:** Complete, Verified & Pushed
+- **Commit:** `msg ui update`
+- **Changes Applied:**
+  - **Item #1 — `web-ui/src/App.jsx` (`getSafeMarkdownHref` & `MARKDOWN_COMPONENTS`, L42-L71) [MODIFIED]:**
+    - Added a strict URL-scheme validator `getSafeMarkdownHref()` allowing only `http:`, `https:`, and `mailto:` (rendering unsafe schemes like `javascript:` / `data:` or empty transformed URLs as non-clickable `<span>` text) and an `a` renderer inside `MARKDOWN_COMPONENTS` adding `target="_blank" rel="noopener noreferrer"` plus WCAG-AA-verified cyan link styling (`text-cyan-300 hover:text-cyan-200 underline underline-offset-2`, `12.46:1` / `14.48:1` on `#14161d`, guided by Modern Web Guidance `security` practices).
+    - Audited `web-ui/src/` (`Select-String "<a\b|ReactMarkdown|href="`) confirming `App.jsx` is the sole markdown/external link renderer (`0` bare external `<a>` tags elsewhere).
+  - **Item #2 — `web-ui/src/components/ModelSelector.jsx` [MODIFIED]:**
+    - Removed `MAX_BATCH_PING_MODELS = 12` so batch probing covers all filtered visible models with adaptive action labels (`Ping all (N)`, `Ping untested (M)` for uncached entries, and `Re-ping all (N)` once all filtered rows are cached), keeping bounded concurrency (`BATCH_PING_CONCURRENCY = 3`), live `Stop (done/total)` abort control, cancel-on-close, and 15-minute `sessionStorage` cache.
+    - Fixed two edge-case UX bugs caught during verification: (a) replaced stale-merging `setPingStates((prev) => ({ ...readPingCache(), ...prev }))` on menu open with `setPingStates(readPingCache())` so expired TTL entries clear cleanly instead of persisting in React state; (b) added `clearTooltip()` invoked on header batch ping / search input / Escape so a transient hover tooltip cannot swallow `Escape` menu dismissal.
+  - **Item #3 — `web-ui/src/App.jsx` (Bottom Status Bar, L1928-L1945) [MODIFIED]:**
+    - Replaced `shrink-0` on `workplace-status-label` with `truncate max-w-[200px] md:max-w-[260px] lg:max-w-[340px]` and added `title={isTyping ? liveStatus || 'Streaming...' : 'Workplace Active'}`.
+    - Added `flex-1` on the left stats strip and `min-w-[72px]` / `data-testid="status-bar-model"` / `data-testid="status-bar-tools"` so model names and tool counts remain readable and unclipped at both `850×900` and `1440×900` during 100+ char `liveStatus` updates.
+  - **Item #4 — `web-ui/src/components/base/dropdown/menu-styles.ts` [MODIFIED]:**
+    - Elevated `MENU_POPOVER_SURFACE` from `bg-[#14161d]` (`border-white/[0.12]`) to opaque `bg-[#1b1f2a]` (`border-white/[0.16]`, `backdrop-blur-none`, `ring-1 ring-black/60`, `shadow-2xl shadow-black/90`) and removed the `data-[entering]:opacity-0` fade (keeping a crisp `100ms` scale transition) so Settings `<Select>` popovers open fully opaque and visually distinct over `#14161d` cards (`#e4e4e7`/`#f4f4f5` on `#1b1f2a` verified `12.97:1` / `14.97:1` PASS AA).
+  - **Item #5 — `web-ui/src/components/AgentWorkplaceGraph.jsx` & `web-ui/src/App.jsx` [MODIFIED]:**
+    - Widened live subagent cards from `w-[224px]` to `w-[256px]` (`LIVE_CARD_WIDTH = 256`, `LIVE_MIN_SPACING = 288`) with `data-testid="graph-subagent-role-<id>"` so `CodebaseExplorer` renders unclipped beside `budget limit`.
+    - Added comfortable vertical padding (`py-3`, `LEAD_LIVE_HEIGHT = 108`, `LIVE_ROW_GAP = 176`), `line-clamp-2`, and `title` tooltip on the `Lead Orchestrator` live card summary (`graph-lead-summary`).
+    - Updated post-run completion badges in both `App.jsx` (`fleet-graph-status-badge`) and `AgentWorkplaceGraph.jsx` (`graph-hud-count`) to treat `status === 'completed' || status === 'budget_reached'` as finished (`3 Completed (3 budget limit)` / `3 completed (3 budget limit)` when budget limits were reached).
+  - **Item #8 — `web-ui/src/components/SettingsModal.jsx` [MODIFIED]:**
+    - Replaced the native `<select id="setting-search-provider">` with the shared `<Select>` component (`id="setting-search-provider"`, `data-testid="setting-search-provider-select"`, `aria-labelledby="setting-search-provider-label"`) so all Settings dropdowns share one elevated dark-theme treatment (aligned with Modern Web Guidance `branded-select-styling` guidance).
+  - **E2E Coverage — `web-ui/tests/e2e_phase4.mjs` [MODIFIED]:**
+    - Updated Scenario 10b (`#1b1f2a` / `opacity: 1` popover check) and Scenario 12a (filtering React Aria's internal `aria-hidden` select label), and added Scenario 13 covering external links (`target="_blank" rel="noopener noreferrer"`, `mailto:`, blocked `javascript:` & `data:`), 15-model batch ping (`Ping all (15)` -> `Stop` mid-batch -> `Ping untested (N)` -> `Re-ping all (15)`, concurrency `<= 3`), unclipped status bar during long `liveStatus` at `850×900` & `1440×900`, elevated `<Select>` on `Agent & Rules`, `budget_reached` completion badges + unclipped `CodebaseExplorer`, and custom `<Select>` for `Search Provider`.
+- **Verification:**
+  - **WCAG AA contrast check (`exit 0`):** `python "C:\Users\harla\.gemini\config\plugins\anti-slop\skills\antislop-human\contrast-check.py"` -> `#67e8f9/#14161d` (`12.46:1`), `#a5f3fc/#14161d` (`14.48:1`), `#e4e4e7/#1b1f2a` (`12.97:1`), `#f4f4f5/#1b1f2a` (`14.97:1`) — all **PASS**.
+  - **Frontend lint (`exit 0`):** `Set-Location d:\Bludai\web-ui; npm run lint` -> **PASS** (`Found 0 warnings and 0 errors.`, `80ms` on `31` files, `104` rules).
+  - **Frontend build (`exit 0`):** `Set-Location d:\Bludai\web-ui; npm run build` -> **PASS** (`✓ 3720 modules transformed`, `✓ built in 446ms`).
+  - **Frontend unit tests (`exit 0`):** `Set-Location d:\Bludai\web-ui; node --test tests/thinkingParser.test.mjs` -> **PASS** (`tests 9, pass 9, fail 0`, `63.08ms`).
+  - **Frontend Playwright E2E (`exit 0`):** `Set-Location d:\Bludai\web-ui; node tests/e2e_phase4.mjs` -> **PASS** (`ALL 13 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!`, `29s`).
+  - **Knowledge graph sync (`exit 0`):** `Set-Location d:\Bludai; graphify update .` -> **PASS**.
+  - **`.gitignore` & working tree audit (`exit 0`):** Only 6 intended `web-ui/` files plus `docs/ui-polish/fix_round2.md` modified (`0` edits in `backend/` or `agents/`); `git check-ignore -v` confirmed `backend/.env`, `backend/.bludai_settings.json`, `graphify-out/graph.json`, and `web-ui/dist` remain ignored. Note: local dev servers on ports `8000`/`5173`/`20128` were not listening during this run (`Get-NetTCPConnection` showed only `TimeWait` sockets); all browser assertions ran against the built `dist/` bundle via `vite preview` + Playwright Chromium.
 
 ### `[BE]` Changes & Results
 - **Date:** 2026-12-27
