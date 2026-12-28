@@ -1,0 +1,113 @@
+# Bludai Round 3 Update Plan — Budgets, Stop UX, Preload & Tool-Call Probe
+
+Follow-up 3-step build plan based on the `2026-12-28` Round 2 live verification and remaining recommendations.
+
+---
+
+## Step 1 — Prompt Tuning, Token Discipline & Repo Hygiene (`[BE]` / Config)
+
+### Changes
+1. **Remove `max_tool_calls: 5` bias in `agents/lead_orchestrator/prompt.md` (`L14-L16`):**
+   - `backend/bludai/tools/handoff_factory.py` (`L162-L163`) already injects `default_subagent_budget` (`8`) when `max_tool_calls` is omitted.
+   - Update rules 2 & 3 so `LeadAgent` **omits `max_tool_calls`** (using `{{default_subagent_budget}}`) for multi-file audits, edits + tests, and web research with `write_artifact`, reserving an explicit low override only for trivial single-file lookups.
+2. **Tighten `agents/code_reviewer/prompt.md` (`L1-L8`) to curb input token growth:**
+   - Recall in live testing `CodeReviewer` alone consumed `37,996`–`46,364` tokens from reading wide file ranges across turns.
+   - Add explicit guidance matching `codebase_explorer/prompt.md`: locate target lines first via `grep_search`, then inspect targeted `read_file(filepath, start_line, end_line)` windows rather than whole files.
+3. **Add `.gitattributes` (`agents/** text eol=lf`):**
+   - Prevents Windows CRLF-only `M` diffs in `git status` after clicking `Reset Built-ins` (`reset_builtin_agents()`).
+4. **Resolve untracked `docs/ui-polish/plan_ui_polish.md`:**
+   - Decide whether to include `docs/ui-polish/plan_ui_polish.md` in the Step 1 commit so `git status` is clean.
+
+### Verification
+- `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v` (includes `test_engine_loader` validating edited `agents/*/prompt.md`).
+- Re-run the 3-specialist parallel prompt live (optional in Step 1 or during Step 3 final verification) to confirm `CodeReviewer` & `Researcher` stop hitting `5/5` `budget_reached` and input tokens drop.
+- `cd d:\Bludai; graphify update .`
+
+---
+
+## Step 2 — Clean Cancelled-Turn UX & Accumulated Tokens on Stop (`[BE]` + `[UI]`)
+
+### Changes
+1. **Backend (`backend/bludai/api/server.py`, `L700`, `L837`, `L927`, `L1633`):**
+   - When a run is cancelled (`was_cancelled = True` or `/api/chat/stop` aborts mid-turn), ensure the stream's terminal `cancelled`/`done` event includes `cancelled: true` and any accumulated `tokens` from completed subagent turns before cancellation (instead of returning `0` tokens).
+2. **Frontend (`web-ui/src/App.jsx`, `L539` `handleStopExecution`):**
+   - When stopping a stalled or slow model (e.g., `oc/nemotron-3.5-lightning-free`), finalize the assistant bubble cleanly with a muted `"Stopped by user"` status badge instead of leaving raw internal monologue exposed as the main reply text.
+   - Move any partial streamed reasoning/text captured before Stop into the collapsed `ThinkingBlock` (if non-empty) and retain accumulated subagent tokens + elapsed duration in the message footer / status bar.
+3. **Tests:**
+   - Backend: add `TestClient` check verifying cancelled stream preserves accumulated `subagent_tokens` and sets `cancelled: true`.
+   - Frontend: extend `web-ui/tests/e2e_phase4.mjs` verifying clicking `Stop` during a live stream shows `"Stopped by user"`, preserves elapsed time/tokens, and does not leave raw monologue as the final answer body.
+
+### Verification
+- Backend: `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v`
+- Frontend: `cd d:\Bludai\web-ui; npm run lint; npm run build; node --test tests/thinkingParser.test.mjs; node tests/e2e_phase4.mjs`
+- Graph: `cd d:\Bludai; graphify update .`
+
+---
+
+## Step 3 — `AgentWorkplaceGraph` Preload & Optional `"Test Tool Calling"` Probe (`[BE]` + `[UI]`)
+
+### Changes
+1. **Preload `AgentWorkplaceGraph` chunk (`web-ui/src/App.jsx`, `L38`, `L1545`):**
+   - Extract the dynamic import into a reusable loader (`const loadAgentWorkplaceGraph = () => import('./components/AgentWorkplaceGraph');`) and trigger it on idle (`requestIdleCallback` / `setTimeout` fallback) or `onMouseEnter`/`onFocus` of the `Fleet Graph` tab button so switching tabs mid-run never flashes `Loading topology...`.
+2. **Optional `"Test Tool Calling"` Probe (separate from lightweight `Ping`):**
+   - **Backend (`backend/bludai/core/settings_manager.py`, `backend/bludai/api/server.py` near `L1226-L1232`):**
+     - Add `POST /api/models/test-tools` (`{ "model": "<model_id>" }`, reusing configured router URL and strict `extra="forbid"` + secret sanitization like `POST /api/models/test`).
+     - Send one tiny synthetic prompt with two trivial tool definitions (e.g., `echo_a`, `echo_b`) requesting both calls in parallel; return:
+       `{ "model", "status": "ok" | "error", "supports_tools": bool, "supports_parallel": bool, "latency_ms": int, "http_status": int | null, "message": str }`
+   - **Frontend (`web-ui/src/components/ModelSelector.jsx`):**
+     - Keep normal `Ping` (`POST /api/models/test`) fast and unchanged.
+     - Add a secondary compact `"Tools"` probe button/icon inside each row (or tooltip menu) displaying `tools OK` / `parallel` / `no tools` badge so users can distinguish models like `oc/nemotron-3.5-lightning-free` (passes plain `Ping`, fails parallel tool calling) from `ag/gemini-4-hydrogen-low` (`parallel OK`).
+3. **Tests & Final Live Check:**
+   - Backend `TestClient` tests for `POST /api/models/test-tools` (parallel tool calls, single tool call, plain-text-only model, `422` validation, SSRF rejection, no secret leak).
+   - Frontend Playwright E2E verifying `Fleet Graph` preload and `"Tools"` probe badge without closing `ModelSelector`.
+   - Live smoke check against running `9Router (:20128)`, `FastAPI (:8000)`, `Vite (:5173)`.
+
+### Verification
+- Full backend suite (`unittest`), full frontend suite (`lint`, `build`, `thinkingParser.test.mjs`, `e2e_phase4.mjs`), `graphify update .`, and `.gitignore` audit.
+
+---
+
+## Per-Step Execution Rules
+
+1. Execute **strictly one step at a time** (`Step 1` -> `Step 2` -> `Step 3`).
+2. Follow `.agents/rules`, `ponytail`, `anti-slop`, `antislop-human`, and `modern-web-guidance`.
+3. Run **real** verification commands after final edits and update `graphify-out/` via `graphify update .`.
+4. Do **NOT** summarize changes in chat — write changed files, exact verification outputs, and commit message under the matching section below.
+5. Reply in chat ONLY with `Round 3 Step <N> ready — checks: <PASS/FAIL>`, link to `docs/ui-polish/fix_round3.md`, and ask the user for the commit message before committing and pushing to `origin/main`.
+
+---
+
+## Results & Update Log
+
+### Step 1 — Prompt Tuning, Token Discipline & Repo Hygiene
+- **Date:** 2026-12-28 (`[BE]`)
+- **Status:** `[BE]` Complete, Verified & Pushed
+- **Commit:** `[BE]` `tuning`
+- **Changes Applied:**
+  - **`[BE]` `agents/lead_orchestrator/prompt.md` (L13-L16) [MODIFIED]:**
+    - Removed the literal `max_tool_calls: 5` bias so `LeadAgent` omits `max_tool_calls` (inheriting `default_subagent_budget` = `8` via `handoff_factory.py`) for multi-file audits, edits + tests, and web research with `write_artifact`, reserving an explicit low override only for trivial single-file lookups.
+  - **`[BE]` `agents/code_reviewer/prompt.md` (L5) [MODIFIED]:**
+    - Updated Guideline 1 to instruct `CodeReviewer` to locate target symbols/lines via `list_dir` and `grep_search` first and inspect narrow `read_file(filepath, start_line, end_line)` windows instead of reading whole files.
+  - **`[BE]` `.gitattributes` [NEW]:**
+    - Added `agents/** text eol=lf` so Windows `Reset Built-ins` (`reset_builtin_agents()`) writes LF bundles without creating CRLF-only `M` diffs in `git status`.
+  - **`[BE]` `docs/ui-polish/plan_ui_polish.md` [TRACKED ON COMMIT]:**
+    - Confirmed `docs/ui-polish/plan_ui_polish.md` is actively linked from `update_ui_polish.md` and `result_ui_polish.md`; will stage and commit it with BE Step 1 so `git status` is clean.
+- **Verification:**
+  - **`[BE]` Backend unittest suite (`exit 0`):** `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v` -> **PASS** (`Ran 77 tests in 7.306s — OK`, `0` failures, `0` errors; includes `test_engine_loader` validating updated `agents/lead_orchestrator/prompt.md` and `agents/code_reviewer/prompt.md`).
+  - **`[BE]` `.gitattributes` check (`exit 0`):** `git check-attr text eol -- agents/lead_orchestrator/prompt.md agents/lead_orchestrator/config.json agents/code_reviewer/prompt.md` -> `text: set`, `eol: lf` on all checked paths.
+  - **`[BE]` Knowledge graph sync (`exit 0`):** `cd d:\Bludai; graphify update .` -> **PASS**.
+  - **`[BE]` `.gitignore` & working tree audit (`exit 0`):** Only `.gitattributes`, `agents/lead_orchestrator/prompt.md`, `agents/code_reviewer/prompt.md`, `docs/ui-polish/plan_ui_polish.md`, and `docs/ui-polish/fix_round3.md` present (`0` changes in `web-ui/`); `git check-ignore -v` confirmed `backend/.env`, `backend/.bludai_settings.json`, `backend/.bludai_roles.json`, `backend/.bludai_agents.json`, and `graphify-out/graph.json` remain ignored.
+
+### Step 2 — Clean Cancelled-Turn UX & Accumulated Tokens on Stop
+- **Date:** *(pending)*
+- **Status:** Pending
+- **Commit:** *(awaiting user commit message)*
+- **Changes Applied:** *(pending)*
+- **Verification:** *(pending)*
+
+### Step 3 — `AgentWorkplaceGraph` Preload & Optional `"Test Tool Calling"` Probe
+- **Date:** *(pending)*
+- **Status:** Pending
+- **Commit:** *(awaiting user commit message)*
+- **Changes Applied:** *(pending)*
+- **Verification:** *(pending)*
