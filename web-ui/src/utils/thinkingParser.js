@@ -302,6 +302,149 @@ export function liveTraceToCanonicalTrace(liveTrace) {
   };
 }
 
+const CANCEL_PLACEHOLDER_REPLIES = new Set([
+  'execution cancelled by user.',
+  'execution stopped by user.',
+  'task completed.',
+]);
+
+function normalizeTokenCounts(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return { input: 0, output: 0, total: 0 };
+  }
+  const input = Math.max(0, Number(raw.input) || 0);
+  const output = Math.max(0, Number(raw.output) || 0);
+  const total = Math.max(0, Number(raw.total) || input + output);
+  return { input, output, total: total || input + output };
+}
+
+/**
+ * Sums accumulated token counts across subagents in either a liveTrace map or canonical trace array.
+ */
+export function accumulateSubagentTokens(trace) {
+  if (!trace || typeof trace !== 'object') {
+    return { input: 0, output: 0, total: 0 };
+  }
+  const subs = Array.isArray(trace.subagents)
+    ? trace.subagents
+    : trace.subagents && typeof trace.subagents === 'object'
+      ? Object.values(trace.subagents)
+      : [];
+  let input = 0;
+  let output = 0;
+  let total = 0;
+  for (const sub of subs) {
+    const t = normalizeTokenCounts(sub?.tokens);
+    input += t.input;
+    output += t.output;
+    total += t.total;
+  }
+  return { input, output, total: total || input + output };
+}
+
+function cloneCanonicalTraceForCancel(trace) {
+  if (!hasTraceContent(trace)) return null;
+  const leadThoughts = (Array.isArray(trace.lead_thoughts) ? trace.lead_thoughts : [])
+    .map((lt, idx) => {
+      const content = typeof lt === 'string' ? lt.trim() : String(lt?.content || '').trim();
+      if (!content) return null;
+      return {
+        id: (typeof lt === 'object' && lt?.id) || `lt_${idx + 1}`,
+        content,
+        timestamp: (typeof lt === 'object' && lt?.timestamp) || Date.now() / 1000,
+      };
+    })
+    .filter(Boolean);
+
+  const subagents = (Array.isArray(trace.subagents) ? trace.subagents : []).map((sub) => ({
+    ...sub,
+    status: sub.status === 'running' ? 'cancelled' : sub.status || 'completed',
+    thoughts: Array.isArray(sub.thoughts) ? [...sub.thoughts] : [],
+    tools: Array.isArray(sub.tools)
+      ? sub.tools.map((t) => ({
+          ...t,
+          status: t.status === 'running' ? 'cancelled' : t.status || 'completed',
+        }))
+      : [],
+    artifacts: Array.isArray(sub.artifacts) ? [...sub.artifacts] : [],
+    sources: Array.isArray(sub.sources) ? [...sub.sources] : [],
+    tokens: normalizeTokenCounts(sub.tokens),
+  }));
+
+  return {
+    plan: Array.isArray(trace.plan) ? trace.plan.map((s) => ({ ...s })) : [],
+    lead_thoughts: leadThoughts,
+    subagents,
+    verifier: trace.verifier ? { ...trace.verifier } : null,
+  };
+}
+
+/**
+ * Builds a clean finalized assistant message for a user-stopped/cancelled turn:
+ * - Keeps main `content` empty with `cancelled: true` so raw monologue is never exposed as the final reply.
+ * - Moves any non-empty partial streamed reasoning/text into the collapsed ThinkingBlock trace.
+ * - Preserves accumulated subagent/server token counts and elapsed duration.
+ */
+export function buildCancelledAssistantMessage({
+  partialReply = '',
+  liveTrace = null,
+  serverTrace = null,
+  serverThinking = null,
+  serverTokens = null,
+  duration = null,
+} = {}) {
+  let trace = hasTraceContent(serverTrace)
+    ? cloneCanonicalTraceForCancel(serverTrace)
+    : cloneCanonicalTraceForCancel(liveTraceToCanonicalTrace(liveTrace));
+
+  const trimmedReply = typeof partialReply === 'string' ? partialReply.trim() : '';
+  const isPlaceholder = !trimmedReply || CANCEL_PLACEHOLDER_REPLIES.has(trimmedReply.toLowerCase());
+
+  if (!isPlaceholder) {
+    const { thinking: inlineThought, cleanContent: partialClean } = extractThinking(trimmedReply, null);
+    const partialPieces = [inlineThought, partialClean]
+      .map((s) => (typeof s === 'string' ? s.trim() : ''))
+      .filter(Boolean);
+
+    if (partialPieces.length > 0) {
+      if (!trace) {
+        trace = { plan: [], lead_thoughts: [], subagents: [], verifier: null };
+      }
+      const existing = new Set(trace.lead_thoughts.map((lt) => lt.content.trim()));
+      partialPieces.forEach((piece, idx) => {
+        if (!existing.has(piece)) {
+          existing.add(piece);
+          trace.lead_thoughts.push({
+            id: `lt_stopped_${idx + 1}`,
+            content: piece,
+            timestamp: Date.now() / 1000,
+          });
+        }
+      });
+    }
+  }
+
+  const normalizedServerTokens = normalizeTokenCounts(serverTokens);
+  const subTokensFromLive = accumulateSubagentTokens(liveTrace);
+  const subTokensFromTrace = accumulateSubagentTokens(trace);
+  const bestSubTokens = subTokensFromTrace.total >= subTokensFromLive.total ? subTokensFromTrace : subTokensFromLive;
+  const resolvedTokens =
+    normalizedServerTokens.total >= bestSubTokens.total ? normalizedServerTokens : bestSubTokens;
+
+  const hasStructured = hasTraceContent(trace);
+  const trimmedServerThinking = typeof serverThinking === 'string' ? serverThinking.trim() : '';
+
+  return {
+    role: 'assistant',
+    content: '',
+    cancelled: true,
+    trace: hasStructured ? trace : null,
+    thinking: !hasStructured && trimmedServerThinking ? trimmedServerThinking : null,
+    duration,
+    tokens: resolvedTokens,
+  };
+}
+
 /**
  * Shared tool display classifier used by ThinkingIndicator, ThinkingBlock, and TelemetryPanel.
  */

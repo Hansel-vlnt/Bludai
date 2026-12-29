@@ -324,6 +324,9 @@ let releaseAnalyzingStream = null;
 let analyzingStreamStarted = null;
 let releaseBudgetStream = null;
 let budgetStreamStarted = null;
+let stalledCancelStreamStarted = null;
+let serverCancelStreamStarted = null;
+let triggerServerCancel = null;
 let modelsResponseDelayMs = 0;
 let useExpandedModels = false;
 let routerOnline = true;
@@ -691,7 +694,12 @@ function createMockBackend() {
     if (url.pathname === '/api/chat/stop' && req.method === 'POST') {
       const body = await readJsonBody(req);
       recorded.stopRequests.push(body);
-      return json({ status: 'cancelled', thread_id: body.thread_id });
+      if (triggerServerCancel) {
+        const fn = triggerServerCancel;
+        triggerServerCancel = null;
+        fn();
+      }
+      return json({ status: 'cancelled', cancelled: true, thread_id: body.thread_id });
     }
 
     if (url.pathname === '/api/chat/resume' && req.method === 'POST') {
@@ -1140,6 +1148,113 @@ function createMockBackend() {
         return;
       }
 
+      // Scenario 14a: Stalled slow model streaming raw monologue after completed subagent (client abort path)
+      if (msg.includes('stalled monologue stop check')) {
+        res.write(
+          sse({
+            type: 'subagent_start',
+            subagent_id: 'sub_s1',
+            role: 'CodebaseExplorer',
+            objective: 'Inspect auth routes',
+            budget: 8,
+            model: 'ag/gemini-4-hydrogen-low',
+          })
+        );
+        res.write(
+          sse({
+            type: 'subagent_done',
+            subagent_id: 'sub_s1',
+            role: 'CodebaseExplorer',
+            status: 'completed',
+            tools_used: 2,
+            budget: 8,
+            tokens: { input: 500, output: 140, total: 640 },
+          })
+        );
+        res.write(
+          sse({
+            type: 'content',
+            delta: 'INTERNAL_MONOLOGUE_WAIT_CHECKING_FILES: maybe I should inspect another route before answering...',
+          })
+        );
+        if (stalledCancelStreamStarted) stalledCancelStreamStarted();
+        const keepAlive = setInterval(() => {
+          if (!res.writableEnded) res.write(': keepalive\n\n');
+        }, 500);
+        req.on('close', () => {
+          clearInterval(keepAlive);
+          if (!res.writableEnded) res.end();
+        });
+        return;
+      }
+
+      // Scenario 14b: Responsive BE Step 2 cancel contract (`cancelled: true` + combined tokens on /api/chat/stop)
+      if (msg.includes('server cancel tokens check')) {
+        res.write(
+          sse({
+            type: 'subagent_start',
+            subagent_id: 'sub_c1',
+            role: 'Researcher',
+            objective: 'Check API docs',
+            budget: 8,
+            model: 'ag/gemini-4-hydrogen-low',
+          })
+        );
+        res.write(
+          sse({
+            type: 'subagent_done',
+            subagent_id: 'sub_c1',
+            role: 'Researcher',
+            status: 'completed',
+            tools_used: 1,
+            budget: 8,
+            tokens: { input: 700, output: 200, total: 900 },
+          })
+        );
+        res.write(sse({ type: 'content', delta: 'PARTIAL_STREAM_DRAFT_BEFORE_SERVER_CANCEL' }));
+        const cancelPromise = new Promise((resolve) => {
+          triggerServerCancel = resolve;
+        });
+        if (serverCancelStreamStarted) serverCancelStreamStarted();
+        await cancelPromise;
+        if (!res.writableEnded) {
+          res.write(sse({ type: 'cancelled', event: 'cancelled', node: 'stream' }));
+          res.write(
+            sse({
+              type: 'done',
+              cancelled: true,
+              reply: 'Execution cancelled by user.',
+              trace: {
+                plan: [],
+                lead_thoughts: [{ id: 'lt_c1', content: 'Delegating doc lookup.' }],
+                subagents: [
+                  {
+                    subagent_id: 'sub_c1',
+                    role: 'Researcher',
+                    model: 'ag/gemini-4-hydrogen-low',
+                    objective: 'Check API docs',
+                    status: 'completed',
+                    budget: 8,
+                    tools_used: 1,
+                    tools: [],
+                    tokens: { input: 700, output: 200, total: 900 },
+                  },
+                ],
+                verifier: null,
+              },
+              thinking: '⚡ **Thinking · LeadAgent**: Delegating doc lookup.',
+              duration: 1.7,
+              tokens: { input: 1020, output: 175, total: 1195 },
+              plan: [],
+              artifacts: [],
+              sources: [],
+            })
+          );
+          res.end();
+        }
+        return;
+      }
+
       res.write(sse({ type: 'done', reply: 'OK', trace: null, thinking: '', duration: 0.1, tokens: { input: 5, output: 2, total: 7 } }));
       res.end();
       return;
@@ -1237,7 +1352,7 @@ async function main() {
     assert.equal(await page.locator('[data-testid="thinking-block"]').count(), 0, 'Direct fast-path must NOT render ThinkingBlock');
     assert.equal(recorded.streamRequests[0].lead_model, 'ag/gemini-4-hydrogen-high', 'Stream request must send active lead_model');
     assert.ok((await page.locator('[data-testid="router-status-badge"]').textContent()).includes('5 Models'), 'Online router badge must show live model count');
-    console.log('PASS [1/13]: Direct fast-path renders without fake ThinkingBlock and sends lead_model');
+    console.log('PASS [1/14]: Direct fast-path renders without fake ThinkingBlock and sends lead_model');
 
     // --- Scenario 2: Parallel multi-subagent stream + Constellation Graph + Telemetry + Artifact Preview ---
     const startedPromise = new Promise((resolve) => {
@@ -1339,7 +1454,7 @@ async function main() {
     await page.waitForSelector('[data-testid="artifact-preview-content"]', { state: 'detached' });
     // Close TelemetryPanel
     await page.keyboard.press('Control+b');
-    console.log('PASS [2/13]: Parallel lanes, Constellation Graph live nodes/popover, collapsed ThinkingBlock, Telemetry & Artifact Preview modal');
+    console.log('PASS [2/14]: Parallel lanes, Constellation Graph live nodes/popover, collapsed ThinkingBlock, Telemetry & Artifact Preview modal');
 
     // --- Scenario 3: Reload session restores ThinkingBlock from /history & filters system role ---
     await page.goto(`http://127.0.0.1:${WEB_PORT}/?thread=hist_thread_1`, { waitUntil: 'networkidle' });
@@ -1351,7 +1466,7 @@ async function main() {
     const histBlock = page.locator('[data-testid="thinking-block"]').first();
     await histBlock.waitFor();
     assert.equal(await histBlock.locator('button[aria-expanded]').first().getAttribute('aria-expanded'), 'false');
-    console.log('PASS [3/13]: Session reload restores ThinkingBlock from /history, preserves code <think>, avoids <pre>-in-<p>, and filters system bubbles');
+    console.log('PASS [3/14]: Session reload restores ThinkingBlock from /history, preserves code <think>, avoids <pre>-in-<p>, and filters system bubbles');
 
     // --- Scenario 4: Settings v2 fields + masked secret preservation + show_thinking = false ---
     await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
@@ -1380,7 +1495,7 @@ async function main() {
     assert.equal(savedPayload.tavily_api_key, undefined, 'Untouched masked tavily_api_key must NOT be sent');
     // ThinkingBlock must now be hidden
     assert.equal(await page.locator('[data-testid="thinking-block"]').count(), 0, 'ThinkingBlock must hide when show_thinking=false');
-    console.log('PASS [4/13]: Settings v2 fields, masked secret preservation, and show_thinking=false hides ThinkingBlock');
+    console.log('PASS [4/14]: Settings v2 fields, masked secret preservation, and show_thinking=false hides ThinkingBlock');
 
     // --- Scenario 5: Stop button aborts stream, sends POST /api/chat/stop, and hides ThinkingIndicator when show_thinking=false ---
     await page.fill('textarea', 'Start long running task');
@@ -1392,6 +1507,7 @@ async function main() {
     await page.waitForSelector('[data-testid="send-button"]');
     assert.ok(recorded.stopRequests.length >= 1, 'Stop button must POST /api/chat/stop');
     assert.equal(recorded.stopRequests[0].thread_id, 'hist_thread_1');
+    assert.equal(await page.locator('[data-testid="stopped-by-user-badge"]').count(), 1, 'Stopped turn must display muted Stopped by user badge');
     assert.equal(await page.locator('text=Stream failed:').count(), 0, 'Abort must not trigger red error banner');
 
     // Verify clicking New Orchestration while a request hangs aborts cleanly and unlocks textarea
@@ -1402,7 +1518,8 @@ async function main() {
     await page.waitForSelector('[data-testid="send-button"]');
     assert.equal(await page.locator('textarea').isDisabled(), false, 'New Orchestration must unlock textarea immediately');
     assert.equal(await page.locator('text=Execution stopped by user.').count(), 0, 'Aborted prior run must not bleed into new chat');
-    console.log('PASS [5/13]: Stop button and New Orchestration abort cleanly, post /api/chat/stop, unlock textarea, and hide ThinkingIndicator');
+    assert.equal(await page.locator('[data-testid="stopped-by-user-badge"]').count(), 0, 'Aborted prior run badge must not bleed into new chat');
+    console.log('PASS [5/14]: Stop button and New Orchestration abort cleanly, post /api/chat/stop, unlock textarea, and hide ThinkingIndicator');
 
     // --- Scenario 6: Interrupt approval [2] Yes, don't ask again sends always_allow + scope ---
     await page.fill('textarea', 'Please run pytest now');
@@ -1433,7 +1550,7 @@ async function main() {
     await page.waitForSelector('[data-testid="agent-workplace-modal"]');
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-testid="agent-workplace-modal"]', { state: 'detached' });
-    console.log('PASS [6/13]: [2] Yes, dont ask again sends always_allow+scope to /api/chat/resume, and Workplace Modal exposes v2 tools');
+    console.log('PASS [6/14]: [2] Yes, dont ask again sends always_allow+scope to /api/chat/resume, and Workplace Modal exposes v2 tools');
 
     // --- Scenario 7: Offline Router Badge & SSE Error Retry Recovery (TS-14) ---
     // Point settings to unreachable port -> top-bar badge must switch to Offline
@@ -1461,7 +1578,7 @@ async function main() {
     await page.click('[data-testid="retry-button"]');
     await page.waitForSelector('text=Recovered after retry!');
     assert.equal(await page.locator('[data-testid="stream-error-banner"]').count(), 0, 'Error banner must clear after successful retry');
-    console.log('PASS [7/13]: Offline router badge switches to Offline immediately and SSE error renders clickable Retry button');
+    console.log('PASS [7/14]: Offline router badge switches to Offline immediately and SSE error renders clickable Retry button');
 
     // --- Scenario 8: Step 6 Hybrid Agent Editor, Hierarchy Graph, Nullable Temp, Validation (Placeholder + Cycle), Raw Files, Delete Guard & Reset Built-ins ---
     await page.getByRole('button', { name: /Edit Roster/i }).click();
@@ -1701,7 +1818,7 @@ async function main() {
     assert.deepEqual(recorded.agentDeletes, ['sub_lead']);
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-testid="agent-workplace-modal"]', { state: 'detached' });
-    console.log('PASS [8/13]: Hybrid editor create/validate (placeholder + cycle)/nullable temp/raw files/dependency delete guard/non-destructive reset + hierarchy graph');
+    console.log('PASS [8/14]: Hybrid editor create/validate (placeholder + cycle)/nullable temp/raw files/dependency delete guard/non-destructive reset + hierarchy graph');
 
     // --- Scenario 9: SettingsModal Unified Role Assignments (LeadAgent + Verifier + Workers) & Nullable Temperature Note ---
     await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
@@ -1725,7 +1842,7 @@ async function main() {
     await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached', timeout: 5000 });
     const lastSettingsSave = recorded.settingsSaves[recorded.settingsSaves.length - 1];
     assert.equal(lastSettingsSave.default_temperature, null, 'Nullable temperature toggle in Settings must save default_temperature: null');
-    console.log('PASS [9/13]: SettingsModal unified role assignments (LeadAgent + Verifier + Workers) and nullable temperature toggle/note');
+    console.log('PASS [9/14]: SettingsModal unified role assignments (LeadAgent + Verifier + Workers) and nullable temperature toggle/note');
 
     // --- Scenario 10 (UI Step 1): Single Telemetry toggle, solid dark Select popover, 5-worker graph fit-to-view, and <lg drawer Manage modal stacking ---
     // 10a. Single Telemetry toggle in top header only + unclipped Workplace Active on bottom status bar
@@ -1878,7 +1995,7 @@ async function main() {
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached' });
     await page.setViewportSize({ width: 1440, height: 900 });
-    console.log('PASS [10/13]: Single Telemetry toggle, opaque dark Select popover, 5-worker graph fit-to-view, and <lg drawer modal stacking');
+    console.log('PASS [10/14]: Single Telemetry toggle, opaque dark Select popover, 5-worker graph fit-to-view, and <lg drawer modal stacking');
 
     // --- Scenario 11 (UI Step 2): ModelSelector live Ping UI, upstream prefix, Medium tag, tooltip, throttled Ping visible, and sessionStorage persistence ---
     await page.locator('[data-testid="model-selector-trigger"]').first().click();
@@ -1966,7 +2083,7 @@ async function main() {
       (await page.locator('[data-testid="model-selector-trigger"]').first().textContent()).includes('gemini-4-hydrogen-medium'),
       'Clicking model row must update active selected model'
     );
-    console.log('PASS [11/13]: ModelSelector live Ping UI, upstream prefix, Medium tag, focus tooltip, throttled Ping visible, and sessionStorage persistence');
+    console.log('PASS [11/14]: ModelSelector live Ping UI, upstream prefix, Medium tag, focus tooltip, throttled Ping visible, and sessionStorage persistence');
 
     // --- Scenario 12 (UI Step 4): Settings switches & labels, Sidebar ordering & fold visibility, top-bar breadcrumb, deduplicated analyzing status, and loading vs offline router state ---
     // 12a. SettingsModal high-contrast switches + consistent Connectivity & Search label styles
@@ -2124,7 +2241,7 @@ async function main() {
     modelsResponseDelayMs = 0;
     assert.deepEqual(freshPageErrors, [], `Fresh mount page errors: ${freshPageErrors.join('; ')}`);
     assert.deepEqual(freshConsoleErrors, [], `Fresh mount console errors: ${freshConsoleErrors.join('; ')}`);
-    console.log('PASS [12/13]: Settings high-contrast switches & uniform labels, sorted 6-agent Sidebar fit, unclipped breadcrumb, deduplicated analyzing status, and clean loading->online router badge');
+    console.log('PASS [12/14]: Settings high-contrast switches & uniform labels, sorted 6-agent Sidebar fit, unclipped breadcrumb, deduplicated analyzing status, and clean loading->online router badge');
 
     // --- Scenario 13 (UI Round 2): External links, >12 model batch ping + Stop, unclipped status bar, elevated Select, budget_reached badge, unclipped CodebaseExplorer, Search Provider Select ---
     // 13a. External markdown links open in new tab & unsafe schemes render as non-clickable text
@@ -2274,11 +2391,112 @@ async function main() {
       'tavily',
       'Saving Search Provider via custom <Select> must send search_provider="tavily"'
     );
-    console.log('PASS [13/13]: External links target=_blank/scheme guard, >12 batch ping + Stop, unclipped status bar, elevated Select, budget_reached completion badge, unclipped CodebaseExplorer, and Search Provider Select');
+    console.log('PASS [13/14]: External links target=_blank/scheme guard, >12 batch ping + Stop, unclipped status bar, elevated Select, budget_reached completion badge, unclipped CodebaseExplorer, and Search Provider Select');
+
+    // --- Scenario 14 (UI Round 3 Step 1): Clean Cancelled-Turn UX on Stop (stalled local abort + BE Step 2 cancelled:true tokens) ---
+    await page.getByRole('button', { name: /New Orchestration/i }).click();
+
+    // 14a. Stalled slow model streaming raw monologue after completed subagent -> Stop tucks monologue into collapsed ThinkingBlock & preserves 640 tokens + elapsed time
+    const stalledPromise = new Promise((resolve) => {
+      stalledCancelStreamStarted = resolve;
+    });
+    await page.fill('textarea', 'Run stalled monologue stop check');
+    await page.click('[data-testid="send-button"]');
+    await stalledPromise;
+    await page.waitForSelector('[data-testid="stop-button"]');
+    await page.waitForSelector('text=INTERNAL_MONOLOGUE_WAIT_CHECKING_FILES');
+    await page.click('[data-testid="stop-button"]');
+    await page.waitForSelector('[data-testid="send-button"]');
+    assert.equal(await page.locator('[data-testid="stream-error-banner"]').count(), 0, 'Stop must not show error banner');
+
+    const stalledBubble = page.locator('[data-testid="assistant-message-bubble"]').last();
+    await stalledBubble.locator('[data-testid="stopped-by-user-badge"]').waitFor();
+    assert.equal(
+      (await stalledBubble.locator('[data-testid="stopped-by-user-badge"]').textContent()).trim(),
+      'Stopped by user',
+      'Cancelled bubble must display muted Stopped by user badge'
+    );
+    assert.equal(
+      await stalledBubble.locator('.markdown-body').count(),
+      0,
+      'Raw internal monologue must NOT remain as main answer body after Stop'
+    );
+    const stalledBubbleCollapsedText = await stalledBubble.textContent();
+    assert.ok(
+      !stalledBubbleCollapsedText.includes('INTERNAL_MONOLOGUE_WAIT_CHECKING_FILES'),
+      'Raw internal monologue must stay collapsed inside ThinkingBlock by default'
+    );
+
+    const stalledThinking = stalledBubble.locator('[data-testid="thinking-block"]');
+    await stalledThinking.waitFor();
+    assert.equal(
+      await stalledThinking.locator('button[aria-expanded]').first().getAttribute('aria-expanded'),
+      'false',
+      'Cancelled turn ThinkingBlock must default to collapsed'
+    );
+    await stalledThinking.locator('button[aria-expanded]').first().click();
+    const expandedStalledThinking = await stalledThinking.textContent();
+    assert.ok(
+      expandedStalledThinking.includes('INTERNAL_MONOLOGUE_WAIT_CHECKING_FILES'),
+      'Partial streamed monologue must be preserved inside expanded ThinkingBlock'
+    );
+    assert.ok(
+      expandedStalledThinking.includes('CodebaseExplorer'),
+      'Completed subagent trace must remain preserved inside ThinkingBlock after Stop'
+    );
+
+    const stalledFooterText = await stalledBubble.locator('[data-testid="message-metrics-footer"]').textContent();
+    assert.ok(stalledFooterText.includes('640 tokens'), `Expected accumulated 640 subagent tokens in footer, got: ${stalledFooterText}`);
+    assert.ok(/·\s*\d+(\.\d+)?s/.test(stalledFooterText), `Expected elapsed duration in footer, got: ${stalledFooterText}`);
+    assert.ok(
+      (await page.locator('[data-testid="status-bar-tokens"]').textContent()).includes('640 tokens'),
+      'Bottom ambient status bar must retain accumulated 640 subagent tokens after Stop'
+    );
+
+    // 14b. Responsive BE Step 2 cancel contract (`cancelled: true` + combined 1,195 tokens + 1.7s)
+    const serverCancelPromise = new Promise((resolve) => {
+      serverCancelStreamStarted = resolve;
+    });
+    await page.fill('textarea', 'Run server cancel tokens check');
+    await page.click('[data-testid="send-button"]');
+    await serverCancelPromise;
+    await page.waitForSelector('text=PARTIAL_STREAM_DRAFT_BEFORE_SERVER_CANCEL');
+    await page.click('[data-testid="stop-button"]');
+    await page.waitForSelector('[data-testid="send-button"]');
+
+    const serverCancelledBubble = page.locator('[data-testid="assistant-message-bubble"]').last();
+    await serverCancelledBubble.locator('[data-testid="stopped-by-user-badge"]').waitFor();
+    assert.equal(await serverCancelledBubble.locator('.markdown-body').count(), 0, 'Server-cancelled bubble must not expose partial monologue as main answer');
+    const serverBubbleCollapsedText = await serverCancelledBubble.textContent();
+    assert.ok(
+      !serverBubbleCollapsedText.includes('PARTIAL_STREAM_DRAFT_BEFORE_SERVER_CANCEL') &&
+      !serverBubbleCollapsedText.includes('Execution cancelled by user.'),
+      'Server-cancelled bubble must hide partial stream inside collapsed ThinkingBlock and not show raw placeholder text'
+    );
+    await serverCancelledBubble.locator('[data-testid="thinking-block"] button[aria-expanded]').first().click();
+    const expandedServerThinking = await serverCancelledBubble.locator('[data-testid="thinking-block"]').textContent();
+    assert.ok(
+      expandedServerThinking.includes('PARTIAL_STREAM_DRAFT_BEFORE_SERVER_CANCEL'),
+      'Partial streamed text before server cancel must be captured inside ThinkingBlock'
+    );
+    assert.ok(
+      expandedServerThinking.includes('Delegating doc lookup.'),
+      'Server trace lead thoughts must be preserved inside ThinkingBlock'
+    );
+    const serverFooterText = await serverCancelledBubble.locator('[data-testid="message-metrics-footer"]').textContent();
+    assert.ok(
+      serverFooterText.includes('1,195 tokens') && serverFooterText.includes('1.7s'),
+      `Expected combined 1,195 tokens and 1.7s in footer, got: ${serverFooterText}`
+    );
+    assert.ok(
+      (await page.locator('[data-testid="status-bar-tokens"]').textContent()).includes('1,195 tokens'),
+      'Bottom ambient status bar must retain combined 1,195 tokens from server cancel done event'
+    );
+    console.log('PASS [14/14]: Stop UX shows muted Stopped by user badge, tucks partial monologue into collapsed ThinkingBlock, and preserves accumulated tokens + elapsed duration across both local abort and server cancelled:true flows');
 
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
-    console.log('ALL 13 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!');
+    console.log('ALL 14 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!');
   } finally {
     if (browser) await browser.close();
     if (typeof backend.closeAllConnections === 'function') {

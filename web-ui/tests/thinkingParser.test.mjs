@@ -8,6 +8,8 @@ import {
   stripArtifactPrefix,
   parseLegacyThinkingBlocks,
   liveTraceToCanonicalTrace,
+  accumulateSubagentTokens,
+  buildCancelledAssistantMessage,
 } from '../src/utils/thinkingParser.js';
 
 test('extractThinking strips top-level <think> and <thinking> blocks', () => {
@@ -140,4 +142,92 @@ test('shortenModelName, stripArtifactPrefix, and liveTraceToCanonicalTrace helpe
   assert.equal(canonical.subagents.length, 1);
   assert.equal(canonical.subagents[0].tools_used, 1);
   assert.equal(canonical.lead_thoughts[0].content, 'Checking repo');
+});
+
+test('accumulateSubagentTokens sums liveTrace map and canonical trace array accurately', () => {
+  assert.deepEqual(accumulateSubagentTokens(null), { input: 0, output: 0, total: 0 });
+  assert.deepEqual(
+    accumulateSubagentTokens({
+      subagents: {
+        s1: { tokens: { input: 400, output: 120, total: 520 } },
+        s2: { tokens: { input: 300, output: 80 } },
+      },
+    }),
+    { input: 700, output: 200, total: 900 }
+  );
+  assert.deepEqual(
+    accumulateSubagentTokens({
+      subagents: [{ tokens: { input: 100, output: 50, total: 150 } }],
+    }),
+    { input: 100, output: 50, total: 150 }
+  );
+});
+
+test('buildCancelledAssistantMessage tucks partial monologue into trace and preserves tokens', () => {
+  // 1. Stalled abort with raw monologue + completed subagent + running subagent
+  const aborted = buildCancelledAssistantMessage({
+    partialReply: '<think>Internal thought</think>\nWait let me inspect more files before answering...',
+    liveTrace: {
+      plan: [],
+      leadThoughts: [],
+      subagentOrder: ['s1', 's2'],
+      subagents: {
+        s1: {
+          subagent_id: 's1',
+          role: 'CodebaseExplorer',
+          status: 'completed',
+          toolsUsed: 1,
+          tools: [{ id: 't1', name: 'read_file', status: 'completed', preview: 'ok' }],
+          tokens: { input: 500, output: 140, total: 640 },
+        },
+        s2: {
+          subagent_id: 's2',
+          role: 'Researcher',
+          status: 'running',
+          toolsUsed: 1,
+          tools: [{ id: 't2', name: 'web_search', status: 'running', preview: '' }],
+          tokens: { input: 0, output: 0, total: 0 },
+        },
+      },
+      verifier: null,
+    },
+    duration: 1.4,
+  });
+
+  assert.equal(aborted.cancelled, true);
+  assert.equal(aborted.content, '');
+  assert.equal(aborted.duration, 1.4);
+  assert.deepEqual(aborted.tokens, { input: 500, output: 140, total: 640 });
+  assert.equal(aborted.trace.subagents[1].status, 'cancelled');
+  assert.equal(aborted.trace.subagents[1].tools[0].status, 'cancelled');
+  assert.equal(aborted.trace.lead_thoughts.length, 2);
+  assert.equal(aborted.trace.lead_thoughts[0].content, 'Internal thought');
+  assert.equal(aborted.trace.lead_thoughts[1].content, 'Wait let me inspect more files before answering...');
+
+  // 2. Server-cancelled done event with generic placeholder does NOT pollute lead_thoughts
+  const serverDone = buildCancelledAssistantMessage({
+    partialReply: 'Execution cancelled by user.',
+    serverTrace: {
+      plan: [],
+      lead_thoughts: [{ id: 'lt_1', content: 'Delegating check.' }],
+      subagents: [{ subagent_id: 's1', role: 'CodebaseExplorer', status: 'completed', tokens: { input: 900, output: 130, total: 1030 } }],
+      verifier: null,
+    },
+    serverThinking: '⚡ **Thinking · LeadAgent**: Delegating check.',
+    serverTokens: { input: 1020, output: 175, total: 1195 },
+    duration: 1.9,
+  });
+  assert.equal(serverDone.cancelled, true);
+  assert.equal(serverDone.content, '');
+  assert.equal(serverDone.thinking, null);
+  assert.equal(serverDone.trace.lead_thoughts.length, 1);
+  assert.deepEqual(serverDone.tokens, { input: 1020, output: 175, total: 1195 });
+
+  // 3. Immediate empty stop produces no empty ThinkingBlock trace
+  const emptyStop = buildCancelledAssistantMessage({ partialReply: '', duration: 0.3 });
+  assert.equal(emptyStop.cancelled, true);
+  assert.equal(emptyStop.content, '');
+  assert.equal(emptyStop.trace, null);
+  assert.equal(emptyStop.thinking, null);
+  assert.deepEqual(emptyStop.tokens, { input: 0, output: 0, total: 0 });
 });

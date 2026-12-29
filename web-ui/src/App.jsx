@@ -28,6 +28,8 @@ import {
   extractThinking,
   createEmptyLiveTrace,
   liveTraceToCanonicalTrace,
+  accumulateSubagentTokens,
+  buildCancelledAssistantMessage,
   stripArtifactPrefix,
 } from './utils/thinkingParser';
 import './index.css';
@@ -203,6 +205,7 @@ function App() {
   const inputRef = useRef(null);
   const timerRef = useRef(null);
   const cleanupTimerRef = useRef(null);
+  const stopAbortTimerRef = useRef(null);
   const abortControllerRef = useRef(null);
   const activeRunIdRef = useRef(0);
   const activeThreadRef = useRef(currentThread);
@@ -362,6 +365,10 @@ function App() {
 
   const cancelActiveStream = useCallback(() => {
     activeRunIdRef.current += 1;
+    if (stopAbortTimerRef.current) {
+      clearTimeout(stopAbortTimerRef.current);
+      stopAbortTimerRef.current = null;
+    }
     if (cleanupTimerRef.current) {
       clearTimeout(cleanupTimerRef.current);
       cleanupTimerRef.current = null;
@@ -473,6 +480,18 @@ function App() {
 
     return () => {
       controller.abort();
+      if (stopAbortTimerRef.current) {
+        clearTimeout(stopAbortTimerRef.current);
+        stopAbortTimerRef.current = null;
+      }
+      if (timerRef.current) {
+        clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
+      if (cleanupTimerRef.current) {
+        clearTimeout(cleanupTimerRef.current);
+        cleanupTimerRef.current = null;
+      }
     };
   }, [fetchCurrentWorkspace, fetchSettings, fetchModels, fetchAgents, fetchSessions, loadSession]);
 
@@ -538,9 +557,19 @@ function App() {
 
   const handleStopExecution = async () => {
     const tid = activeThreadRef.current;
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
+    setLiveStatus('Stopping...');
+
+    if (abortControllerRef.current && !stopAbortTimerRef.current) {
+      // Give the backend a short grace window to flush `cancelled` + `done` (with exact combined tokens)
+      // before forcing a local abort on a stalled/unresponsive upstream stream.
+      stopAbortTimerRef.current = setTimeout(() => {
+        stopAbortTimerRef.current = null;
+        if (abortControllerRef.current) {
+          abortControllerRef.current.abort();
+        }
+      }, 350);
     }
+
     if (tid) {
       try {
         await fetch(`${API_BASE}/chat/stop`, {
@@ -550,8 +579,45 @@ function App() {
         });
       } catch (err) {
         console.warn('Failed to send stop signal:', err);
+        if (stopAbortTimerRef.current) {
+          clearTimeout(stopAbortTimerRef.current);
+          stopAbortTimerRef.current = null;
+        }
+        if (abortControllerRef.current) {
+          abortControllerRef.current.abort();
+        }
       }
+    } else if (abortControllerRef.current) {
+      if (stopAbortTimerRef.current) {
+        clearTimeout(stopAbortTimerRef.current);
+        stopAbortTimerRef.current = null;
+      }
+      abortControllerRef.current.abort();
     }
+  };
+
+  const finalizeAbortedRun = (startTime) => {
+    const dur = parseFloat(((Date.now() - startTime) / 1000).toFixed(1));
+    const liveSnapshot = activeRunTraceRef.current;
+    if (liveSnapshot?.subagents) {
+      for (const sub of Object.values(liveSnapshot.subagents)) {
+        if (sub.status === 'running') sub.status = 'cancelled';
+        for (const t of sub.tools || []) {
+          if (t.status === 'running') t.status = 'cancelled';
+        }
+      }
+      setLiveTrace(cloneLiveTrace(liveSnapshot));
+    }
+    const cancelledMsg = buildCancelledAssistantMessage({
+      partialReply: activeRunReplyRef.current,
+      liveTrace: liveSnapshot,
+      duration: dur,
+    });
+    setLastDuration(dur);
+    if (cancelledMsg.tokens && (cancelledMsg.tokens.total > 0 || cancelledMsg.tokens.input > 0)) {
+      setLastTokens(cancelledMsg.tokens);
+    }
+    setMessages((prev) => [...prev, cancelledMsg]);
   };
 
   const handleStreamResponse = async (response, startTime) => {
@@ -747,7 +813,13 @@ function App() {
         sub.status = event.status || 'completed';
         if (typeof event.tools_used === 'number') sub.toolsUsed = event.tools_used;
         if (typeof event.budget === 'number') sub.budget = event.budget;
-        if (event.tokens) sub.tokens = event.tokens;
+        if (event.tokens) {
+          sub.tokens = event.tokens;
+          const accSubTokens = accumulateSubagentTokens(streamTrace);
+          if (accSubTokens.total > 0) {
+            setLastTokens(accSubTokens);
+          }
+        }
         if (Array.isArray(event.artifacts)) {
           sub.artifacts = event.artifacts;
           if (event.artifacts.length > 0) {
@@ -860,7 +932,12 @@ function App() {
       if (evType === 'done') {
         receivedDone = true;
         setActiveAgentProgress(100);
-        if (event.reply !== undefined && event.reply !== null) replyContent = event.reply;
+        if (event.cancelled) wasCancelled = true;
+        if (event.reply !== undefined && event.reply !== null) {
+          if (!wasCancelled || !replyContent.trim()) {
+            replyContent = event.reply;
+          }
+        }
         if (event.trace !== undefined) finalTrace = event.trace;
         if (event.thinking !== undefined) finalThinking = event.thinking;
         if (event.duration !== undefined && event.duration !== null) {
@@ -869,7 +946,9 @@ function App() {
         }
         if (event.tokens) {
           calcTokens = event.tokens;
-          setLastTokens(event.tokens);
+          if (event.tokens.total || event.tokens.input) {
+            setLastTokens(event.tokens);
+          }
         }
         if (Array.isArray(event.plan)) setSessionPlan(event.plan);
         if (Array.isArray(event.artifacts)) {
@@ -931,6 +1010,31 @@ function App() {
 
     const dur = calcDuration ?? parseFloat(((Date.now() - startTime) / 1000).toFixed(1));
     setLastDuration(dur);
+
+    if (wasCancelled) {
+      for (const sub of Object.values(streamTrace.subagents)) {
+        if (sub.status === 'running') sub.status = 'cancelled';
+        for (const t of sub.tools || []) {
+          if (t.status === 'running') t.status = 'cancelled';
+        }
+      }
+      syncLiveTrace();
+
+      const cancelledMsg = buildCancelledAssistantMessage({
+        partialReply: replyContent,
+        liveTrace: streamTrace,
+        serverTrace: receivedDone ? finalTrace : null,
+        serverThinking: finalThinking,
+        serverTokens: calcTokens,
+        duration: dur,
+      });
+      if (cancelledMsg.tokens && (cancelledMsg.tokens.total > 0 || cancelledMsg.tokens.input > 0)) {
+        setLastTokens(cancelledMsg.tokens);
+      }
+      setMessages((prev) => [...prev, cancelledMsg]);
+      return { interrupted: false, cancelled: true };
+    }
+
     if (calcTokens && (calcTokens.total || calcTokens.input)) {
       setLastTokens(calcTokens);
     }
@@ -941,14 +1045,14 @@ function App() {
       ...prev,
       {
         role: 'assistant',
-        content: replyContent || (wasCancelled ? 'Execution stopped by user.' : 'Task completed.'),
+        content: replyContent || 'Task completed.',
         trace: resolvedTrace || null,
         thinking: finalThinking || null,
         duration: dur,
         tokens: calcTokens,
       },
     ]);
-    return { interrupted: false, cancelled: wasCancelled };
+    return { interrupted: false, cancelled: false };
   };
 
   const handleResumeAction = async (approved, options = {}) => {
@@ -1017,17 +1121,7 @@ function App() {
     } catch (err) {
       if (activeRunIdRef.current !== runId) return;
       if (err?.name === 'AbortError') {
-        const dur = parseFloat(((Date.now() - startTime) / 1000).toFixed(1));
-        const partialTrace = liveTraceToCanonicalTrace(activeRunTraceRef.current);
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: 'assistant',
-            content: activeRunReplyRef.current || 'Execution stopped by user.',
-            trace: partialTrace,
-            duration: dur,
-          },
-        ]);
+        finalizeAbortedRun(startTime);
       } else {
         console.error('Resume stream error:', err);
         setMessages((prev) => [
@@ -1040,6 +1134,10 @@ function App() {
       }
     } finally {
       if (activeRunIdRef.current === runId) {
+        if (stopAbortTimerRef.current) {
+          clearTimeout(stopAbortTimerRef.current);
+          stopAbortTimerRef.current = null;
+        }
         abortControllerRef.current = null;
         if (!wasInterrupted) {
           if (timerRef.current) {
@@ -1135,17 +1233,7 @@ function App() {
     } catch (err) {
       if (activeRunIdRef.current !== runId) return;
       if (err?.name === 'AbortError') {
-        const dur = parseFloat(((Date.now() - startTime) / 1000).toFixed(1));
-        const partialTrace = liveTraceToCanonicalTrace(activeRunTraceRef.current);
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: 'assistant',
-            content: activeRunReplyRef.current || 'Execution stopped by user.',
-            trace: partialTrace,
-            duration: dur,
-          },
-        ]);
+        finalizeAbortedRun(startTime);
         fetchSessions();
       } else {
         console.error('Streaming request failed:', err);
@@ -1165,6 +1253,10 @@ function App() {
       }
     } finally {
       if (activeRunIdRef.current === runId) {
+        if (stopAbortTimerRef.current) {
+          clearTimeout(stopAbortTimerRef.current);
+          stopAbortTimerRef.current = null;
+        }
         abortControllerRef.current = null;
         if (timerRef.current) {
           clearInterval(timerRef.current);
@@ -1718,6 +1810,7 @@ function App() {
                           {msg.role === 'user' ? 'You' : 'Bludai'}
                         </div>
                         <div
+                          data-testid={msg.role === 'user' ? 'user-message-bubble' : 'assistant-message-bubble'}
                           className={`max-w-[85%] rounded-2xl px-6 py-4 text-sm leading-relaxed ${
                             msg.role === 'user'
                               ? 'bg-[#1a1c26] border border-white/[0.08] text-zinc-100 shadow-sm'
@@ -1732,33 +1825,47 @@ function App() {
                               onSelectArtifact={handleOpenArtifactFromTrace}
                             />
                           )}
-                          {cleanContent && (
-                            <div className="markdown-body">
-                              <ReactMarkdown components={MARKDOWN_COMPONENTS}>
-                                {cleanContent}
-                              </ReactMarkdown>
+                          {isAi && msg.cancelled ? (
+                            <div
+                              role="status"
+                              data-testid="stopped-by-user-badge"
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#1e202b] border border-zinc-500 text-xs font-medium text-zinc-300"
+                            >
+                              <Square size={10} className="fill-current text-zinc-400 shrink-0" aria-hidden="true" />
+                              <span>Stopped by user</span>
                             </div>
+                          ) : (
+                            cleanContent && (
+                              <div className="markdown-body">
+                                <ReactMarkdown components={MARKDOWN_COMPONENTS}>
+                                  {cleanContent}
+                                </ReactMarkdown>
+                              </div>
+                            )
                           )}
-                          {isAi && (msg.tokens || msg.duration !== null && msg.duration !== undefined) && (
+                          {isAi && (msg.tokens || (msg.duration !== null && msg.duration !== undefined)) && (
                             <div className="mt-3 pt-2.5 border-t border-white/[0.08]">
                               <div
+                                data-testid="message-metrics-footer"
                                 className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#161822] text-[11px] text-zinc-400 font-mono border border-white/[0.08]"
                                 title={
                                   msg.tokens
-                                    ? `Prompt tokens: ${msg.tokens.input?.toLocaleString()} | Completion: ${msg.tokens.output?.toLocaleString()}`
+                                    ? `Prompt tokens: ${(msg.tokens.input || 0).toLocaleString()} | Completion: ${(msg.tokens.output || 0).toLocaleString()}`
                                     : ''
                                 }
                               >
-                                <Cpu size={12} className="text-zinc-500" aria-hidden="true" />
+                                <Cpu size={12} className="text-zinc-400" aria-hidden="true" />
                                 <span>
                                   {msg.tokens?.total
                                     ? `${msg.tokens.total.toLocaleString()} tokens`
                                     : msg.tokens?.input
                                       ? `${(msg.tokens.input + (msg.tokens.output || 0)).toLocaleString()} tokens`
-                                      : 'Tokens tracked'}
+                                      : msg.cancelled
+                                        ? '0 tokens'
+                                        : 'Tokens tracked'}
                                 </span>
                                 {msg.duration !== null && msg.duration !== undefined && (
-                                  <span className="text-zinc-500">· {msg.duration}s</span>
+                                  <span className="text-zinc-400">· {msg.duration}s</span>
                                 )}
                               </div>
                             </div>
@@ -1955,9 +2062,15 @@ function App() {
               </span>
             </span>
             <span className="text-zinc-600 shrink-0">|</span>
-            <span className="shrink-0">{elapsedSeconds > 0 ? `${elapsedSeconds.toFixed(1)}s` : lastDuration ? `${lastDuration}s` : '0.0s'}</span>
+            <span data-testid="status-bar-duration" className="shrink-0">
+              {elapsedSeconds > 0
+                ? `${elapsedSeconds.toFixed(1)}s`
+                : lastDuration !== null && lastDuration !== undefined
+                  ? `${lastDuration}s`
+                  : '0.0s'}
+            </span>
             <span className="text-zinc-600 shrink-0">|</span>
-            <span className="shrink-0">
+            <span data-testid="status-bar-tokens" className="shrink-0">
               {lastTokens?.total
                 ? lastTokens.total.toLocaleString()
                 : lastTokens?.input

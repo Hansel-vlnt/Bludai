@@ -99,9 +99,9 @@ Follow-up 3-step build plan based on the `2026-12-28` Round 2 live verification 
   - **`[BE]` `.gitignore` & working tree audit (`exit 0`):** Only `.gitattributes`, `agents/lead_orchestrator/prompt.md`, `agents/code_reviewer/prompt.md`, `docs/ui-polish/plan_ui_polish.md`, and `docs/ui-polish/fix_round3.md` present (`0` changes in `web-ui/`); `git check-ignore -v` confirmed `backend/.env`, `backend/.bludai_settings.json`, `backend/.bludai_roles.json`, `backend/.bludai_agents.json`, and `graphify-out/graph.json` remain ignored.
 
 ### Step 2 — Clean Cancelled-Turn UX & Accumulated Tokens on Stop
-- **Date:** 2026-12-29 (`[BE]`)
-- **Status:** `[BE]` Complete, Verified & Pushed | `[UI]` Pending
-- **Commit:** `[BE]` `clean cancel` | `[UI]` *(pending)*
+- **Date:** 2026-12-29 (`[BE]`, `[UI]`)
+- **Status:** `[BE]` Complete, Verified & Pushed | `[UI]` Complete, Verified & Pushed
+- **Commit:** `[BE]` `clean cancel` | `[UI]` `msg ui up`
 - **Changes Applied:**
   - **`[BE]` `backend/bludai/api/server.py` [MODIFIED]:**
     - Added `_TurnTraceBuilder.accumulated_subagent_tokens()` and shared `_collect_subagent_tokens()` helper so accumulated `subagent_tokens` from completed subagent turns are preserved across both committed LangGraph state and custom `subagent_done` events (even when cancellation aborts before checkpointer commit).
@@ -109,11 +109,29 @@ Follow-up 3-step build plan based on the `2026-12-28` Round 2 live verification 
     - Synced `POST /api/chat` with the same `was_cancelled` + `_collect_subagent_tokens()` contract and added `"cancelled": bool` alongside `"status"`/`"thread_id"` in `POST /api/chat/stop`.
   - **`[BE]` `backend/tests/test_phase3_server.py` [MODIFIED]:**
     - Added `test_17_cancelled_stream_sets_cancelled_flag_and_preserves_subagent_tokens` testing (a) mid-turn `POST /api/chat/stop` after a completed specialist turn (`done.cancelled == True`, exact combined Lead + subagent tokens `1020/175/1195`, persisted in `turn_traces`) and (b) mid-superstep stream abort before checkpointer commits `subagent_tokens` (`done.cancelled == True`, no raw SSE `error`, custom-event `subagent_done` tokens `>= 950` preserved).
+  - **`[UI]` `web-ui/src/utils/thinkingParser.js` [MODIFIED]:**
+    - Added `accumulateSubagentTokens(trace)` to sum token counts across both live `subagents` maps and canonical `subagents` arrays.
+    - Added `buildCancelledAssistantMessage({ partialReply, liveTrace, serverTrace, serverThinking, serverTokens, duration })` to build finalized cancelled turns with `cancelled: true`, empty main `content`, any non-placeholder partial streamed monologue/reasoning deduplicated into `trace.lead_thoughts` (collapsed inside `ThinkingBlock`), in-flight `'running'` subagents/tools normalized to `'cancelled'`, and preserved accumulated server/subagent token counts and elapsed duration.
+  - **`[UI]` `web-ui/src/App.jsx` [MODIFIED]:**
+    - Updated `handleStopExecution` (`L545`) to send `POST /api/chat/stop` with a `350ms` fallback abort grace window (`stopAbortTimerRef`, cleaned up on stream finish, `cancelActiveStream`, and unmount) so responsive BE Step 2 cancellations flush exact combined `done.tokens` + `done.cancelled: true` while stalled streams still abort promptly.
+    - Aligned `handleStreamResponse` with `done.cancelled === true` (without letting generic `"Execution cancelled by user."` overwrite captured partial streamed text before tucking it into `ThinkingBlock`), tracked accumulated subagent tokens live on `subagent_done`, and unified local `AbortError` handling across both `sendMessage` and `handleResumeAction` via shared `finalizeAbortedRun(startTime)` preserving `lastDuration` and `lastTokens`.
+    - Updated assistant bubble rendering so `msg.cancelled` renders a muted WCAG-AA-verified `"Stopped by user"` status badge (`role="status"`, `data-testid="stopped-by-user-badge"`, paired `<Square>` icon + label, shaped by Modern Web Guidance live-region accessibility and content-first disclosure guidance) instead of exposing raw monologue in `.markdown-body`; improved metrics footer contrast (`text-zinc-400` on `#161822` = `6.90:1`, `"0 tokens"` when cancelled with zero accumulated tokens) and added `data-testid="status-bar-duration"` / `data-testid="status-bar-tokens"`.
+  - **`[UI]` `web-ui/src/components/ThinkingBlock.jsx` [MODIFIED]:**
+    - Rendered a neutral `<Circle>` icon for tools with `status === 'cancelled'` inside expanded `ThinkingBlock` cards so interrupted tool calls do not falsely show emerald checkmarks.
+  - **`[UI]` `web-ui/tests/thinkingParser.test.mjs` & `web-ui/tests/e2e_phase4.mjs` [MODIFIED]:**
+    - Added 2 unit tests (`accumulateSubagentTokens`, `buildCancelledAssistantMessage`) covering stalled local abort, server `cancelled: true` placeholder filtering, and empty stop.
+    - Extended Scenario 5 and added Scenario 14 (`14a` stalled local abort with raw internal monologue + `640` accumulated subagent tokens; `14b` responsive BE Step 2 `cancelled: true` + `1,195` combined tokens & `1.7s`) in `e2e_phase4.mjs`.
 - **Verification:**
   - **`[BE]` Backend unittest suite (`exit 0`):** `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v` -> **PASS** (`Ran 78 tests in 9.783s — OK`, `0` failures, `0` errors).
   - **`[BE]` Knowledge graph sync (`exit 0`):** `cd d:\Bludai; graphify update .` -> **PASS**.
   - **`[BE]` `.gitignore` & working tree audit (`exit 0`):** Only `backend/bludai/api/server.py`, `backend/tests/test_phase3_server.py`, and `docs/ui-polish/fix_round3.md` modified (`0` changes in `web-ui/`); `git check-ignore -v` confirmed `backend/.env`, `backend/.bludai_settings.json`, `backend/.bludai_roles.json`, `backend/.bludai_agents.json`, and `graphify-out/graph.json` remain ignored.
-  - **`[UI]`** *(Pending UI Agent.)*
+  - **`[UI]` Lint (`exit 0`):** `cd d:\Bludai\web-ui; npm run lint` -> **PASS** (`oxlint`: `0 warnings`, `0 errors` on 31 files in `134ms`).
+  - **`[UI]` Build (`exit 0`):** `cd d:\Bludai\web-ui; npm run build` -> **PASS** (`vite v8.4.1`, `3720` modules transformed, built in `738ms`).
+  - **`[UI]` Unit tests (`exit 0`):** `cd d:\Bludai\web-ui; node --test tests/thinkingParser.test.mjs` -> **PASS** (`11/11` passed, `0` failed, `61.57ms`).
+  - **`[UI]` Playwright E2E (`exit 0`):** `cd d:\Bludai\web-ui; node tests/e2e_phase4.mjs` -> **PASS** (`14/14` scenarios passed with `0` page errors and `0` console errors).
+  - **`[UI]` WCAG AA Contrast (`contrast-check.py`):** `#d4d4d8` on `#1e202b` = `10.96:1` (PASS), `#a1a1aa` on `#1e202b` = `6.32:1` (PASS), `#71717a` border on `#14161d` = `3.74:1` (non-text >= 3:1 PASS), `#a1a1aa` footer on `#161822` = `6.90:1` (PASS).
+  - **`[UI]` Knowledge graph sync (`exit 0`):** `cd d:\Bludai; graphify update .` -> **PASS**.
+  - **`[UI]` `.gitignore` & working tree audit (`exit 0`):** Only `web-ui/src/App.jsx`, `web-ui/src/components/ThinkingBlock.jsx`, `web-ui/src/utils/thinkingParser.js`, `web-ui/tests/e2e_phase4.mjs`, `web-ui/tests/thinkingParser.test.mjs`, and `docs/ui-polish/fix_round3.md` modified (`0` changes in `backend/`, `agents/`, or `.gitattributes`); `git check-ignore -v` confirmed `backend/.env`, `backend/.bludai_settings.json`, `backend/.bludai_roles.json`, `backend/.bludai_agents.json`, `graphify-out/graph.json`, and `web-ui/dist/index.html` remain ignored.
 
 ### Step 3 — `AgentWorkplaceGraph` Preload & Optional `"Test Tool Calling"` Probe
 - **Date:** 2026-12-29 (`[BE]`)

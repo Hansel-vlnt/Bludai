@@ -316,6 +316,7 @@ const ThinkingBlock = ({ trace = null, thinking = null, duration = null, onSelec
                             {tools.map((tool, tIdx) => {
                               const display = getToolDisplay(tool.name);
                               const isError = tool.status === 'error';
+                              const isCancelled = tool.status === 'cancelled';
                               const hasPreview = Boolean(tool.preview && String(tool.preview).trim());
 
                               if (!hasPreview) {
@@ -326,6 +327,8 @@ const ThinkingBlock = ({ trace = null, thinking = null, duration = null, onSelec
                                   >
                                     {isError ? (
                                       <XCircle size={12} className="text-rose-400 shrink-0" aria-hidden="true" />
+                                    ) : isCancelled ? (
+                                      <Circle size={11} className="text-zinc-400 shrink-0" aria-hidden="true" />
                                     ) : (
                                       <CheckCircle2 size={12} className="text-emerald-400 shrink-0" aria-hidden="true" />
                                     )}
@@ -345,6 +348,8 @@ const ThinkingBlock = ({ trace = null, thinking = null, duration = null, onSelec
                                     <ChevronRight size={11} className="text-zinc-500 shrink-0" aria-hidden="true" />
                                     {isError ? (
                                       <XCircle size={12} className="text-rose-400 shrink-0" aria-hidden="true" />
+                                    ) : isCancelled ? (
+                                      <Circle size={11} className="text-zinc-400 shrink-0" aria-hidden="true" />
                                     ) : (
                                       <CheckCircle2 size={12} className="text-emerald-400 shrink-0" aria-hidden="true" />
                                     )}
