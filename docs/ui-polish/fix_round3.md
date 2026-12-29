@@ -116,8 +116,24 @@ Follow-up 3-step build plan based on the `2026-12-28` Round 2 live verification 
   - **`[UI]`** *(Pending UI Agent.)*
 
 ### Step 3 — `AgentWorkplaceGraph` Preload & Optional `"Test Tool Calling"` Probe
-- **Date:** *(pending)*
-- **Status:** Pending
-- **Commit:** *(awaiting user commit message)*
-- **Changes Applied:** *(pending)*
-- **Verification:** *(pending)*
+- **Date:** 2026-12-29 (`[BE]`)
+- **Status:** `[BE]` Complete, Verified & Pushed | `[UI]` Pending
+- **Commit:** `[BE]` `tools call` | `[UI]` *(pending)*
+- **Changes Applied:**
+  - **`[BE]` `backend/bludai/core/settings_manager.py` [MODIFIED]:**
+    - Extracted shared `_post_chat_completion()` helper (normalized `127.0.0.1` loopback URL, auth headers, `HTTPError`/`TimeoutError`/`URLError`/wrapped HTTP-200 error handling, and `sanitize_error_message()`) reused by both `test_model_inference()` and `test_model_tool_calling()`.
+    - Added `_TOOL_PROBE_TOOLS` (`echo_a`, `echo_b`), `_extract_tool_call_names()` (supporting both standard JSON `message.tool_calls`/`function_call` and SSE chunk `delta.tool_calls`), and `SettingsManager.test_model_tool_calling(model, base_url=None, api_key=None, timeout=20.0, max_tokens=256)` returning `supports_tools`, `supports_parallel`, `latency_ms`, `http_status`, and sanitized `message`.
+  - **`[BE]` `backend/bludai/api/server.py` (L1304-L1350) [MODIFIED]:**
+    - Added `POST /api/models/test-tools` reusing strict `ModelTestRequest` (`extra="forbid"`, non-empty trimmed model, rejects `base_url`/`api_key` with HTTP `422`), configured router URL only, and double-layer `sanitize_error_message()`, returning the exact contract shared with UI Agent:
+      `{ "model": "<model_id>", "status": "ok" | "error", "supports_tools": <bool>, "supports_parallel": <bool>, "latency_ms": <int>, "http_status": <int|null>, "message": "<short safe message>" }`.
+  - **`[BE]` `backend/tests/test_phase3_server.py` [MODIFIED]:**
+    - Added `test_18_models_test_tools_endpoint_parallel_single_plain_and_security` covering parallel JSON tool calls (`echo_a` + `echo_b`), SSE chunked parallel tool calls, single tool call (`supports_tools=True, supports_parallel=False`), plain-text-only model (`supports_tools=False, supports_parallel=False`), `422` validation & SSRF `base_url`/`api_key` rejection with zero outbound calls, and HTTP `401` secret/header redaction.
+- **Verification:**
+  - **`[BE]` Backend unittest suite (`exit 0`):** `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v` -> **PASS** (`Ran 79 tests in 8.308s — OK`, `0` failures, `0` errors).
+  - **`[BE]` Live `9Router` (`:20128`) smoke check (`exit 0`):** Neither `:20128` nor `:8000` was running beforehand; booted ephemeral `9router --no-browser --skip-update --port 20128`, probed `POST /api/models/test-tools` via `TestClient(app)`, and terminated `9router` cleanly afterward:
+    - `ag/gemini-4-hydrogen-low`: `HTTP 200` -> `{"status": "ok", "supports_tools": true, "supports_parallel": true, "latency_ms": 1911, "http_status": 200, "message": "Parallel tools OK (1911ms): echo_a, echo_b"}`
+    - `ag/gemini-3.8-flash`: `HTTP 200` -> `{"status": "error", "supports_tools": false, "supports_parallel": false, "latency_ms": 712, "http_status": 503, "message": "HTTP 503: [antigravity/gemini-3.8-flash] [404]: ... NOT_FOUND ..."}`
+    - **Note:** Restart/start `uvicorn bludai.api.server:app --host 127.0.0.1 --port 8000` when testing live in browser so `POST /api/models/test-tools` is served on `:8000`.
+  - **`[BE]` Knowledge graph sync (`exit 0`):** `cd d:\Bludai; graphify update .` -> **PASS**.
+  - **`[BE]` `.gitignore` & working tree audit (`exit 0`):** Only `backend/bludai/core/settings_manager.py`, `backend/bludai/api/server.py`, `backend/tests/test_phase3_server.py`, and `docs/ui-polish/fix_round3.md` modified (`0` changes in `web-ui/`); `git check-ignore -v` confirmed `backend/.env`, `backend/.bludai_settings.json`, `backend/.bludai_roles.json`, `backend/.bludai_agents.json`, and `graphify-out/graph.json` remain ignored.
+  - **`[UI]`** *(Pending UI Agent.)*

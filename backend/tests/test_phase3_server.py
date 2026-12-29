@@ -1778,6 +1778,182 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
             self.assertGreaterEqual(done_abort["tokens"]["output"], 250)
             self.assertGreaterEqual(done_abort["tokens"]["total"], 950)
 
+    def test_18_models_test_tools_endpoint_parallel_single_plain_and_security(self):
+        """Round 3 BE Step 3: POST /api/models/test-tools (parallel, single, plain-text, 422, SSRF, secret redaction)."""
+        import io
+        import urllib.error
+        from bludai.api import server as srv
+        from bludai.core import settings_manager as sm_mod
+
+        fake_env = self.tmp / ".env.tools_probe"
+        fake_json = self.tmp / ".bludai_settings.tools_probe.json"
+        fake_env.write_text(
+            'NINE_ROUTER_API_KEY="sk-tools-secret-999999"\n'
+            'OPENAI_API_KEY="sk-tools-secret-999999"\n'
+            'BRAVE_API_KEY="BSA-brave-secret-111111"\n',
+            encoding="utf-8",
+        )
+        fake_json.write_text(
+            json.dumps({"nine_router_base_url": "http://localhost:20128/v1"}),
+            encoding="utf-8",
+        )
+
+        class _FakeResp:
+            def __init__(self, body_bytes: bytes, status: int = 200):
+                self._body = body_bytes
+                self.status = status
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        expected_keys = {
+            "model",
+            "status",
+            "supports_tools",
+            "supports_parallel",
+            "latency_ms",
+            "http_status",
+            "message",
+        }
+
+        with (
+            mock.patch.object(sm_mod, "ENV_FILE", str(fake_env)),
+            mock.patch.object(sm_mod, "SETTINGS_FILE", str(fake_json)),
+            mock.patch.dict("os.environ", {}, clear=False),
+        ):
+            iso_sm = sm_mod.SettingsManager()
+            with mock.patch.object(srv, "settings_manager", iso_sm):
+                # 1. 422 validation & SSRF rejection (zero outbound calls)
+                with mock.patch("urllib.request.urlopen") as mock_open:
+                    for bad in (
+                        {},
+                        {"model": ""},
+                        {"model": "   "},
+                        {"model": "bad\nmodel"},
+                        {"model": "ag/gemini-4-hydrogen", "base_url": "http://169.254.169.254/latest/meta-data"},
+                        {"model": "ag/gemini-4-hydrogen", "api_key": "sk-injected"},
+                    ):
+                        r_bad = self.client.post("/api/models/test-tools", json=bad)
+                        self.assertEqual(r_bad.status_code, 422, f"Expected 422 for {bad}, got {r_bad.status_code}")
+                    mock_open.assert_not_called()
+
+                # 2. Parallel tool calls (echo_a + echo_b)
+                seen_req = {}
+                parallel_body = json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "tool_calls": [
+                                        {"id": "c1", "type": "function", "function": {"name": "echo_a", "arguments": '{"text":"alpha"}'}},
+                                        {"id": "c2", "type": "function", "function": {"name": "echo_b", "arguments": '{"text":"beta"}'}},
+                                    ],
+                                }
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+                def _open_parallel(req, timeout=None):
+                    seen_req["url"] = req.full_url
+                    seen_req["body"] = json.loads(req.data.decode("utf-8"))
+                    seen_req["timeout"] = timeout
+                    return _FakeResp(parallel_body)
+
+                with mock.patch("urllib.request.urlopen", side_effect=_open_parallel):
+                    r_par = self.client.post("/api/models/test-tools", json={"model": "ag/gemini-4-hydrogen-low"})
+                self.assertEqual(r_par.status_code, 200)
+                d_par = r_par.json()
+                self.assertEqual(set(d_par.keys()), expected_keys)
+                self.assertEqual(d_par["status"], "ok")
+                self.assertTrue(d_par["supports_tools"])
+                self.assertTrue(d_par["supports_parallel"])
+                self.assertEqual(d_par["http_status"], 200)
+                self.assertIsInstance(d_par["latency_ms"], int)
+                self.assertEqual(seen_req["url"], "http://127.0.0.1:20128/v1/chat/completions")
+                sent_tool_names = [t["function"]["name"] for t in seen_req["body"]["tools"]]
+                self.assertEqual(sent_tool_names, ["echo_a", "echo_b"])
+
+                # 3. Single tool call only (echo_a)
+                single_body = json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {"id": "c1", "type": "function", "function": {"name": "echo_a", "arguments": '{"text":"alpha"}'}},
+                                    ],
+                                }
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+                with mock.patch("urllib.request.urlopen", return_value=_FakeResp(single_body)):
+                    r_one = self.client.post("/api/models/test-tools", json={"model": "oc/single-tool"})
+                self.assertEqual(r_one.status_code, 200)
+                d_one = r_one.json()
+                self.assertEqual(d_one["status"], "ok")
+                self.assertTrue(d_one["supports_tools"])
+                self.assertFalse(d_one["supports_parallel"])
+                self.assertEqual(d_one["http_status"], 200)
+
+                # 4. Plain-text-only model (0 tool calls)
+                plain_body = json.dumps(
+                    {"choices": [{"message": {"role": "assistant", "content": "alpha and beta"}}]}
+                ).encode("utf-8")
+                with mock.patch("urllib.request.urlopen", return_value=_FakeResp(plain_body)):
+                    r_plain = self.client.post("/api/models/test-tools", json={"model": "oc/plain-only"})
+                self.assertEqual(r_plain.status_code, 200)
+                d_plain = r_plain.json()
+                self.assertEqual(d_plain["status"], "ok")
+                self.assertFalse(d_plain["supports_tools"])
+                self.assertFalse(d_plain["supports_parallel"])
+                self.assertEqual(d_plain["http_status"], 200)
+
+                # 5. SSE chunked parallel tool calls fallback
+                sse_body = (
+                    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"s1","function":{"name":"echo_a","arguments":""}}]}}]}\n'
+                    'data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"s2","function":{"name":"echo_b","arguments":""}}]}}]}\n'
+                    "data: [DONE]\n"
+                ).encode("utf-8")
+                with mock.patch("urllib.request.urlopen", return_value=_FakeResp(sse_body)):
+                    r_sse = self.client.post("/api/models/test-tools", json={"model": "ag/sse-parallel"})
+                self.assertEqual(r_sse.status_code, 200)
+                self.assertTrue(r_sse.json()["supports_tools"])
+                self.assertTrue(r_sse.json()["supports_parallel"])
+
+                # 6. Upstream HTTP 401/503 error never leaks API keys / Authorization headers
+                leaking_401 = urllib.error.HTTPError(
+                    url="http://127.0.0.1:20128/v1/chat/completions",
+                    code=401,
+                    msg="Unauthorized",
+                    hdrs=None,
+                    fp=io.BytesIO(
+                        b'{"error":{"message":"Rejected Authorization: Bearer sk-tools-secret-999999 with BSA-brave-secret-111111"}}'
+                    ),
+                )
+                with mock.patch("urllib.request.urlopen", side_effect=leaking_401):
+                    r_err = self.client.post("/api/models/test-tools", json={"model": "ag/gemini-4-hydrogen"})
+                self.assertEqual(r_err.status_code, 200)
+                d_err = r_err.json()
+                self.assertEqual(d_err["status"], "error")
+                self.assertFalse(d_err["supports_tools"])
+                self.assertFalse(d_err["supports_parallel"])
+                self.assertEqual(d_err["http_status"], 401)
+                self.assertNotIn("sk-tools-secret-999999", r_err.text)
+                self.assertNotIn("BSA-brave-secret-111111", r_err.text)
+                self.assertIn("[REDACTED]", d_err["message"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

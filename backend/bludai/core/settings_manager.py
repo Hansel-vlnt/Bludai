@@ -123,6 +123,96 @@ def _extract_http_error_detail(raw_body: str) -> str:
         pass
     return clean
 
+
+_TOOL_PROBE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "echo_a",
+            "description": "Echo a short token for channel A.",
+            "parameters": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "echo_b",
+            "description": "Echo a short token for channel B.",
+            "parameters": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+            },
+        },
+    },
+]
+
+
+def _extract_tool_call_names(clean_body: str) -> list:
+    """Extract structured tool call names from a JSON or SSE chat-completion body."""
+    names: list = []
+
+    def _collect_from_list(tc_list: Any) -> None:
+        if not isinstance(tc_list, list):
+            return
+        for tc in tc_list:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function")
+            if isinstance(fn, dict) and fn.get("name"):
+                names.append(str(fn["name"]).strip())
+            elif tc.get("name"):
+                names.append(str(tc["name"]).strip())
+
+    try:
+        data = json.loads(clean_body)
+        if isinstance(data, dict):
+            choices = data.get("choices")
+            if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                msg = choices[0].get("message") or {}
+                if isinstance(msg, dict):
+                    _collect_from_list(msg.get("tool_calls"))
+                    if not names and isinstance(msg.get("function_call"), dict) and msg["function_call"].get("name"):
+                        names.append(str(msg["function_call"]["name"]).strip())
+        return [n for n in names if n]
+    except json.JSONDecodeError:
+        pass
+
+    # SSE chunk fallback: collect tool call names keyed by call index or id
+    by_slot: Dict[Any, str] = {}
+    for line in clean_body.splitlines():
+        line_str = line.strip()
+        if line_str.startswith("data:"):
+            line_str = line_str[5:].strip()
+        if not line_str or line_str == "[DONE]":
+            continue
+        try:
+            chunk = json.loads(line_str)
+        except Exception:
+            continue
+        choices = chunk.get("choices") if isinstance(chunk, dict) else None
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            continue
+        c0 = choices[0]
+        for container in (c0.get("delta") or {}, c0.get("message") or {}):
+            if not isinstance(container, dict):
+                continue
+            tc_list = container.get("tool_calls")
+            if isinstance(tc_list, list):
+                for pos, tc in enumerate(tc_list):
+                    if not isinstance(tc, dict):
+                        continue
+                    slot = tc.get("index") if tc.get("index") is not None else (tc.get("id") or pos)
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    t_name = str(fn.get("name") or tc.get("name") or "").strip()
+                    if t_name:
+                        by_slot[slot] = t_name
+    return [v for _, v in sorted(by_slot.items(), key=lambda kv: str(kv[0])) if v]
+
 class SettingsManager:
     def __init__(self):
         if os.path.exists(ENV_FILE):
@@ -324,26 +414,23 @@ class SettingsManager:
             }
 
 
-    def test_model_inference(
+    def _post_chat_completion(
         self,
-        model: str,
+        payload_obj: Dict[str, Any],
+        *,
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
         timeout: float = 15.0,
-        max_tokens: int = 24,
-    ) -> Dict[str, Any]:
-        """Tests live model inference with a minimal chat completion ping."""
-        clean_model = str(model or "").strip()
+    ) -> tuple:
+        """
+        Send a raw POST /chat/completions request using normalized loopback URL and return
+        (clean_body, http_status, latency_ms, error_message, known_secrets).
+        """
         target_url = normalize_local_url((base_url or self.get_base_url()).rstrip("/")) + "/chat/completions"
         key = api_key if api_key is not None else self.get_api_key()
         known_secrets = [key, self.get_api_key(), self.get_tavily_api_key(), self.get_brave_api_key()]
 
-        payload = json.dumps({
-            "model": clean_model,
-            "messages": [{"role": "user", "content": "ping"}],
-            "max_tokens": max_tokens,
-        }).encode("utf-8")
-
+        payload = json.dumps(payload_obj).encode("utf-8")
         req = urllib.request.Request(target_url, data=payload, method="POST")
         req.add_header("Content-Type", "application/json")
         if key:
@@ -354,80 +441,37 @@ class SettingsManager:
             with urllib.request.urlopen(req, timeout=timeout) as response:
                 latency_ms = int((time.time() - start_time) * 1000)
                 http_status = int(getattr(response, "status", 200) or 200)
-                if http_status == 200:
-                    raw_body = response.read().decode("utf-8", errors="replace")
-                    clean_body = raw_body.replace("data: [DONE]", "").strip()
-                    answer = ""
-                    try:
-                        data = json.loads(clean_body)
-                        if isinstance(data, dict) and data.get("error"):
-                            err_obj = data["error"]
-                            err_detail = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
-                            err_code = (
-                                err_obj.get("code")
-                                if isinstance(err_obj, dict) and isinstance(err_obj.get("code"), int)
-                                else http_status
-                            )
-                            return {
-                                "model": clean_model,
-                                "status": "error",
-                                "latency_ms": latency_ms,
-                                "http_status": err_code,
-                                "message": sanitize_error_message(err_detail or "Upstream error", known_secrets),
-                            }
-                        choices = data.get("choices") if isinstance(data, dict) else None
-                        msg = (
-                            choices[0].get("message", {})
-                            if isinstance(choices, list) and choices and isinstance(choices[0], dict)
-                            else {}
+                if http_status != 200:
+                    reason = getattr(response, "reason", "Unexpected status")
+                    return (
+                        "",
+                        http_status,
+                        latency_ms,
+                        sanitize_error_message(f"HTTP {http_status}: {reason}", known_secrets),
+                        known_secrets,
+                    )
+                raw_body = response.read().decode("utf-8", errors="replace")
+                clean_body = raw_body.replace("data: [DONE]", "").strip()
+                try:
+                    parsed = json.loads(clean_body)
+                    if isinstance(parsed, dict) and parsed.get("error"):
+                        err_obj = parsed["error"]
+                        err_detail = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                        err_code = (
+                            err_obj.get("code")
+                            if isinstance(err_obj, dict) and isinstance(err_obj.get("code"), int)
+                            else http_status
                         )
-                        answer = msg.get("content") or msg.get("reasoning_content") or msg.get("reasoning") or ""
-                    except json.JSONDecodeError:
-                        lines_answers = []
-                        for line in clean_body.splitlines():
-                            line_str = line.strip()
-                            if line_str.startswith("data:"):
-                                line_str = line_str[5:].strip()
-                            if line_str and line_str != "[DONE]":
-                                try:
-                                    chunk = json.loads(line_str)
-                                    c0 = (chunk.get("choices") or [{}])[0]
-                                    delta_obj = c0.get("delta") or {}
-                                    msg_obj = c0.get("message") or {}
-                                    delta = (
-                                        delta_obj.get("content")
-                                        or delta_obj.get("reasoning_content")
-                                        or delta_obj.get("reasoning")
-                                        or msg_obj.get("content")
-                                        or msg_obj.get("reasoning_content")
-                                    )
-                                    if delta:
-                                        lines_answers.append(str(delta))
-                                except Exception:
-                                    pass
-                        if lines_answers:
-                            answer = "".join(lines_answers)
-                        else:
-                            matches = re.findall(r'"(?:content|reasoning_content|reasoning)"\s*:\s*"([^"]*)"', clean_body)
-                            answer = "".join(matches).replace("\\n", " ") if matches else ""
-
-                    snippet = sanitize_error_message(answer, known_secrets, max_len=80)
-                    msg_text = f"OK ({latency_ms}ms): {snippet}" if snippet else f"OK ({latency_ms}ms)"
-                    return {
-                        "model": clean_model,
-                        "status": "ok",
-                        "latency_ms": latency_ms,
-                        "http_status": http_status,
-                        "message": msg_text,
-                    }
-                reason = getattr(response, "reason", "Unexpected status")
-                return {
-                    "model": clean_model,
-                    "status": "error",
-                    "latency_ms": latency_ms,
-                    "http_status": http_status,
-                    "message": sanitize_error_message(f"HTTP {http_status}: {reason}", known_secrets),
-                }
+                        return (
+                            clean_body,
+                            err_code,
+                            latency_ms,
+                            sanitize_error_message(err_detail or "Upstream error", known_secrets),
+                            known_secrets,
+                        )
+                except json.JSONDecodeError:
+                    pass
+                return clean_body, http_status, latency_ms, None, known_secrets
         except urllib.error.HTTPError as e:
             latency_ms = int((time.time() - start_time) * 1000)
             try:
@@ -436,22 +480,10 @@ class SettingsManager:
                 err_body = ""
             detail = _extract_http_error_detail(err_body)
             raw_msg = f"HTTP {e.code}: {detail}" if detail else f"HTTP {e.code}: {e.reason}"
-            return {
-                "model": clean_model,
-                "status": "error",
-                "latency_ms": latency_ms,
-                "http_status": int(e.code),
-                "message": sanitize_error_message(raw_msg, known_secrets),
-            }
+            return "", int(e.code), latency_ms, sanitize_error_message(raw_msg, known_secrets), known_secrets
         except (TimeoutError, socket.timeout):
             latency_ms = int((time.time() - start_time) * 1000)
-            return {
-                "model": clean_model,
-                "status": "error",
-                "latency_ms": latency_ms,
-                "http_status": None,
-                "message": f"Request timed out after {int(timeout)}s",
-            }
+            return "", None, latency_ms, f"Request timed out after {int(timeout)}s", known_secrets
         except urllib.error.URLError as e:
             latency_ms = int((time.time() - start_time) * 1000)
             reason = getattr(e, "reason", e)
@@ -459,22 +491,150 @@ class SettingsManager:
                 raw_msg = f"Request timed out after {int(timeout)}s"
             else:
                 raw_msg = f"Connection failed: {reason}"
-            return {
-                "model": clean_model,
-                "status": "error",
-                "latency_ms": latency_ms,
-                "http_status": None,
-                "message": sanitize_error_message(raw_msg, known_secrets),
-            }
+            return "", None, latency_ms, sanitize_error_message(raw_msg, known_secrets), known_secrets
         except Exception as e:
             latency_ms = int((time.time() - start_time) * 1000)
+            return "", None, latency_ms, sanitize_error_message(str(e) or "Inference check failed", known_secrets), known_secrets
+
+    def test_model_inference(
+        self,
+        model: str,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        timeout: float = 15.0,
+        max_tokens: int = 24,
+    ) -> Dict[str, Any]:
+        """Tests live model inference with a minimal chat completion ping."""
+        clean_model = str(model or "").strip()
+        clean_body, http_status, latency_ms, err_msg, known_secrets = self._post_chat_completion(
+            {
+                "model": clean_model,
+                "messages": [{"role": "user", "content": "ping"}],
+                "max_tokens": max_tokens,
+            },
+            base_url=base_url,
+            api_key=api_key,
+            timeout=timeout,
+        )
+        if err_msg is not None:
             return {
                 "model": clean_model,
                 "status": "error",
                 "latency_ms": latency_ms,
-                "http_status": None,
-                "message": sanitize_error_message(str(e) or "Inference check failed", known_secrets),
+                "http_status": http_status,
+                "message": err_msg,
             }
+
+        answer = ""
+        try:
+            data = json.loads(clean_body)
+            choices = data.get("choices") if isinstance(data, dict) else None
+            msg = (
+                choices[0].get("message", {})
+                if isinstance(choices, list) and choices and isinstance(choices[0], dict)
+                else {}
+            )
+            answer = msg.get("content") or msg.get("reasoning_content") or msg.get("reasoning") or ""
+        except json.JSONDecodeError:
+            lines_answers = []
+            for line in clean_body.splitlines():
+                line_str = line.strip()
+                if line_str.startswith("data:"):
+                    line_str = line_str[5:].strip()
+                if line_str and line_str != "[DONE]":
+                    try:
+                        chunk = json.loads(line_str)
+                        c0 = (chunk.get("choices") or [{}])[0]
+                        delta_obj = c0.get("delta") or {}
+                        msg_obj = c0.get("message") or {}
+                        delta = (
+                            delta_obj.get("content")
+                            or delta_obj.get("reasoning_content")
+                            or delta_obj.get("reasoning")
+                            or msg_obj.get("content")
+                            or msg_obj.get("reasoning_content")
+                        )
+                        if delta:
+                            lines_answers.append(str(delta))
+                    except Exception:
+                        pass
+            if lines_answers:
+                answer = "".join(lines_answers)
+            else:
+                matches = re.findall(r'"(?:content|reasoning_content|reasoning)"\s*:\s*"([^"]*)"', clean_body)
+                answer = "".join(matches).replace("\\n", " ") if matches else ""
+
+        snippet = sanitize_error_message(answer, known_secrets, max_len=80)
+        msg_text = f"OK ({latency_ms}ms): {snippet}" if snippet else f"OK ({latency_ms}ms)"
+        return {
+            "model": clean_model,
+            "status": "ok",
+            "latency_ms": latency_ms,
+            "http_status": http_status,
+            "message": msg_text,
+        }
+
+    def test_model_tool_calling(
+        self,
+        model: str,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        timeout: float = 20.0,
+        max_tokens: int = 256,
+    ) -> Dict[str, Any]:
+        """Probe whether a model emits single or parallel native tool calls using two trivial echo tools."""
+        clean_model = str(model or "").strip()
+        clean_body, http_status, latency_ms, err_msg, known_secrets = self._post_chat_completion(
+            {
+                "model": clean_model,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (
+                            "Call BOTH tools `echo_a` (text='alpha') and `echo_b` (text='beta') "
+                            "in parallel in this single response. Do not answer with plain text."
+                        ),
+                    }
+                ],
+                "tools": _TOOL_PROBE_TOOLS,
+                "tool_choice": "auto",
+                "max_tokens": max_tokens,
+            },
+            base_url=base_url,
+            api_key=api_key,
+            timeout=timeout,
+        )
+        if err_msg is not None:
+            return {
+                "model": clean_model,
+                "status": "error",
+                "supports_tools": False,
+                "supports_parallel": False,
+                "latency_ms": latency_ms,
+                "http_status": http_status,
+                "message": err_msg,
+            }
+
+        called_names = _extract_tool_call_names(clean_body)
+        supports_tools = len(called_names) >= 1
+        supports_parallel = len(called_names) >= 2
+
+        if supports_parallel:
+            msg_text = f"Parallel tools OK ({latency_ms}ms): {', '.join(called_names[:4])}"
+        elif supports_tools:
+            msg_text = f"Single tool OK ({latency_ms}ms): {called_names[0]}"
+        else:
+            msg_text = f"No tool calls returned ({latency_ms}ms)"
+
+        return {
+            "model": clean_model,
+            "status": "ok",
+            "supports_tools": supports_tools,
+            "supports_parallel": supports_parallel,
+            "latency_ms": latency_ms,
+            "http_status": http_status,
+            "message": sanitize_error_message(msg_text, known_secrets),
+        }
 
 settings_manager = SettingsManager()
 

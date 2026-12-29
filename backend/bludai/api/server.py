@@ -1301,6 +1301,54 @@ def test_model_endpoint(req: ModelTestRequest):
     return _probe_single_model(req.model)
 
 
+@app.post("/api/models/test-tools")
+def test_model_tools_endpoint(req: ModelTestRequest):
+    """Probe native single/parallel tool-calling support for a model against the configured 9Router endpoint."""
+    start_time = time.time()
+    raw = settings_manager.test_model_tool_calling(model=req.model)
+    elapsed_ms = int((time.time() - start_time) * 1000)
+
+    raw_status = str(raw.get("status", "")).lower()
+    status = "ok" if raw_status in ("ok", "success") else "error"
+
+    raw_latency = raw.get("latency_ms")
+    try:
+        latency_ms = max(0, int(raw_latency)) if raw_latency is not None else elapsed_ms
+    except (TypeError, ValueError):
+        latency_ms = elapsed_ms
+
+    raw_http = raw.get("http_status")
+    try:
+        http_status = int(raw_http) if raw_http is not None else (200 if status == "ok" else None)
+    except (TypeError, ValueError):
+        http_status = 200 if status == "ok" else None
+
+    supports_parallel = bool(raw.get("supports_parallel")) if status == "ok" else False
+    supports_tools = (bool(raw.get("supports_tools")) or supports_parallel) if status == "ok" else False
+
+    known_secrets = [
+        settings_manager.get_api_key(),
+        settings_manager.get_tavily_api_key(),
+        settings_manager.get_brave_api_key(),
+    ]
+    fallback_msg = (
+        f"Parallel tools OK ({latency_ms}ms)"
+        if supports_parallel
+        else (f"Single tool OK ({latency_ms}ms)" if supports_tools else (f"No tool calls returned ({latency_ms}ms)" if status == "ok" else "Tool-calling probe failed"))
+    )
+    message = sanitize_error_message(raw.get("message") or fallback_msg, known_secrets) or fallback_msg
+
+    return {
+        "model": req.model,
+        "status": status,
+        "supports_tools": supports_tools,
+        "supports_parallel": supports_parallel,
+        "latency_ms": latency_ms,
+        "http_status": http_status,
+        "message": message,
+    }
+
+
 @app.post("/api/models/test-batch")
 def test_models_batch_endpoint(req: ModelBatchTestRequest):
     """Probe up to 10 models with bounded concurrency (max 3 workers) against the configured 9Router endpoint."""
