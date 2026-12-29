@@ -1644,6 +1644,140 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
             self.assertEqual(r_bad_target.status_code, 422)
             self.assertIn("INVALID_SUBAGENT_TARGET", {i["code"] for i in r_bad_target.json()["issues"]})
 
+    def test_17_cancelled_stream_sets_cancelled_flag_and_preserves_subagent_tokens(self):
+        """Round 3 BE Step 2: Cancelled SSE stream emits done.cancelled=True and preserves accumulated subagent tokens."""
+        from bludai.core.run_manager import run_manager
+
+        compiled = self._compile_graph()
+        thread_id = "p3_cancel_preserve_tokens"
+
+        lead_llm = _ScriptedLLM(
+            [
+                AIMessage(
+                    content="<think>Delegating notes.py inspection.</think>",
+                    tool_calls=[
+                        {
+                            "id": "c_del_1",
+                            "name": "delegate_to_codebase_explorer",
+                            "args": {"objective": "Read notes.py", "max_tool_calls": 3},
+                        }
+                    ],
+                    usage_metadata={"input_tokens": 120, "output_tokens": 45, "total_tokens": 165},
+                ),
+                # Should never run because cancel_run triggers before turn 2
+                AIMessage(content="Should not reach final synthesis."),
+            ]
+        )
+
+        def _worker_turn_2(_messages):
+            # Simulate user calling POST /api/chat/stop right as specialist completes, before LeadAgent turn 2
+            stop_resp = self.client.post("/api/chat/stop", json={"thread_id": thread_id})
+            self.assertEqual(stop_resp.status_code, 200)
+            self.assertEqual(stop_resp.json()["status"], "cancelled")
+            self.assertTrue(stop_resp.json()["cancelled"])
+            return AIMessage(
+                content="Read notes.py: greet() returns hi.",
+                usage_metadata={"input_tokens": 500, "output_tokens": 80, "total_tokens": 580},
+            )
+
+        worker_llm = _ScriptedLLM(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": "c_rf_1", "name": "read_file", "args": {"filepath": "notes.py"}}],
+                    usage_metadata={"input_tokens": 400, "output_tokens": 50, "total_tokens": 450},
+                ),
+                _worker_turn_2,
+            ]
+        )
+
+        def _pick_llm(role=None, **_kwargs):
+            return lead_llm if role == "LeadAgent" else worker_llm
+
+        with (
+            mock.patch("bludai.core.graph.app", compiled),
+            mock.patch("bludai.api.server.get_checkpointer", return_value=self.checkpointer),
+            mock.patch("bludai.api.server.session_manager", self.session_mgr),
+            mock.patch("bludai.engine.runtime.get_llm_client", side_effect=_pick_llm),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
+        ):
+            resp = self.client.post(
+                "/api/chat/stream",
+                json={
+                    "thread_id": thread_id,
+                    "message": "Inspect notes.py",
+                    "project_path": str(self.ws),
+                    "verify_citations": False,
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            events = _parse_sse_events(resp.text)
+
+            self.assertTrue(any((e.get("event") or e.get("type")) == "cancelled" for e in events))
+            done_ev = next(e for e in events if e.get("type") == "done")
+            self.assertTrue(done_ev["cancelled"])
+            # Lead turn 1 (120/45) + subagent turns (400+500=900 / 50+80=130) => 1020 / 175 / 1195
+            self.assertEqual(done_ev["tokens"], {"input": 1020, "output": 175, "total": 1195})
+            self.assertEqual(done_ev["trace"]["subagents"][0]["tokens"]["total"], 1030)
+
+            saved = self.session_mgr.get_turn_traces(thread_id)
+            self.assertEqual(len(saved), 1)
+            self.assertEqual(saved[0]["tokens"]["total"], 1195)
+
+        # Part B: Mid-superstep abort before checkpointer commits subagent_tokens still preserves custom-event tokens
+        abort_thread = "p3_cancel_uncommitted_subagent"
+
+        class _AbortingCompiledApp:
+            def stream(self, _inputs, config=None, stream_mode=None):
+                yield (
+                    "custom",
+                    {
+                        "event": "subagent_start",
+                        "subagent_id": "sub_1_researcher",
+                        "role": "Researcher",
+                        "objective": "Lookup docs",
+                        "budget": 8,
+                    },
+                )
+                yield (
+                    "custom",
+                    {
+                        "event": "subagent_done",
+                        "subagent_id": "sub_1_researcher",
+                        "role": "Researcher",
+                        "status": "completed",
+                        "tools_used": 2,
+                        "budget": 8,
+                        "tokens": {"input": 700, "output": 250, "total": 950},
+                    },
+                )
+                run_manager.cancel_run(abort_thread)
+                raise RuntimeError("socket closed during cancel")
+
+        with (
+            mock.patch("bludai.core.graph.app", _AbortingCompiledApp()),
+            mock.patch("bludai.api.server.get_checkpointer", return_value=self.checkpointer),
+            mock.patch("bludai.api.server.session_manager", self.session_mgr),
+        ):
+            r_abort = self.client.post(
+                "/api/chat/stream",
+                json={
+                    "thread_id": abort_thread,
+                    "message": "Research something",
+                    "project_path": str(self.ws),
+                    "verify_citations": False,
+                },
+            )
+            self.assertEqual(r_abort.status_code, 200)
+            abort_evs = _parse_sse_events(r_abort.text)
+            self.assertFalse(any(e.get("type") == "error" for e in abort_evs))
+            self.assertTrue(any((e.get("event") or e.get("type")) == "cancelled" for e in abort_evs))
+            done_abort = next(e for e in abort_evs if e.get("type") == "done")
+            self.assertTrue(done_abort["cancelled"])
+            self.assertGreaterEqual(done_abort["tokens"]["input"], 700)
+            self.assertGreaterEqual(done_abort["tokens"]["output"], 250)
+            self.assertGreaterEqual(done_abort["tokens"]["total"], 950)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -337,8 +337,14 @@ def extract_or_estimate_tokens(
 
     for st in subagent_tokens or []:
         if isinstance(st, dict):
-            input_tokens += int(st.get("input") or 0)
-            output_tokens += int(st.get("output") or 0)
+            st_in = int(st.get("input") or 0)
+            st_out = int(st.get("output") or 0)
+            st_total = int(st.get("total") or 0)
+            if st_in == 0 and st_out == 0 and st_total > 0:
+                input_tokens += st_total
+            else:
+                input_tokens += st_in
+                output_tokens += st_out
 
     return {"input": input_tokens, "output": output_tokens, "total": input_tokens + output_tokens}
 
@@ -581,6 +587,18 @@ class _TurnTraceBuilder:
                 "summary": str(payload.get("summary") or ""),
             }
 
+    def accumulated_subagent_tokens(self) -> List[Dict[str, int]]:
+        collected: List[Dict[str, int]] = []
+        for sid in self._subagent_order:
+            tok = self._subagents[sid].get("tokens")
+            if isinstance(tok, dict):
+                inp = int(tok.get("input") or 0)
+                out = int(tok.get("output") or 0)
+                tot = int(tok.get("total") or (inp + out))
+                if tot > 0 or inp > 0 or out > 0:
+                    collected.append({"input": inp, "output": out, "total": tot})
+        return collected
+
     def build(self) -> Optional[Dict[str, Any]]:
         subagents_list = [self._subagents[sid] for sid in self._subagent_order]
         if not self.plan and not self.lead_thoughts and not subagents_list and self.verifier is None:
@@ -619,6 +637,30 @@ def trace_to_legacy_thinking(trace: Optional[Dict[str, Any]]) -> Optional[str]:
     if isinstance(ver, dict) and ver.get("summary"):
         blocks.append(f"⚡ **Thinking · Verifier**:\n{ver['summary']}")
     return "\n\n---\n\n".join(blocks) if blocks else None
+
+
+def _collect_subagent_tokens(
+    channel_values: Dict[str, Any],
+    initial_subagent_token_count: int,
+    trace_builder: _TurnTraceBuilder,
+) -> List[Dict[str, int]]:
+    """
+    Return accumulated subagent token records for the current turn, falling back to
+    custom-event subagent_done totals when cancellation exits before checkpointer commit.
+    """
+    all_sub_tokens = channel_values.get("subagent_tokens") or []
+    state_sub_tokens = [dict(t) for t in all_sub_tokens[initial_subagent_token_count:] if isinstance(t, dict)]
+    trace_sub_tokens = trace_builder.accumulated_subagent_tokens()
+
+    def _sum_tokens(items: List[Dict[str, int]]) -> int:
+        total = 0
+        for item in items:
+            inp = int(item.get("input") or 0)
+            out = int(item.get("output") or 0)
+            total += int(item.get("total") or (inp + out))
+        return total
+
+    return trace_sub_tokens if _sum_tokens(trace_sub_tokens) > _sum_tokens(state_sub_tokens) else state_sub_tokens
 
 
 def _sse_line(payload: Dict[str, Any]) -> str:
@@ -698,205 +740,231 @@ def _stream_graph_events(
             streamed_content_by_node: Dict[str, str] = {}
             final_reply = ""
             was_cancelled = False
+            emitted_cancelled_event = False
 
             ignored_token_nodes = {"lead_tools", "prepare_dispatch", "collect_reports", "subagent_worker"}
 
-            async for mode, payload in iterate_in_threadpool(
-                compiled_app.stream(
-                    graph_input,
-                    config=config,
-                    stream_mode=["messages", "updates", "custom"],
-                )
-            ):
-                if mode == "messages":
-                    msg_chunk, metadata = payload
-                    node_name = (metadata or {}).get("langgraph_node", "")
-                    if node_name in ignored_token_nodes or node_name not in ("lead_agent", "citation_verifier"):
-                        continue
-
-                    if getattr(msg_chunk, "tool_call_chunks", None) or getattr(msg_chunk, "tool_calls", None):
-                        continue
-
-                    add_kw = getattr(msg_chunk, "additional_kwargs", None) or {}
-                    resp_meta = getattr(msg_chunk, "response_metadata", None) or {}
-                    reasoning_chunk = (
-                        add_kw.get("reasoning_content")
-                        or (resp_meta.get("message", {}).get("reasoning_content") if isinstance(resp_meta, dict) else None)
-                        or ""
+            try:
+                async for mode, payload in iterate_in_threadpool(
+                    compiled_app.stream(
+                        graph_input,
+                        config=config,
+                        stream_mode=["messages", "updates", "custom"],
                     )
-                    if reasoning_chunk:
-                        r_str = str(reasoning_chunk)
-                        streamed_reasoning_buf.append(r_str)
-                        yield _sse_line(
-                            {
-                                "type": "lead_thought",
-                                "event": "lead_thought",
-                                "node": node_name,
-                                "delta": r_str,
-                            }
-                        )
-                        yield _sse_line({"type": "thought", "agent": "Supervisor", "delta": r_str})
+                ):
+                    if mode == "messages":
+                        if cancel_event.is_set():
+                            was_cancelled = True
+                            break
 
-                    raw_content = getattr(msg_chunk, "content", None)
-                    content_chunk = raw_content if isinstance(raw_content, str) else ""
-                    if content_chunk:
-                        for kind, piece in think_splitter.feed(content_chunk):
-                            if not piece:
-                                continue
-                            if kind == "thought":
+                        msg_chunk, metadata = payload
+                        node_name = (metadata or {}).get("langgraph_node", "")
+                        if node_name in ignored_token_nodes or node_name not in ("lead_agent", "citation_verifier"):
+                            continue
+
+                        if getattr(msg_chunk, "tool_call_chunks", None) or getattr(msg_chunk, "tool_calls", None):
+                            continue
+
+                        add_kw = getattr(msg_chunk, "additional_kwargs", None) or {}
+                        resp_meta = getattr(msg_chunk, "response_metadata", None) or {}
+                        reasoning_chunk = (
+                            add_kw.get("reasoning_content")
+                            or (resp_meta.get("message", {}).get("reasoning_content") if isinstance(resp_meta, dict) else None)
+                            or ""
+                        )
+                        if reasoning_chunk:
+                            r_str = str(reasoning_chunk)
+                            streamed_reasoning_buf.append(r_str)
+                            yield _sse_line(
+                                {
+                                    "type": "lead_thought",
+                                    "event": "lead_thought",
+                                    "node": node_name,
+                                    "delta": r_str,
+                                }
+                            )
+                            yield _sse_line({"type": "thought", "agent": "Supervisor", "delta": r_str})
+
+                        raw_content = getattr(msg_chunk, "content", None)
+                        content_chunk = raw_content if isinstance(raw_content, str) else ""
+                        if content_chunk:
+                            for kind, piece in think_splitter.feed(content_chunk):
+                                if not piece:
+                                    continue
+                                if kind == "thought":
+                                    streamed_reasoning_buf.append(piece)
+                                    yield _sse_line(
+                                        {
+                                            "type": "lead_thought",
+                                            "event": "lead_thought",
+                                            "node": node_name,
+                                            "delta": piece,
+                                        }
+                                    )
+                                    yield _sse_line({"type": "thought", "agent": "Supervisor", "delta": piece})
+                                elif kind == "content":
+                                    streamed_content_by_node[node_name] = streamed_content_by_node.get(node_name, "") + piece
+                                    if node_name == "lead_agent":
+                                        yield _sse_line({"type": "content", "delta": piece})
+
+                    elif mode == "custom":
+                        if not isinstance(payload, dict):
+                            continue
+                        ev_name = str(payload.get("event") or "")
+                        if ev_name == "model_error":
+                            yield _sse_line(
+                                {
+                                    "type": "error",
+                                    "error": str(payload.get("error") or "Model execution error"),
+                                    "retryable": bool(payload.get("retryable", True)),
+                                }
+                            )
+                            return
+
+                        trace_builder.on_custom_event(payload)
+
+                        # Forward canonical custom event directly
+                        forwarded = dict(payload)
+                        if ev_name and ev_name != "packet_transfer":
+                            forwarded.setdefault("type", ev_name)
+                        yield _sse_line(forwarded)
+
+                        # Backwards-compatible fields for existing web-ui until Phase 4
+                        if ev_name == "plan_updated":
+                            steps = payload.get("steps") or []
+                            prog = payload.get("progress", 0)
+                            yield _sse_line({"type": "progress", "progress": prog})
+                            yield _sse_line(
+                                {
+                                    "type": "status",
+                                    "text": f"Plan updated ({len(steps)} step(s), {prog}% complete)",
+                                    "agent": "Supervisor",
+                                }
+                            )
+                        elif ev_name == "lead_thought":
+                            content_txt = str(payload.get("content") or payload.get("delta") or "").strip()
+                            streamed_joined = "".join(streamed_reasoning_buf).strip()
+                            if content_txt and content_txt != streamed_joined:
+                                yield _sse_line({"type": "thought", "agent": "Supervisor", "content": content_txt})
+                        elif ev_name == "subagent_start":
+                            role = str(payload.get("role") or "Specialist")
+                            obj = str(payload.get("objective") or "")[:90]
+                            yield _sse_line({"type": "active_agent", "agent": role, "progress": 30})
+                            yield _sse_line({"type": "status", "text": f"Running {role}: {obj}", "agent": role})
+                        elif ev_name == "subagent_thought":
+                            role = str(payload.get("role") or "Specialist")
+                            delta = str(payload.get("delta") or "")
+                            if delta:
+                                yield _sse_line({"type": "thought", "agent": role, "delta": delta})
+                        elif ev_name == "subagent_tool":
+                            role = str(payload.get("role") or "Specialist")
+                            t_name = str(payload.get("tool") or "tool")
+                            status = str(payload.get("status") or "running")
+                            if status not in ("running", "completed", "error"):
+                                status = "completed" if status == "done" else "running"
+                            yield _sse_line(
+                                {
+                                    "type": "tool",
+                                    "name": t_name,
+                                    "status": status,
+                                    "agent": role,
+                                    "tool_call_id": payload.get("tool_call_id"),
+                                    "content": payload.get("preview", ""),
+                                }
+                            )
+                        elif ev_name == "subagent_done":
+                            if str(payload.get("status") or "") == "cancelled":
+                                was_cancelled = True
+                        elif ev_name == "verifier_start":
+                            cnt = int(payload.get("sources_count") or 0)
+                            yield _sse_line(
+                                {
+                                    "type": "status",
+                                    "text": f"Verifying citations against {cnt} source(s)...",
+                                    "agent": "Verifier",
+                                }
+                            )
+                        elif ev_name == "cancelled":
+                            was_cancelled = True
+                            emitted_cancelled_event = True
+
+                    elif mode == "updates":
+                        step = payload
+                        if not isinstance(step, dict):
+                            continue
+
+                        if "__interrupt__" in step:
+                            int_obj = step["__interrupt__"][0]
+                            interrupt_val = int_obj.value if hasattr(int_obj, "value") else int_obj
+                            yield _sse_line({"type": "interrupt", "interrupt": interrupt_val})
+                            return
+
+                        # Flush any remaining buffered characters in think splitter at node boundary
+                        for kind, piece in think_splitter.flush():
+                            if kind == "thought" and piece.strip():
                                 streamed_reasoning_buf.append(piece)
                                 yield _sse_line(
-                                    {
-                                        "type": "lead_thought",
-                                        "event": "lead_thought",
-                                        "node": node_name,
-                                        "delta": piece,
-                                    }
+                                    {"type": "lead_thought", "event": "lead_thought", "node": "lead_agent", "delta": piece}
                                 )
-                                yield _sse_line({"type": "thought", "agent": "Supervisor", "delta": piece})
-                            elif kind == "content":
-                                streamed_content_by_node[node_name] = streamed_content_by_node.get(node_name, "") + piece
-                                if node_name == "lead_agent":
-                                    yield _sse_line({"type": "content", "delta": piece})
+                            elif kind == "content" and piece:
+                                streamed_content_by_node["lead_agent"] = streamed_content_by_node.get("lead_agent", "") + piece
+                                yield _sse_line({"type": "content", "delta": piece})
 
-                elif mode == "custom":
-                    if not isinstance(payload, dict):
-                        continue
-                    ev_name = str(payload.get("event") or "")
-                    if ev_name == "model_error":
-                        yield _sse_line(
-                            {
-                                "type": "error",
-                                "error": str(payload.get("error") or "Model execution error"),
-                                "retryable": bool(payload.get("retryable", True)),
-                            }
-                        )
-                        return
+                        if streamed_reasoning_buf:
+                            trace_builder.add_lead_thought("".join(streamed_reasoning_buf))
+                            streamed_reasoning_buf.clear()
 
-                    trace_builder.on_custom_event(payload)
+                        if cancel_event.is_set():
+                            was_cancelled = True
 
-                    # Forward canonical custom event directly
-                    forwarded = dict(payload)
-                    if ev_name and ev_name != "packet_transfer":
-                        forwarded.setdefault("type", ev_name)
-                    yield _sse_line(forwarded)
-
-                    # Backwards-compatible fields for existing web-ui until Phase 4
-                    if ev_name == "plan_updated":
-                        steps = payload.get("steps") or []
-                        prog = payload.get("progress", 0)
-                        yield _sse_line({"type": "progress", "progress": prog})
-                        yield _sse_line(
-                            {
-                                "type": "status",
-                                "text": f"Plan updated ({len(steps)} step(s), {prog}% complete)",
-                                "agent": "Supervisor",
-                            }
-                        )
-                    elif ev_name == "lead_thought":
-                        content_txt = str(payload.get("content") or payload.get("delta") or "").strip()
-                        streamed_joined = "".join(streamed_reasoning_buf).strip()
-                        if content_txt and content_txt != streamed_joined:
-                            yield _sse_line({"type": "thought", "agent": "Supervisor", "content": content_txt})
-                    elif ev_name == "subagent_start":
-                        role = str(payload.get("role") or "Specialist")
-                        obj = str(payload.get("objective") or "")[:90]
-                        yield _sse_line({"type": "active_agent", "agent": role, "progress": 30})
-                        yield _sse_line({"type": "status", "text": f"Running {role}: {obj}", "agent": role})
-                    elif ev_name == "subagent_thought":
-                        role = str(payload.get("role") or "Specialist")
-                        delta = str(payload.get("delta") or "")
-                        if delta:
-                            yield _sse_line({"type": "thought", "agent": role, "delta": delta})
-                    elif ev_name == "subagent_tool":
-                        role = str(payload.get("role") or "Specialist")
-                        t_name = str(payload.get("tool") or "tool")
-                        status = str(payload.get("status") or "running")
-                        if status not in ("running", "completed", "error"):
-                            status = "completed" if status == "done" else "running"
-                        yield _sse_line(
-                            {
-                                "type": "tool",
-                                "name": t_name,
-                                "status": status,
-                                "agent": role,
-                                "tool_call_id": payload.get("tool_call_id"),
-                                "content": payload.get("preview", ""),
-                            }
-                        )
-                    elif ev_name == "verifier_start":
-                        cnt = int(payload.get("sources_count") or 0)
-                        yield _sse_line(
-                            {
-                                "type": "status",
-                                "text": f"Verifying citations against {cnt} source(s)...",
-                                "agent": "Verifier",
-                            }
-                        )
-                    elif ev_name == "cancelled":
-                        was_cancelled = True
-
-                elif mode == "updates":
-                    step = payload
-                    if not isinstance(step, dict):
-                        continue
-
-                    if "__interrupt__" in step:
-                        int_obj = step["__interrupt__"][0]
-                        interrupt_val = int_obj.value if hasattr(int_obj, "value") else int_obj
-                        yield _sse_line({"type": "interrupt", "interrupt": interrupt_val})
-                        return
-
-                    # Flush any remaining buffered characters in think splitter at node boundary
-                    for kind, piece in think_splitter.flush():
-                        if kind == "thought" and piece.strip():
-                            streamed_reasoning_buf.append(piece)
-                            yield _sse_line(
-                                {"type": "lead_thought", "event": "lead_thought", "node": "lead_agent", "delta": piece}
-                            )
-                        elif kind == "content" and piece:
-                            streamed_content_by_node["lead_agent"] = streamed_content_by_node.get("lead_agent", "") + piece
-                            yield _sse_line({"type": "content", "delta": piece})
-
-                    if streamed_reasoning_buf:
-                        trace_builder.add_lead_thought("".join(streamed_reasoning_buf))
-                        streamed_reasoning_buf.clear()
-
-                    for node_name, node_out in step.items():
-                        if not isinstance(node_out, dict):
-                            continue
-                        if node_name == "lead_agent":
-                            if node_out.get("next") == "FINISH":
-                                draft = str(node_out.get("final_draft") or "").strip()
-                                if draft:
-                                    final_reply = draft
-                                    streamed_so_far = streamed_content_by_node.get("lead_agent", "").strip()
-                                    if not streamed_so_far:
-                                        yield _sse_line({"type": "content", "delta": draft})
-                                        streamed_content_by_node["lead_agent"] = draft
-                                    elif streamed_so_far != draft:
-                                        yield _sse_line({"type": "reply", "reply": draft})
-                                        streamed_content_by_node["lead_agent"] = draft
-                            else:
-                                # Intermediate tool-calling turn: clear streamed content tracker for final turn
-                                streamed_content_by_node["lead_agent"] = ""
-                        elif node_name == "citation_verifier":
-                            verified = str(node_out.get("final_draft") or "").strip()
-                            if verified:
-                                final_reply = verified
-                                if not streamed_content_by_node.get("lead_agent", "").strip():
-                                    yield _sse_line({"type": "content", "delta": verified})
-                                    streamed_content_by_node["lead_agent"] = verified
+                        for node_name, node_out in step.items():
+                            if not isinstance(node_out, dict):
+                                continue
+                            if node_name == "lead_agent":
+                                if node_out.get("next") == "FINISH":
+                                    draft = str(node_out.get("final_draft") or "").strip()
+                                    if draft:
+                                        final_reply = draft
+                                        streamed_so_far = streamed_content_by_node.get("lead_agent", "").strip()
+                                        if not streamed_so_far:
+                                            yield _sse_line({"type": "content", "delta": draft})
+                                            streamed_content_by_node["lead_agent"] = draft
+                                        elif streamed_so_far != draft:
+                                            yield _sse_line({"type": "reply", "reply": draft})
+                                            streamed_content_by_node["lead_agent"] = draft
                                 else:
-                                    yield _sse_line({"type": "reply", "reply": verified})
+                                    # Intermediate tool-calling turn: clear streamed content tracker for final turn
+                                    streamed_content_by_node["lead_agent"] = ""
+                            elif node_name == "citation_verifier":
+                                verified = str(node_out.get("final_draft") or "").strip()
+                                if verified:
+                                    final_reply = verified
+                                    if not streamed_content_by_node.get("lead_agent", "").strip():
+                                        yield _sse_line({"type": "content", "delta": verified})
+                                        streamed_content_by_node["lead_agent"] = verified
+                                    else:
+                                        yield _sse_line({"type": "reply", "reply": verified})
+            except Exception as stream_err:
+                if cancel_event.is_set() or was_cancelled:
+                    was_cancelled = True
+                else:
+                    raise stream_err
+
+            was_cancelled = was_cancelled or cancel_event.is_set()
+
+            for kind, piece in think_splitter.flush():
+                if kind == "thought" and piece.strip():
+                    streamed_reasoning_buf.append(piece)
+            if streamed_reasoning_buf:
+                trace_builder.add_lead_thought("".join(streamed_reasoning_buf))
+                streamed_reasoning_buf.clear()
 
             duration = round(time.time() - start_time, 2)
             checkpointer_after = get_checkpointer()
             state_after = checkpointer_after.get({"configurable": {"thread_id": thread_id}})
             channel_values = state_after.get("channel_values", {}) if isinstance(state_after, dict) else {}
             final_messages = channel_values.get("messages", [])
-            all_sub_tokens = channel_values.get("subagent_tokens", [])
-            new_sub_tokens = all_sub_tokens[initial_subagent_token_count:]
+            new_sub_tokens = _collect_subagent_tokens(channel_values, initial_subagent_token_count, trace_builder)
 
             if not final_reply:
                 draft_from_state = str(channel_values.get("final_draft") or "").strip()
@@ -924,7 +992,7 @@ def _stream_graph_events(
             artifacts = _dedupe_list(list(channel_values.get("artifacts") or []))
             sources = _dedupe_sources(list(channel_values.get("collected_sources") or []))
 
-            if not was_cancelled or final_reply:
+            if not was_cancelled or final_reply or trace or tokens.get("total", 0) > 0:
                 session_manager.save_turn_trace(
                     thread_id=thread_id,
                     turn_index=turn_index,
@@ -934,11 +1002,15 @@ def _stream_graph_events(
                     tokens=tokens,
                 )
 
+            if was_cancelled and not emitted_cancelled_event:
+                yield _sse_line({"type": "cancelled", "event": "cancelled", "node": "stream"})
+
             yield _sse_line({"type": "active_agent", "agent": None, "progress": 100})
             yield _sse_line(
                 {
                     "type": "done",
-                    "reply": final_reply or "Task completed.",
+                    "cancelled": was_cancelled,
+                    "reply": final_reply or ("Execution cancelled by user." if was_cancelled else "Task completed."),
                     "trace": trace,
                     "thinking": legacy_thinking,
                     "duration": duration,
@@ -1430,6 +1502,7 @@ def chat(req: ChatRequest):
 
         trace_builder = _TurnTraceBuilder()
         final_reply = ""
+        was_cancelled = False
 
         for mode, payload in compiled_app.stream(
             inputs,
@@ -1438,6 +1511,9 @@ def chat(req: ChatRequest):
         ):
             if mode == "custom" and isinstance(payload, dict):
                 trace_builder.on_custom_event(payload)
+                ev_name = str(payload.get("event") or "")
+                if ev_name == "cancelled" or (ev_name == "subagent_done" and str(payload.get("status") or "") == "cancelled"):
+                    was_cancelled = True
             elif mode == "updates" and isinstance(payload, dict):
                 if "__interrupt__" in payload:
                     int_obj = payload["__interrupt__"][0]
@@ -1455,10 +1531,11 @@ def chat(req: ChatRequest):
                     if node_name in ("lead_agent", "citation_verifier") and node_out.get("final_draft"):
                         final_reply = str(node_out["final_draft"]).strip()
 
+        was_cancelled = was_cancelled or cancel_event.is_set()
         state_after = checkpointer.get(base_cfg)
         vals_after = state_after.get("channel_values", {}) if isinstance(state_after, dict) else {}
         final_messages = vals_after.get("messages", [])
-        new_sub_tokens = vals_after.get("subagent_tokens", [])[initial_sub_tok_count:]
+        new_sub_tokens = _collect_subagent_tokens(vals_after, initial_sub_tok_count, trace_builder)
 
         if not final_reply:
             for m in reversed(final_messages[initial_msg_count:]):
@@ -1489,8 +1566,9 @@ def chat(req: ChatRequest):
         )
 
         return {
-            "reply": final_reply or "Task completed.",
+            "reply": final_reply or ("Execution cancelled by user." if was_cancelled else "Task completed."),
             "role": "assistant",
+            "cancelled": was_cancelled,
             "trace": trace,
             "thinking": legacy_thinking,
             "duration": duration,
@@ -1633,4 +1711,4 @@ async def chat_resume(req: ResumeRequest):
 @app.post("/api/chat/stop")
 def chat_stop(req: StopRequest):
     cancelled = run_manager.cancel_run(req.thread_id)
-    return {"status": "cancelled" if cancelled else "idle", "thread_id": req.thread_id}
+    return {"status": "cancelled" if cancelled else "idle", "cancelled": cancelled, "thread_id": req.thread_id}

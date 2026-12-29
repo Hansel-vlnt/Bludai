@@ -99,11 +99,21 @@ Follow-up 3-step build plan based on the `2026-12-28` Round 2 live verification 
   - **`[BE]` `.gitignore` & working tree audit (`exit 0`):** Only `.gitattributes`, `agents/lead_orchestrator/prompt.md`, `agents/code_reviewer/prompt.md`, `docs/ui-polish/plan_ui_polish.md`, and `docs/ui-polish/fix_round3.md` present (`0` changes in `web-ui/`); `git check-ignore -v` confirmed `backend/.env`, `backend/.bludai_settings.json`, `backend/.bludai_roles.json`, `backend/.bludai_agents.json`, and `graphify-out/graph.json` remain ignored.
 
 ### Step 2 — Clean Cancelled-Turn UX & Accumulated Tokens on Stop
-- **Date:** *(pending)*
-- **Status:** Pending
-- **Commit:** *(awaiting user commit message)*
-- **Changes Applied:** *(pending)*
-- **Verification:** *(pending)*
+- **Date:** 2026-12-29 (`[BE]`)
+- **Status:** `[BE]` Complete, Verified & Pushed | `[UI]` Pending
+- **Commit:** `[BE]` `clean cancel` | `[UI]` *(pending)*
+- **Changes Applied:**
+  - **`[BE]` `backend/bludai/api/server.py` [MODIFIED]:**
+    - Added `_TurnTraceBuilder.accumulated_subagent_tokens()` and shared `_collect_subagent_tokens()` helper so accumulated `subagent_tokens` from completed subagent turns are preserved across both committed LangGraph state and custom `subagent_done` events (even when cancellation aborts before checkpointer commit).
+    - Updated `_stream_graph_events()` to detect cancellation across `cancelled` events, `subagent_done` (`status == "cancelled"`), `cancel_event.is_set()`, and stream teardown exceptions while cancelled; stops streaming raw message chunks once cancelled, flushes partial buffered thoughts into `trace`, emits `cancelled` if not yet emitted, persists turn traces/tokens on cancellation when trace or tokens exist, and emits `"cancelled": True` plus preserved `"tokens"` on the terminal `"done"` payload (`{ "type": "done", "cancelled": true, "tokens": { "input": <int>, "output": <int>, "total": <int> }, ... }`).
+    - Synced `POST /api/chat` with the same `was_cancelled` + `_collect_subagent_tokens()` contract and added `"cancelled": bool` alongside `"status"`/`"thread_id"` in `POST /api/chat/stop`.
+  - **`[BE]` `backend/tests/test_phase3_server.py` [MODIFIED]:**
+    - Added `test_17_cancelled_stream_sets_cancelled_flag_and_preserves_subagent_tokens` testing (a) mid-turn `POST /api/chat/stop` after a completed specialist turn (`done.cancelled == True`, exact combined Lead + subagent tokens `1020/175/1195`, persisted in `turn_traces`) and (b) mid-superstep stream abort before checkpointer commits `subagent_tokens` (`done.cancelled == True`, no raw SSE `error`, custom-event `subagent_done` tokens `>= 950` preserved).
+- **Verification:**
+  - **`[BE]` Backend unittest suite (`exit 0`):** `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v` -> **PASS** (`Ran 78 tests in 9.783s — OK`, `0` failures, `0` errors).
+  - **`[BE]` Knowledge graph sync (`exit 0`):** `cd d:\Bludai; graphify update .` -> **PASS**.
+  - **`[BE]` `.gitignore` & working tree audit (`exit 0`):** Only `backend/bludai/api/server.py`, `backend/tests/test_phase3_server.py`, and `docs/ui-polish/fix_round3.md` modified (`0` changes in `web-ui/`); `git check-ignore -v` confirmed `backend/.env`, `backend/.bludai_settings.json`, `backend/.bludai_roles.json`, `backend/.bludai_agents.json`, and `graphify-out/graph.json` remain ignored.
+  - **`[UI]`** *(Pending UI Agent.)*
 
 ### Step 3 — `AgentWorkplaceGraph` Preload & Optional `"Test Tool Calling"` Probe
 - **Date:** *(pending)*
