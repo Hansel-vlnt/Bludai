@@ -134,9 +134,9 @@ Follow-up 3-step build plan based on the `2026-12-28` Round 2 live verification 
   - **`[UI]` `.gitignore` & working tree audit (`exit 0`):** Only `web-ui/src/App.jsx`, `web-ui/src/components/ThinkingBlock.jsx`, `web-ui/src/utils/thinkingParser.js`, `web-ui/tests/e2e_phase4.mjs`, `web-ui/tests/thinkingParser.test.mjs`, and `docs/ui-polish/fix_round3.md` modified (`0` changes in `backend/`, `agents/`, or `.gitattributes`); `git check-ignore -v` confirmed `backend/.env`, `backend/.bludai_settings.json`, `backend/.bludai_roles.json`, `backend/.bludai_agents.json`, `graphify-out/graph.json`, and `web-ui/dist/index.html` remain ignored.
 
 ### Step 3 — `AgentWorkplaceGraph` Preload & Optional `"Test Tool Calling"` Probe
-- **Date:** 2026-12-29 (`[BE]`)
-- **Status:** `[BE]` Complete, Verified & Pushed | `[UI]` Pending
-- **Commit:** `[BE]` `tools call` | `[UI]` *(pending)*
+- **Date:** 2026-12-29 (`[BE]`), 2026-12-30 (`[UI]`)
+- **Status:** `[BE]` Complete, Verified & Pushed | `[UI]` Complete, Verified & Pushed
+- **Commit:** `[BE]` `tools call` | `[UI]` `msg ui update`
 - **Changes Applied:**
   - **`[BE]` `backend/bludai/core/settings_manager.py` [MODIFIED]:**
     - Extracted shared `_post_chat_completion()` helper (normalized `127.0.0.1` loopback URL, auth headers, `HTTPError`/`TimeoutError`/`URLError`/wrapped HTTP-200 error handling, and `sanitize_error_message()`) reused by both `test_model_inference()` and `test_model_tool_calling()`.
@@ -146,6 +146,16 @@ Follow-up 3-step build plan based on the `2026-12-28` Round 2 live verification 
       `{ "model": "<model_id>", "status": "ok" | "error", "supports_tools": <bool>, "supports_parallel": <bool>, "latency_ms": <int>, "http_status": <int|null>, "message": "<short safe message>" }`.
   - **`[BE]` `backend/tests/test_phase3_server.py` [MODIFIED]:**
     - Added `test_18_models_test_tools_endpoint_parallel_single_plain_and_security` covering parallel JSON tool calls (`echo_a` + `echo_b`), SSE chunked parallel tool calls, single tool call (`supports_tools=True, supports_parallel=False`), plain-text-only model (`supports_tools=False, supports_parallel=False`), `422` validation & SSRF `base_url`/`api_key` rejection with zero outbound calls, and HTTP `401` secret/header redaction.
+  - **`[UI]` `web-ui/src/App.jsx` [MODIFIED]:**
+    - Extracted `loadAgentWorkplaceGraph = () => import('./components/AgentWorkplaceGraph')` with deduplicated promise caching (`agentWorkplaceGraphPromise`) and synchronous preloaded module caching (`preloadedAgentWorkplaceGraph`) so `React.lazy` never flashes the `Loading topology...` Suspense fallback for a single frame once preloaded (aligned with Modern Web Guidance code-splitting performance practices).
+    - Triggered `preloadAgentWorkplaceGraph()` on idle (`window.requestIdleCallback` with `{ timeout: 1500 }` and `setTimeout(..., 800)` fallback, cleaned up on unmount) plus `onMouseEnter`/`onFocus` on both the top-bar `Fleet Graph` tab (`data-testid="fleet-graph-tab"`) and the welcome card's `View Live Graph ->` button.
+  - **`[UI]` `web-ui/src/components/ModelSelector.jsx` [MODIFIED]:**
+    - Kept existing `Ping` (`POST /api/models/test`) and batch ping flow unchanged.
+    - Generalized 15-minute `sessionStorage` + cross-instance subscriber cache (`readProbeCache` / `writeProbeCacheEntry`) to persist tool-probe results under `bludai_model_tools_cache_v1` alongside `bludai_model_ping_cache_v1` and cleanly abort in-flight tool probes on dropdown close/unmount.
+    - Added secondary per-row compact `"Tools"` probe button (`data-testid="test-tools-model-<id>"`, `e.stopPropagation()` so it never selects or closes the dropdown) calling `POST http://localhost:8000/api/models/test-tools`, rendering concise WCAG-AA-verified capability badges (`parallel`, `tools`, `no tools`, `err`, `testing`) with `data-tools-status`, hover/focus WCAG 1.4.13 tooltip (Modern Web Guidance `aria-describedby` / `role="tooltip"`), and widened desktop popover (`sm:w-[500px]`, right-edge flip at `508px`) so badges never clip.
+  - **`[UI]` `web-ui/tests/e2e_phase4.mjs` [MODIFIED]:**
+    - Added mock `POST /api/models/test-tools` endpoint covering `parallel`, `tools`, `no tools`, and `err` (HTTP 503) outcomes.
+    - Added Scenario 15 (`15a` idle preload + MutationObserver verifying zero `Loading topology...` flash on tab switch; `15b` deferred-idle `onMouseEnter` hover preload verification; `15c` `"Tools"` probe badges, zero interference with `/api/models/test`, dropdown remains open, focus tooltip + Escape dismiss, and `sessionStorage` cache persistence across dropdown reopens).
 - **Verification:**
   - **`[BE]` Backend unittest suite (`exit 0`):** `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v` -> **PASS** (`Ran 79 tests in 8.308s — OK`, `0` failures, `0` errors).
   - **`[BE]` Live `9Router` (`:20128`) smoke check (`exit 0`):** Neither `:20128` nor `:8000` was running beforehand; booted ephemeral `9router --no-browser --skip-update --port 20128`, probed `POST /api/models/test-tools` via `TestClient(app)`, and terminated `9router` cleanly afterward:
@@ -154,4 +164,10 @@ Follow-up 3-step build plan based on the `2026-12-28` Round 2 live verification 
     - **Note:** Restart/start `uvicorn bludai.api.server:app --host 127.0.0.1 --port 8000` when testing live in browser so `POST /api/models/test-tools` is served on `:8000`.
   - **`[BE]` Knowledge graph sync (`exit 0`):** `cd d:\Bludai; graphify update .` -> **PASS**.
   - **`[BE]` `.gitignore` & working tree audit (`exit 0`):** Only `backend/bludai/core/settings_manager.py`, `backend/bludai/api/server.py`, `backend/tests/test_phase3_server.py`, and `docs/ui-polish/fix_round3.md` modified (`0` changes in `web-ui/`); `git check-ignore -v` confirmed `backend/.env`, `backend/.bludai_settings.json`, `backend/.bludai_roles.json`, `backend/.bludai_agents.json`, and `graphify-out/graph.json` remain ignored.
-  - **`[UI]`** *(Pending UI Agent.)*
+  - **`[UI]` Lint (`exit 0`):** `cd d:\Bludai\web-ui; npm run lint` -> **PASS** (`oxlint`: `0 warnings`, `0 errors` on 31 files in `102ms`).
+  - **`[UI]` Build (`exit 0`):** `cd d:\Bludai\web-ui; npm run build` -> **PASS** (`vite v8.4.1`, `3720` modules transformed, built in `476ms`, `AgentWorkplaceGraph` split cleanly as `30.11 kB` chunk).
+  - **`[UI]` Unit tests (`exit 0`):** `cd d:\Bludai\web-ui; node --test tests/thinkingParser.test.mjs` -> **PASS** (`11/11` passed, `0` failed, `67.27ms`).
+  - **`[UI]` Playwright E2E (`exit 0`):** `cd d:\Bludai\web-ui; node tests/e2e_phase4.mjs` -> **PASS** (`15/15` scenarios passed with `0` page errors and `0` console errors).
+  - **`[UI]` WCAG AA Contrast (`contrast-check.py`):** `parallel` `#6ee7b7` on `#182825` = `10.06:1` (PASS), `tools` `#67e8f9` on `#152730` = `10.62:1` (PASS), `no tools` `#fcd34d` on `#2a2417` = `10.68:1` (PASS), `err` `#fda4af` on `#2b1922` = `8.78:1` (PASS), `testing` `#7dd3fc` on `#162633` = `9.27:1` (PASS).
+  - **`[UI]` Knowledge graph sync (`exit 0`):** `cd d:\Bludai; graphify update .` -> **PASS**.
+  - **`[UI]` `.gitignore` & working tree audit (`exit 0`):** Only `web-ui/src/App.jsx`, `web-ui/src/components/ModelSelector.jsx`, `web-ui/tests/e2e_phase4.mjs`, and `docs/ui-polish/fix_round3.md` modified (`0` changes in `backend/`, `agents/`, or `.gitattributes`); `git check-ignore -v` confirmed `backend/.env`, `backend/.bludai_settings.json`, `backend/.bludai_roles.json`, `backend/.bludai_agents.json`, `graphify-out/graph.json`, and `web-ui/dist/index.html` remain ignored.

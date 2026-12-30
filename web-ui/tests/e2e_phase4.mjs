@@ -19,6 +19,7 @@ const recorded = {
   agentValidations: [],
   agentResets: 0,
   modelTests: [],
+  modelToolTests: [],
   peakConcurrentModelTests: 0,
 };
 let activeModelTests = 0;
@@ -497,6 +498,75 @@ function createMockBackend() {
         latency_ms: 185,
         http_status: 200,
         message: 'OK (185ms): pong',
+      });
+    }
+    if (url.pathname === '/api/models/test-tools' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const modelId = String(body?.model || '').trim();
+      if (!modelId) {
+        return json({ detail: 'model is required' }, 422);
+      }
+      recorded.modelToolTests.push(modelId);
+
+      let aborted = false;
+      req.on('close', () => {
+        if (!res.writableEnded) aborted = true;
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      if (aborted || res.writableEnded) return;
+
+      if (modelId === 'ag/gemini-4-hydrogen-low') {
+        return json({
+          model: modelId,
+          status: 'ok',
+          supports_tools: true,
+          supports_parallel: true,
+          latency_ms: 410,
+          http_status: 200,
+          message: 'Parallel tools OK (410ms): echo_a, echo_b',
+        });
+      }
+      if (modelId === 'ag/gemini-4-hydrogen-medium') {
+        return json({
+          model: modelId,
+          status: 'ok',
+          supports_tools: true,
+          supports_parallel: false,
+          latency_ms: 520,
+          http_status: 200,
+          message: 'Single tool call OK (520ms): echo_a',
+        });
+      }
+      if (modelId === 'ag/gemini-4-hydrogen') {
+        return json({
+          model: modelId,
+          status: 'ok',
+          supports_tools: false,
+          supports_parallel: false,
+          latency_ms: 340,
+          http_status: 200,
+          message: 'Model returned plain text without calling tools (340ms)',
+        });
+      }
+      if (modelId === 'ag/gemini-3.8-flash') {
+        return json({
+          model: modelId,
+          status: 'error',
+          supports_tools: false,
+          supports_parallel: false,
+          latency_ms: 290,
+          http_status: 503,
+          message: 'HTTP 503: upstream model not found',
+        });
+      }
+      return json({
+        model: modelId,
+        status: 'ok',
+        supports_tools: true,
+        supports_parallel: true,
+        latency_ms: 300,
+        http_status: 200,
+        message: 'Parallel tools OK (300ms): echo_a, echo_b',
       });
     }
     if (url.pathname === '/api/models') {
@@ -1352,7 +1422,7 @@ async function main() {
     assert.equal(await page.locator('[data-testid="thinking-block"]').count(), 0, 'Direct fast-path must NOT render ThinkingBlock');
     assert.equal(recorded.streamRequests[0].lead_model, 'ag/gemini-4-hydrogen-high', 'Stream request must send active lead_model');
     assert.ok((await page.locator('[data-testid="router-status-badge"]').textContent()).includes('5 Models'), 'Online router badge must show live model count');
-    console.log('PASS [1/14]: Direct fast-path renders without fake ThinkingBlock and sends lead_model');
+    console.log('PASS [1/15]: Direct fast-path renders without fake ThinkingBlock and sends lead_model');
 
     // --- Scenario 2: Parallel multi-subagent stream + Constellation Graph + Telemetry + Artifact Preview ---
     const startedPromise = new Promise((resolve) => {
@@ -1454,7 +1524,7 @@ async function main() {
     await page.waitForSelector('[data-testid="artifact-preview-content"]', { state: 'detached' });
     // Close TelemetryPanel
     await page.keyboard.press('Control+b');
-    console.log('PASS [2/14]: Parallel lanes, Constellation Graph live nodes/popover, collapsed ThinkingBlock, Telemetry & Artifact Preview modal');
+    console.log('PASS [2/15]: Parallel lanes, Constellation Graph live nodes/popover, collapsed ThinkingBlock, Telemetry & Artifact Preview modal');
 
     // --- Scenario 3: Reload session restores ThinkingBlock from /history & filters system role ---
     await page.goto(`http://127.0.0.1:${WEB_PORT}/?thread=hist_thread_1`, { waitUntil: 'networkidle' });
@@ -1466,7 +1536,7 @@ async function main() {
     const histBlock = page.locator('[data-testid="thinking-block"]').first();
     await histBlock.waitFor();
     assert.equal(await histBlock.locator('button[aria-expanded]').first().getAttribute('aria-expanded'), 'false');
-    console.log('PASS [3/14]: Session reload restores ThinkingBlock from /history, preserves code <think>, avoids <pre>-in-<p>, and filters system bubbles');
+    console.log('PASS [3/15]: Session reload restores ThinkingBlock from /history, preserves code <think>, avoids <pre>-in-<p>, and filters system bubbles');
 
     // --- Scenario 4: Settings v2 fields + masked secret preservation + show_thinking = false ---
     await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
@@ -1495,7 +1565,7 @@ async function main() {
     assert.equal(savedPayload.tavily_api_key, undefined, 'Untouched masked tavily_api_key must NOT be sent');
     // ThinkingBlock must now be hidden
     assert.equal(await page.locator('[data-testid="thinking-block"]').count(), 0, 'ThinkingBlock must hide when show_thinking=false');
-    console.log('PASS [4/14]: Settings v2 fields, masked secret preservation, and show_thinking=false hides ThinkingBlock');
+    console.log('PASS [4/15]: Settings v2 fields, masked secret preservation, and show_thinking=false hides ThinkingBlock');
 
     // --- Scenario 5: Stop button aborts stream, sends POST /api/chat/stop, and hides ThinkingIndicator when show_thinking=false ---
     await page.fill('textarea', 'Start long running task');
@@ -1519,7 +1589,7 @@ async function main() {
     assert.equal(await page.locator('textarea').isDisabled(), false, 'New Orchestration must unlock textarea immediately');
     assert.equal(await page.locator('text=Execution stopped by user.').count(), 0, 'Aborted prior run must not bleed into new chat');
     assert.equal(await page.locator('[data-testid="stopped-by-user-badge"]').count(), 0, 'Aborted prior run badge must not bleed into new chat');
-    console.log('PASS [5/14]: Stop button and New Orchestration abort cleanly, post /api/chat/stop, unlock textarea, and hide ThinkingIndicator');
+    console.log('PASS [5/15]: Stop button and New Orchestration abort cleanly, post /api/chat/stop, unlock textarea, and hide ThinkingIndicator');
 
     // --- Scenario 6: Interrupt approval [2] Yes, don't ask again sends always_allow + scope ---
     await page.fill('textarea', 'Please run pytest now');
@@ -1550,7 +1620,7 @@ async function main() {
     await page.waitForSelector('[data-testid="agent-workplace-modal"]');
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-testid="agent-workplace-modal"]', { state: 'detached' });
-    console.log('PASS [6/14]: [2] Yes, dont ask again sends always_allow+scope to /api/chat/resume, and Workplace Modal exposes v2 tools');
+    console.log('PASS [6/15]: [2] Yes, dont ask again sends always_allow+scope to /api/chat/resume, and Workplace Modal exposes v2 tools');
 
     // --- Scenario 7: Offline Router Badge & SSE Error Retry Recovery (TS-14) ---
     // Point settings to unreachable port -> top-bar badge must switch to Offline
@@ -1578,7 +1648,7 @@ async function main() {
     await page.click('[data-testid="retry-button"]');
     await page.waitForSelector('text=Recovered after retry!');
     assert.equal(await page.locator('[data-testid="stream-error-banner"]').count(), 0, 'Error banner must clear after successful retry');
-    console.log('PASS [7/14]: Offline router badge switches to Offline immediately and SSE error renders clickable Retry button');
+    console.log('PASS [7/15]: Offline router badge switches to Offline immediately and SSE error renders clickable Retry button');
 
     // --- Scenario 8: Step 6 Hybrid Agent Editor, Hierarchy Graph, Nullable Temp, Validation (Placeholder + Cycle), Raw Files, Delete Guard & Reset Built-ins ---
     await page.getByRole('button', { name: /Edit Roster/i }).click();
@@ -1818,7 +1888,7 @@ async function main() {
     assert.deepEqual(recorded.agentDeletes, ['sub_lead']);
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-testid="agent-workplace-modal"]', { state: 'detached' });
-    console.log('PASS [8/14]: Hybrid editor create/validate (placeholder + cycle)/nullable temp/raw files/dependency delete guard/non-destructive reset + hierarchy graph');
+    console.log('PASS [8/15]: Hybrid editor create/validate (placeholder + cycle)/nullable temp/raw files/dependency delete guard/non-destructive reset + hierarchy graph');
 
     // --- Scenario 9: SettingsModal Unified Role Assignments (LeadAgent + Verifier + Workers) & Nullable Temperature Note ---
     await page.locator('button[title="Settings"], button:has-text("Settings")').first().click();
@@ -1842,7 +1912,7 @@ async function main() {
     await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached', timeout: 5000 });
     const lastSettingsSave = recorded.settingsSaves[recorded.settingsSaves.length - 1];
     assert.equal(lastSettingsSave.default_temperature, null, 'Nullable temperature toggle in Settings must save default_temperature: null');
-    console.log('PASS [9/14]: SettingsModal unified role assignments (LeadAgent + Verifier + Workers) and nullable temperature toggle/note');
+    console.log('PASS [9/15]: SettingsModal unified role assignments (LeadAgent + Verifier + Workers) and nullable temperature toggle/note');
 
     // --- Scenario 10 (UI Step 1): Single Telemetry toggle, solid dark Select popover, 5-worker graph fit-to-view, and <lg drawer Manage modal stacking ---
     // 10a. Single Telemetry toggle in top header only + unclipped Workplace Active on bottom status bar
@@ -1995,7 +2065,7 @@ async function main() {
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-testid="settings-modal"]', { state: 'detached' });
     await page.setViewportSize({ width: 1440, height: 900 });
-    console.log('PASS [10/14]: Single Telemetry toggle, opaque dark Select popover, 5-worker graph fit-to-view, and <lg drawer modal stacking');
+    console.log('PASS [10/15]: Single Telemetry toggle, opaque dark Select popover, 5-worker graph fit-to-view, and <lg drawer modal stacking');
 
     // --- Scenario 11 (UI Step 2): ModelSelector live Ping UI, upstream prefix, Medium tag, tooltip, throttled Ping visible, and sessionStorage persistence ---
     await page.locator('[data-testid="model-selector-trigger"]').first().click();
@@ -2083,7 +2153,7 @@ async function main() {
       (await page.locator('[data-testid="model-selector-trigger"]').first().textContent()).includes('gemini-4-hydrogen-medium'),
       'Clicking model row must update active selected model'
     );
-    console.log('PASS [11/14]: ModelSelector live Ping UI, upstream prefix, Medium tag, focus tooltip, throttled Ping visible, and sessionStorage persistence');
+    console.log('PASS [11/15]: ModelSelector live Ping UI, upstream prefix, Medium tag, focus tooltip, throttled Ping visible, and sessionStorage persistence');
 
     // --- Scenario 12 (UI Step 4): Settings switches & labels, Sidebar ordering & fold visibility, top-bar breadcrumb, deduplicated analyzing status, and loading vs offline router state ---
     // 12a. SettingsModal high-contrast switches + consistent Connectivity & Search label styles
@@ -2241,7 +2311,7 @@ async function main() {
     modelsResponseDelayMs = 0;
     assert.deepEqual(freshPageErrors, [], `Fresh mount page errors: ${freshPageErrors.join('; ')}`);
     assert.deepEqual(freshConsoleErrors, [], `Fresh mount console errors: ${freshConsoleErrors.join('; ')}`);
-    console.log('PASS [12/14]: Settings high-contrast switches & uniform labels, sorted 6-agent Sidebar fit, unclipped breadcrumb, deduplicated analyzing status, and clean loading->online router badge');
+    console.log('PASS [12/15]: Settings high-contrast switches & uniform labels, sorted 6-agent Sidebar fit, unclipped breadcrumb, deduplicated analyzing status, and clean loading->online router badge');
 
     // --- Scenario 13 (UI Round 2): External links, >12 model batch ping + Stop, unclipped status bar, elevated Select, budget_reached badge, unclipped CodebaseExplorer, Search Provider Select ---
     // 13a. External markdown links open in new tab & unsafe schemes render as non-clickable text
@@ -2391,7 +2461,7 @@ async function main() {
       'tavily',
       'Saving Search Provider via custom <Select> must send search_provider="tavily"'
     );
-    console.log('PASS [13/14]: External links target=_blank/scheme guard, >12 batch ping + Stop, unclipped status bar, elevated Select, budget_reached completion badge, unclipped CodebaseExplorer, and Search Provider Select');
+    console.log('PASS [13/15]: External links target=_blank/scheme guard, >12 batch ping + Stop, unclipped status bar, elevated Select, budget_reached completion badge, unclipped CodebaseExplorer, and Search Provider Select');
 
     // --- Scenario 14 (UI Round 3 Step 1): Clean Cancelled-Turn UX on Stop (stalled local abort + BE Step 2 cancelled:true tokens) ---
     await page.getByRole('button', { name: /New Orchestration/i }).click();
@@ -2492,11 +2562,202 @@ async function main() {
       (await page.locator('[data-testid="status-bar-tokens"]').textContent()).includes('1,195 tokens'),
       'Bottom ambient status bar must retain combined 1,195 tokens from server cancel done event'
     );
-    console.log('PASS [14/14]: Stop UX shows muted Stopped by user badge, tucks partial monologue into collapsed ThinkingBlock, and preserves accumulated tokens + elapsed duration across both local abort and server cancelled:true flows');
+    console.log('PASS [14/15]: Stop UX shows muted Stopped by user badge, tucks partial monologue into collapsed ThinkingBlock, and preserves accumulated tokens + elapsed duration across both local abort and server cancelled:true flows');
+
+    // --- Scenario 15 (UI Round 3 Step 2): AgentWorkplaceGraph idle + hover preload & ModelSelector "Tools" probe UI ---
+    // 15a. Fresh page preloads AgentWorkplaceGraph chunk on idle before Fleet Graph click, preventing Loading topology... flash
+    const idlePage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const idlePageErrors = [];
+    const idleConsoleErrors = [];
+    const idleGraphChunks = [];
+    idlePage.on('pageerror', (err) => idlePageErrors.push(err.message));
+    idlePage.on('console', (msg) => {
+      if (msg.type() === 'error') idleConsoleErrors.push(msg.text());
+    });
+    idlePage.on('response', (resp) => {
+      if (/AgentWorkplaceGraph.*\.js/i.test(resp.url()) && resp.status() === 200) {
+        idleGraphChunks.push(resp.url());
+      }
+    });
+    if (actualApiPort !== API_PORT) {
+      await idlePage.addInitScript((mockPort) => {
+        const origFetch = window.fetch.bind(window);
+        window.fetch = (input, init) => {
+          if (typeof input === 'string' && input.startsWith('http://localhost:8000/')) {
+            return origFetch(input.replace('http://localhost:8000/', `http://127.0.0.1:${mockPort}/`), init);
+          }
+          if (input instanceof Request && input.url.startsWith('http://localhost:8000/')) {
+            return origFetch(new Request(input.url.replace('http://localhost:8000/', `http://127.0.0.1:${mockPort}/`), input), init);
+          }
+          return origFetch(input, init);
+        };
+      }, actualApiPort);
+    }
+    await idlePage.goto(`http://127.0.0.1:${WEB_PORT}/`, { waitUntil: 'networkidle' });
+    await idlePage.waitForFunction(
+      () => performance.getEntriesByType('resource').some((r) => /AgentWorkplaceGraph.*\.js/i.test(r.name)),
+      { timeout: 5000 }
+    );
+    assert.ok(idleGraphChunks.length >= 1, 'AgentWorkplaceGraph chunk must preload on idle before clicking Fleet Graph');
+
+    await idlePage.evaluate(() => {
+      window.__sawLoadingTopology = false;
+      const obs = new MutationObserver(() => {
+        if (document.body.textContent?.includes('Loading topology...')) {
+          window.__sawLoadingTopology = true;
+        }
+      });
+      obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+      window.__topologyObs = obs;
+    });
+    await idlePage.click('[data-testid="fleet-graph-tab"]');
+    await idlePage.waitForSelector('[data-testid="agent-workplace-graph"]');
+    const sawFallback = await idlePage.evaluate(() => {
+      window.__topologyObs?.disconnect();
+      return Boolean(window.__sawLoadingTopology);
+    });
+    assert.equal(sawFallback, false, 'Preloaded Fleet Graph tab must switch immediately without flashing Loading topology...');
+    await idlePage.close();
+    assert.deepEqual(idlePageErrors, [], `Idle preload page errors: ${idlePageErrors.join('; ')}`);
+    assert.deepEqual(idleConsoleErrors, [], `Idle preload console errors: ${idleConsoleErrors.join('; ')}`);
+
+    // 15b. Hover/focus on Fleet Graph tab triggers preload even if idle callback hasn't fired yet
+    const hoverPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const hoverGraphChunks = [];
+    hoverPage.on('response', (resp) => {
+      if (/AgentWorkplaceGraph.*\.js/i.test(resp.url()) && resp.status() === 200) {
+        hoverGraphChunks.push(resp.url());
+      }
+    });
+    await hoverPage.addInitScript(() => {
+      // Defer requestIdleCallback so we verify onMouseEnter/onFocus explicitly triggers preload
+      window.requestIdleCallback = () => 99999;
+      window.cancelIdleCallback = () => {};
+    });
+    if (actualApiPort !== API_PORT) {
+      await hoverPage.addInitScript((mockPort) => {
+        const origFetch = window.fetch.bind(window);
+        window.fetch = (input, init) => {
+          if (typeof input === 'string' && input.startsWith('http://localhost:8000/')) {
+            return origFetch(input.replace('http://localhost:8000/', `http://127.0.0.1:${mockPort}/`), init);
+          }
+          if (input instanceof Request && input.url.startsWith('http://localhost:8000/')) {
+            return origFetch(new Request(input.url.replace('http://localhost:8000/', `http://127.0.0.1:${mockPort}/`), input), init);
+          }
+          return origFetch(input, init);
+        };
+      }, actualApiPort);
+    }
+    await hoverPage.goto(`http://127.0.0.1:${WEB_PORT}/`, { waitUntil: 'networkidle' });
+    assert.equal(hoverGraphChunks.length, 0, 'With idle callback deferred, graph chunk should not load before hover/focus');
+    await hoverPage.hover('[data-testid="fleet-graph-tab"]');
+    await hoverPage.waitForFunction(
+      () => performance.getEntriesByType('resource').some((r) => /AgentWorkplaceGraph.*\.js/i.test(r.name)),
+      { timeout: 5000 }
+    );
+    assert.ok(hoverGraphChunks.length >= 1, 'Hovering Fleet Graph tab must trigger AgentWorkplaceGraph chunk preload');
+    await hoverPage.close();
+
+    // 15c. ModelSelector secondary "Tools" probe button renders parallel / tools / no tools / err badges without closing dropdown, with tooltip & sessionStorage cache
+    await page.evaluate(() => window.sessionStorage.removeItem('bludai_model_tools_cache_v1'));
+    await page.locator('[data-testid="model-selector-trigger"]').first().click();
+    await page.waitForSelector('[data-testid="model-selector-menu"]');
+
+    const triggerBeforeTools = await page.locator('[data-testid="model-selector-trigger"]').first().textContent();
+    const pingsBeforeTools = recorded.modelTests.length;
+
+    // Parallel tool calling -> 'parallel' badge
+    await page.click('[data-testid="test-tools-model-ag/gemini-4-hydrogen-low"]');
+    await page.waitForSelector('[data-testid="tools-status-ag/gemini-4-hydrogen-low"][data-tools-status="parallel"]');
+    assert.equal(
+      (await page.locator('[data-testid="tools-status-ag/gemini-4-hydrogen-low"]').textContent()).trim(),
+      'parallel',
+      'Parallel-capable model must display parallel badge'
+    );
+    assert.equal(await page.locator('[data-testid="model-selector-menu"]').isVisible(), true, 'Clicking Tools probe must NOT close ModelSelector');
+    assert.equal(
+      await page.locator('[data-testid="model-selector-trigger"]').first().textContent(),
+      triggerBeforeTools,
+      'Clicking Tools probe must NOT change selected model'
+    );
+
+    // Single tool calling -> 'tools' badge
+    await page.click('[data-testid="test-tools-model-ag/gemini-4-hydrogen-medium"]');
+    await page.waitForSelector('[data-testid="tools-status-ag/gemini-4-hydrogen-medium"][data-tools-status="tools"]');
+    assert.equal(
+      (await page.locator('[data-testid="tools-status-ag/gemini-4-hydrogen-medium"]').textContent()).trim(),
+      'tools',
+      'Single-tool model must display tools badge'
+    );
+
+    // Plain-text-only model -> 'no tools' badge
+    await page.click('[data-testid="test-tools-model-ag/gemini-4-hydrogen"]');
+    await page.waitForSelector('[data-testid="tools-status-ag/gemini-4-hydrogen"][data-tools-status="no_tools"]');
+    assert.equal(
+      (await page.locator('[data-testid="tools-status-ag/gemini-4-hydrogen"]').textContent()).trim(),
+      'no tools',
+      'Plain-text model must display no tools badge'
+    );
+
+    // Failing model -> 'err' badge
+    await page.click('[data-testid="test-tools-model-ag/gemini-3.8-flash"]');
+    await page.waitForSelector('[data-testid="tools-status-ag/gemini-3.8-flash"][data-tools-status="error"]');
+    assert.equal(
+      (await page.locator('[data-testid="tools-status-ag/gemini-3.8-flash"]').textContent()).trim(),
+      'err',
+      'Error tool probe must display err badge'
+    );
+
+    // Normal Ping endpoint must remain untouched when clicking Tools probes
+    assert.equal(recorded.modelTests.length, pingsBeforeTools, 'Tools probe must call /api/models/test-tools only, not /api/models/test');
+    assert.equal(recorded.modelToolTests.length, 4, 'Expected 4 calls to POST /api/models/test-tools');
+
+    // Focus tools badge -> WCAG 1.4.13 tooltip opens & Escape dismisses tooltip before menu
+    await page.locator('[data-testid="tools-status-ag/gemini-4-hydrogen-low"]').focus();
+    await page.waitForSelector('[data-testid="model-ping-tooltip"]');
+    const toolsTipText = await page.locator('[data-testid="model-ping-tooltip"]').textContent();
+    assert.ok(
+      toolsTipText.includes('Parallel tool calling supported') && toolsTipText.includes('echo_a, echo_b'),
+      `Unexpected Tools badge tooltip: ${toolsTipText}`
+    );
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-testid="model-ping-tooltip"]', { state: 'detached' });
+    assert.equal(await page.locator('[data-testid="model-selector-menu"]').isVisible(), true, 'First Escape must dismiss tools tooltip without closing menu');
+
+    // Close & reopen dropdown -> sessionStorage cache preserves tools badges with zero extra requests
+    const toolCallsBeforeReopen = recorded.modelToolTests.length;
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-testid="model-selector-menu"]', { state: 'detached' });
+    await page.locator('[data-testid="model-selector-trigger"]').first().click();
+    await page.waitForSelector('[data-testid="model-selector-menu"]');
+    assert.equal(
+      await page.locator('[data-testid="tools-status-ag/gemini-4-hydrogen-low"]').getAttribute('data-tools-status'),
+      'parallel',
+      'Cached parallel tools status must persist across dropdown reopens'
+    );
+    assert.equal(
+      await page.locator('[data-testid="tools-status-ag/gemini-4-hydrogen-medium"]').getAttribute('data-tools-status'),
+      'tools',
+      'Cached tools status must persist across dropdown reopens'
+    );
+    assert.equal(
+      await page.locator('[data-testid="tools-status-ag/gemini-4-hydrogen"]').getAttribute('data-tools-status'),
+      'no_tools',
+      'Cached no_tools status must persist across dropdown reopens'
+    );
+    assert.equal(
+      await page.locator('[data-testid="tools-status-ag/gemini-3.8-flash"]').getAttribute('data-tools-status'),
+      'error',
+      'Cached error tools status must persist across dropdown reopens'
+    );
+    assert.equal(recorded.modelToolTests.length, toolCallsBeforeReopen, 'Reopening dropdown must read tools cache without re-probing');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-testid="model-selector-menu"]', { state: 'detached' });
+    console.log('PASS [15/15]: AgentWorkplaceGraph preloads on idle & hover without Loading topology flash, and ModelSelector Tools probe renders parallel/tools/no tools/err badges with tooltip & sessionStorage persistence without closing dropdown');
 
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
-    console.log('ALL 14 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!');
+    console.log('ALL 15 PLAYWRIGHT E2E SCENARIOS PASSED WITH 0 PAGE/CONSOLE ERRORS!');
   } finally {
     if (browser) await browser.close();
     if (typeof backend.closeAllConnections === 'function') {

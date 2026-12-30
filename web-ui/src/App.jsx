@@ -37,7 +37,26 @@ import './index.css';
 const WorkspaceTreeDrawer = lazy(() => import('./components/WorkspaceTreeDrawer'));
 const SettingsModal = lazy(() => import('./components/SettingsModal'));
 const AgentWorkplaceModal = lazy(() => import('./components/AgentWorkplaceModal'));
-const AgentWorkplaceGraph = lazy(() => import('./components/AgentWorkplaceGraph'));
+let agentWorkplaceGraphPromise = null;
+let preloadedAgentWorkplaceGraph = null;
+const loadAgentWorkplaceGraph = () => {
+  if (!agentWorkplaceGraphPromise) {
+    agentWorkplaceGraphPromise = import('./components/AgentWorkplaceGraph')
+      .then((mod) => {
+        preloadedAgentWorkplaceGraph = mod.default;
+        return mod;
+      })
+      .catch((err) => {
+        agentWorkplaceGraphPromise = null;
+        throw err;
+      });
+  }
+  return agentWorkplaceGraphPromise;
+};
+const preloadAgentWorkplaceGraph = () => {
+  loadAgentWorkplaceGraph().catch(() => {});
+};
+const LazyAgentWorkplaceGraph = lazy(loadAgentWorkplaceGraph);
 
 const API_BASE = 'http://localhost:8000/api';
 
@@ -220,6 +239,20 @@ function App() {
   useEffect(() => {
     currentWorkspaceRef.current = currentWorkspace;
   }, [currentWorkspace]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    if (typeof window.requestIdleCallback === 'function') {
+      const idleId = window.requestIdleCallback(() => {
+        preloadAgentWorkplaceGraph();
+      }, { timeout: 1500 });
+      return () => window.cancelIdleCallback?.(idleId);
+    }
+    const timeoutId = window.setTimeout(() => {
+      preloadAgentWorkplaceGraph();
+    }, 800);
+    return () => window.clearTimeout(timeoutId);
+  }, []);
 
   useEffect(() => {
     const handleGlobalKeyDown = (e) => {
@@ -1514,6 +1547,9 @@ function App() {
               </button>
               <button
                 type="button"
+                data-testid="fleet-graph-tab"
+                onMouseEnter={preloadAgentWorkplaceGraph}
+                onFocus={preloadAgentWorkplaceGraph}
                 onClick={() => setMainView('graph')}
                 className={`flex items-center gap-1.5 px-2 sm:px-2.5 py-1 text-xs font-medium rounded-md transition-all cursor-pointer ${
                   mainView === 'graph'
@@ -1635,21 +1671,26 @@ function App() {
                 </div>
                 <div className="flex-1 overflow-hidden relative">
                   <Suspense fallback={<div className="w-full h-full flex items-center justify-center text-xs text-zinc-500">Loading topology...</div>}>
-                    <AgentWorkplaceGraph
-                      agents={agents}
-                      handleToggleEnabled={handleToggleEnabled}
-                      handleEditAgent={handleEditAgent}
-                      onSelectAgent={handleEditAgent}
-                      isExecuting={isTyping}
-                      activeAgentId={activeAgentId}
-                      activeAgentProgress={activeAgentProgress}
-                      peerDelegation={peerDelegation}
-                      liveStatus={liveStatus}
-                      liveTrace={liveTrace}
-                      pendingInterrupt={pendingInterrupt}
-                      onRespondInterrupt={handleResumeAction}
-                      onSelectArtifact={handleOpenArtifactFromTrace}
-                    />
+                    {(() => {
+                      const GraphComponent = preloadedAgentWorkplaceGraph || LazyAgentWorkplaceGraph;
+                      return (
+                        <GraphComponent
+                          agents={agents}
+                          handleToggleEnabled={handleToggleEnabled}
+                          handleEditAgent={handleEditAgent}
+                          onSelectAgent={handleEditAgent}
+                          isExecuting={isTyping}
+                          activeAgentId={activeAgentId}
+                          activeAgentProgress={activeAgentProgress}
+                          peerDelegation={peerDelegation}
+                          liveStatus={liveStatus}
+                          liveTrace={liveTrace}
+                          pendingInterrupt={pendingInterrupt}
+                          onRespondInterrupt={handleResumeAction}
+                          onSelectArtifact={handleOpenArtifactFromTrace}
+                        />
+                      );
+                    })()}
                   </Suspense>
                 </div>
               </div>
@@ -1674,6 +1715,8 @@ function App() {
                         </span>
                         <button
                           type="button"
+                          onMouseEnter={preloadAgentWorkplaceGraph}
+                          onFocus={preloadAgentWorkplaceGraph}
                           onClick={() => setMainView('graph')}
                           className="text-[11px] text-zinc-400 hover:text-zinc-200 font-medium cursor-pointer transition-colors"
                         >
