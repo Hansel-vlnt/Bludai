@@ -263,7 +263,7 @@ def extract_msg_tokens(response: Any, prompt_chars: int = 0) -> Dict[str, int]:
     inp = 0
     out = 0
     usage = getattr(response, "usage_metadata", None)
-    if isinstance(usage, dict):
+    if isinstance(usage, dict) and (usage.get("input_tokens") or usage.get("output_tokens")):
         inp = int(usage.get("input_tokens") or 0)
         out = int(usage.get("output_tokens") or 0)
     elif hasattr(response, "response_metadata") and isinstance(response.response_metadata, dict):
@@ -416,6 +416,29 @@ def resolve_agent_model(
             return sub_default
 
     return models_manager.get_best_default_model()
+
+
+def resolve_fallback_model(
+    config: AgentConfig,
+    *,
+    settings_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+) -> Optional[str]:
+    """
+    Resolve fallback model for an AgentConfig:
+    1. AgentConfig.llm.fallback_model (per-agent override)
+    2. Global settings `fallback_model`
+    3. None
+    """
+    configured = (config.llm.fallback_model or "").strip()
+    if configured and not is_deprecated_model(configured):
+        return configured
+
+    get_cfg = settings_fn or settings_manager.get_settings
+    global_fb = str((get_cfg() or {}).get("fallback_model") or "").strip()
+    if global_fb and not is_deprecated_model(global_fb):
+        return global_fb
+
+    return None
 
 
 @dataclass
@@ -651,7 +674,7 @@ class AgentRuntime:
             messages,
             role=bundle.config.name,
             model_id=model_id,
-            fallback_model=bundle.config.llm.fallback_model,
+            fallback_model=resolve_fallback_model(bundle.config, settings_fn=self._settings_fn),
             temperature=temperature,
             reasoning_effort=bundle.config.llm.reasoning_effort,
             timeout=float(bundle.config.guardrails.timeout_seconds),
@@ -1882,6 +1905,7 @@ class AgentRuntime:
                     "status": "skipped",
                     "sources_checked": 0,
                     "summary": "Citation verification skipped (execution cancelled).",
+                    "tokens": {"input": 0, "output": 0, "total": 0},
                 },
             )
             return {"needs_verification": False}
@@ -1913,6 +1937,7 @@ class AgentRuntime:
             f"[DRAFT ANSWER TO VERIFY]\n{final_draft}"
         )
 
+        verifier_tokens: Dict[str, int] = {"input": 0, "output": 0, "total": 0}
         try:
             model_id = resolve_agent_model(bundle.config, settings_fn=self._settings_fn)
             # Respect nullable temperature from bundle config (never force 0.0 in Python)
@@ -1925,6 +1950,10 @@ class AgentRuntime:
                 model_id=model_id,
                 temperature=bundle.config.llm.temperature,
                 tools=[],
+            )
+            verifier_tokens = extract_msg_tokens(
+                response,
+                prompt_chars=len(system_prompt) + len(user_prompt),
             )
             raw_verified = content_to_text(getattr(response, "content", "")).strip()
             verified_text, _ = extract_think_blocks(raw_verified)
@@ -1939,6 +1968,7 @@ class AgentRuntime:
                     "status": "error",
                     "sources_checked": len(sources),
                     "summary": summary,
+                    "tokens": dict(verifier_tokens),
                 },
             )
             emit_ev(
@@ -1946,7 +1976,7 @@ class AgentRuntime:
                 event_type="verifier_error",
                 node="citation_verifier",
                 content=summary,
-                metadata={"sources_count": len(sources)},
+                metadata={"sources_count": len(sources), "tokens": dict(verifier_tokens)},
             )
             return {"needs_verification": False}
 
@@ -1958,6 +1988,7 @@ class AgentRuntime:
                 "status": "completed",
                 "sources_checked": len(sources),
                 "summary": summary,
+                "tokens": dict(verifier_tokens),
             },
         )
         emit_ev(
@@ -1965,7 +1996,7 @@ class AgentRuntime:
             event_type="verifier_complete",
             node="citation_verifier",
             content=summary,
-            metadata={"sources_checked": len(sources)},
+            metadata={"sources_checked": len(sources), "tokens": dict(verifier_tokens)},
         )
 
         verified_msg = AIMessage(

@@ -1954,6 +1954,440 @@ class TestPhase3ServerAndVerifier(unittest.TestCase):
                 self.assertNotIn("BSA-brave-secret-111111", r_err.text)
                 self.assertIn("[REDACTED]", d_err["message"])
 
+    def test_19_v3_step1_cancelled_history_verifier_tokens_and_global_fallback(self):
+        """v3 Step 1: cancelled history reload, verifier_done tokens without double-counting, and global fallback_model."""
+        from bludai.api import server as srv
+        from bludai.core import settings_manager as sm_mod
+        from bludai.core.graph import build_graph
+        from bludai.core.run_manager import run_manager
+        from bludai.engine.loader import DEFAULT_AGENTS_DIR, AgentLoader
+        from bludai.engine.runtime import AgentRuntime, resolve_fallback_model
+
+        compiled = build_graph(checkpointer=self.checkpointer, store=self.store)
+
+        # --- Part A: Cancelled turn reload preserves cancelled=True, trace, duration, tokens ---
+        cancel_thread = "v3_s1_cancel_reload"
+        lead_call_count = 0
+
+        class _CancelAfterSubagentLead:
+            def bind_tools(self, _tools):
+                return self
+
+            def invoke(self, _messages):
+                nonlocal lead_call_count
+                lead_call_count += 1
+                if lead_call_count == 1:
+                    return AIMessage(
+                        content="<think>Delegating to inspect notes.py</think>",
+                        tool_calls=[
+                            {
+                                "id": "v3_s1_del",
+                                "name": "delegate_to_codebase_explorer",
+                                "args": {"objective": "Inspect notes.py", "max_tool_calls": 3},
+                            }
+                        ],
+                        usage_metadata={"input_tokens": 120, "output_tokens": 45, "total_tokens": 165},
+                    )
+                run_manager.cancel_run(cancel_thread)
+                return AIMessage(content="Should not leak after stop")
+
+        worker_llm = _ScriptedLLM(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": "v3_s1_rf", "name": "read_file", "args": {"filepath": "notes.py"}}],
+                    usage_metadata={"input_tokens": 400, "output_tokens": 50, "total_tokens": 450},
+                ),
+                AIMessage(
+                    content="notes.py defines greet().",
+                    usage_metadata={"input_tokens": 500, "output_tokens": 80, "total_tokens": 580},
+                ),
+            ]
+        )
+        lead_cancel_llm = _CancelAfterSubagentLead()
+
+        def _pick_cancel_llm(role=None, model_id=None, temperature=None, **kwargs):
+            return lead_cancel_llm if role == "LeadAgent" else worker_llm
+
+        with (
+            mock.patch("bludai.core.graph.app", compiled),
+            mock.patch("bludai.api.server.get_checkpointer", return_value=self.checkpointer),
+            mock.patch("bludai.api.server.session_manager", self.session_mgr),
+            mock.patch("bludai.engine.runtime.get_llm_client", side_effect=_pick_cancel_llm),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
+        ):
+            r_stream = self.client.post(
+                "/api/chat/stream",
+                json={
+                    "thread_id": cancel_thread,
+                    "message": "Inspect notes.py",
+                    "project_path": str(self.ws),
+                    "verify_citations": False,
+                },
+            )
+            self.assertEqual(r_stream.status_code, 200)
+
+            r_hist = self.client.get(f"/api/sessions/{cancel_thread}/history")
+            self.assertEqual(r_hist.status_code, 200)
+            hist_msgs = r_hist.json()["messages"]
+            self.assertEqual(len(hist_msgs), 2)
+            self.assertEqual(hist_msgs[0], {"role": "user", "content": "Inspect notes.py"})
+            reloaded = hist_msgs[1]
+            self.assertEqual(reloaded["role"], "assistant")
+            self.assertEqual(reloaded["content"], "")
+            self.assertIs(reloaded["cancelled"], True)
+            self.assertIsInstance(reloaded["trace"], dict)
+            self.assertEqual(len(reloaded["trace"]["subagents"]), 1)
+            self.assertIsInstance(reloaded["duration"], (int, float))
+            self.assertEqual(reloaded["tokens"], {"input": 1020, "output": 175, "total": 1195})
+
+        # --- Part B: Non-cancelled errors are NEVER mislabeled as cancelled=True; legacy cancelled rows still restore ---
+        non_cancel_thread = "v3_s1_non_cancel_err"
+        self.session_mgr.create_or_update_session(non_cancel_thread, "Err Test", "role", project_path=str(self.ws))
+        # Seed checkpointer state with 2 user turns and NO final_ai on either turn
+        fake_state = {
+            "channel_values": {
+                "messages": [
+                    HumanMessage(content="Turn 0 errored with partial trace"),
+                    HumanMessage(content="Turn 1 errored empty"),
+                    HumanMessage(content="Turn 2 legacy cancelled subagent"),
+                ],
+                "plan": [],
+                "artifacts": [],
+                "collected_sources": [],
+            }
+        }
+        self.session_mgr.save_turn_trace(
+            thread_id=non_cancel_thread,
+            turn_index=0,
+            user_message="Turn 0 errored with partial trace",
+            trace={
+                "plan": [],
+                "lead_thoughts": [],
+                "subagents": [{"subagent_id": "s1", "role": "Coder", "status": "error"}],
+                "verifier": None,
+            },
+            duration=1.2,
+            tokens={"input": 50, "output": 10, "total": 60},
+            cancelled=False,
+        )
+        self.session_mgr.save_turn_trace(
+            thread_id=non_cancel_thread,
+            turn_index=1,
+            user_message="Turn 1 errored empty",
+            trace=None,
+            duration=0.3,
+            tokens={"input": 0, "output": 0, "total": 0},
+            cancelled=False,
+        )
+        # Legacy DB row with cancelled=False column but subagent status="cancelled"
+        self.session_mgr.save_turn_trace(
+            thread_id=non_cancel_thread,
+            turn_index=2,
+            user_message="Turn 2 legacy cancelled subagent",
+            trace={
+                "plan": [],
+                "lead_thoughts": [],
+                "subagents": [{"subagent_id": "s2", "role": "Researcher", "status": "cancelled"}],
+                "verifier": None,
+            },
+            duration=2.5,
+            tokens={"input": 300, "output": 40, "total": 340},
+            cancelled=False,
+        )
+
+        class _StaticCP:
+            def get(self, _cfg):
+                return fake_state
+
+        with (
+            mock.patch("bludai.api.server.get_checkpointer", return_value=_StaticCP()),
+            mock.patch("bludai.api.server.session_manager", self.session_mgr),
+        ):
+            r_nc = self.client.get(f"/api/sessions/{non_cancel_thread}/history")
+            self.assertEqual(r_nc.status_code, 200)
+            nc_msgs = r_nc.json()["messages"]
+            # Turn 0: user + partial assistant (NOT cancelled)
+            self.assertEqual(nc_msgs[0]["role"], "user")
+            self.assertEqual(nc_msgs[1]["role"], "assistant")
+            self.assertNotIn("cancelled", nc_msgs[1])
+            self.assertEqual(nc_msgs[1]["tokens"], {"input": 50, "output": 10, "total": 60})
+            # Turn 1: user only (empty non-cancelled error skipped)
+            self.assertEqual(nc_msgs[2], {"role": "user", "content": "Turn 1 errored empty"})
+            # Turn 2: user + legacy cancelled assistant (cancelled=True derived from trace)
+            self.assertEqual(nc_msgs[3], {"role": "user", "content": "Turn 2 legacy cancelled subagent"})
+            self.assertEqual(nc_msgs[4]["role"], "assistant")
+            self.assertEqual(nc_msgs[4]["content"], "")
+            self.assertIs(nc_msgs[4]["cancelled"], True)
+            self.assertEqual(nc_msgs[4]["tokens"], {"input": 300, "output": 40, "total": 340})
+
+        # --- Part C: Verifier tokens in verifier_done & trace.verifier without double-counting ---
+        ver_thread = "v3_s1_verifier_tokens"
+        lead_ver_llm = _ScriptedLLM(
+            [
+                AIMessage(
+                    content="<think>Need to inspect notes.py</think>",
+                    tool_calls=[
+                        {
+                            "id": "v3_ver_del",
+                            "name": "delegate_to_codebase_explorer",
+                            "args": {"objective": "Read notes.py", "max_tool_calls": 3},
+                        }
+                    ],
+                    usage_metadata={"input_tokens": 100, "output_tokens": 40, "total_tokens": 140},
+                ),
+                AIMessage(
+                    content="notes.py defines greet().",
+                    usage_metadata={"input_tokens": 150, "output_tokens": 50, "total_tokens": 200},
+                ),
+            ]
+        )
+        worker_ver_llm = _ScriptedLLM(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": "v3_ver_rf", "name": "read_file", "args": {"filepath": "notes.py"}}],
+                    usage_metadata={"input_tokens": 200, "output_tokens": 30, "total_tokens": 230},
+                ),
+                AIMessage(
+                    content="Found greet() at notes.py:L1-L3.",
+                    usage_metadata={"input_tokens": 100, "output_tokens": 30, "total_tokens": 130},
+                ),
+            ]
+        )
+        verifier_ok_llm = _ScriptedLLM(
+            [
+                AIMessage(
+                    content="Verified: `notes.py:L1-L3` defines `greet()`.",
+                    usage_metadata={"input_tokens": 200, "output_tokens": 70, "total_tokens": 270},
+                )
+            ]
+        )
+
+        def _pick_ver_llm(role=None, model_id=None, temperature=None, **kwargs):
+            if role == "LeadAgent":
+                return lead_ver_llm
+            if role == "Verifier":
+                return verifier_ok_llm
+            return worker_ver_llm
+
+        with (
+            mock.patch("bludai.core.graph.app", compiled),
+            mock.patch("bludai.api.server.get_checkpointer", return_value=self.checkpointer),
+            mock.patch("bludai.api.server.session_manager", self.session_mgr),
+            mock.patch("bludai.engine.runtime.get_llm_client", side_effect=_pick_ver_llm),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
+        ):
+            r_ver = self.client.post(
+                "/api/chat/stream",
+                json={
+                    "thread_id": ver_thread,
+                    "message": "Check greet in notes.py",
+                    "project_path": str(self.ws),
+                    "verify_citations": True,
+                },
+            )
+            self.assertEqual(r_ver.status_code, 200)
+            ver_evs = _parse_sse_events(r_ver.text)
+            vd_ev = next(e for e in ver_evs if (e.get("event") or e.get("type")) == "verifier_done")
+            self.assertEqual(vd_ev["status"], "completed")
+            self.assertEqual(vd_ev["tokens"], {"input": 200, "output": 70, "total": 270})
+
+            done_ver = next(e for e in ver_evs if e.get("type") == "done")
+            self.assertEqual(
+                done_ver["trace"]["verifier"]["tokens"],
+                {"input": 200, "output": 70, "total": 270},
+            )
+            # Lead (100+150 / 40+50) + Worker (200+100 / 30+30) + Verifier (200 / 70) => 750 / 220 / 970 (no double count!)
+            self.assertEqual(done_ver["tokens"], {"input": 750, "output": 220, "total": 970})
+
+            r_vhist = self.client.get(f"/api/sessions/{ver_thread}/history")
+            self.assertEqual(r_vhist.status_code, 200)
+            v_assistant = r_vhist.json()["messages"][1]
+            self.assertEqual(
+                v_assistant["trace"]["verifier"]["tokens"],
+                {"input": 200, "output": 70, "total": 270},
+            )
+            self.assertEqual(v_assistant["tokens"], {"input": 750, "output": 220, "total": 970})
+
+        # Part C2: Verifier fail-open (empty response with usage_metadata) still emits error + tokens and folds once
+        ver_err_thread = "v3_s1_verifier_err_tokens"
+        lead_ver_err_llm = _ScriptedLLM(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "v3_verr_del",
+                            "name": "delegate_to_codebase_explorer",
+                            "args": {"objective": "Read notes.py", "max_tool_calls": 3},
+                        }
+                    ],
+                    usage_metadata={"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+                ),
+                AIMessage(
+                    content="Draft reply from Lead.",
+                    usage_metadata={"input_tokens": 120, "output_tokens": 30, "total_tokens": 150},
+                ),
+            ]
+        )
+        worker_ver_err_llm = _ScriptedLLM(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": "v3_verr_rf", "name": "read_file", "args": {"filepath": "notes.py"}}],
+                    usage_metadata={"input_tokens": 80, "output_tokens": 10, "total_tokens": 90},
+                ),
+                AIMessage(
+                    content="notes.py read ok.",
+                    usage_metadata={"input_tokens": 60, "output_tokens": 10, "total_tokens": 70},
+                ),
+            ]
+        )
+        verifier_empty_llm = _ScriptedLLM(
+            [AIMessage(content="", usage_metadata={"input_tokens": 180, "output_tokens": 5, "total_tokens": 185})]
+        )
+
+        def _pick_ver_err_llm(role=None, model_id=None, temperature=None, **kwargs):
+            if role == "LeadAgent":
+                return lead_ver_err_llm
+            if role == "Verifier":
+                return verifier_empty_llm
+            return worker_ver_err_llm
+
+        with (
+            mock.patch("bludai.core.graph.app", compiled),
+            mock.patch("bludai.api.server.get_checkpointer", return_value=self.checkpointer),
+            mock.patch("bludai.api.server.session_manager", self.session_mgr),
+            mock.patch("bludai.engine.runtime.get_llm_client", side_effect=_pick_ver_err_llm),
+            mock.patch("bludai.engine.runtime.emit_semantic_event"),
+        ):
+            r_ve = self.client.post(
+                "/api/chat/stream",
+                json={
+                    "thread_id": ver_err_thread,
+                    "message": "Check notes.py error path",
+                    "project_path": str(self.ws),
+                    "verify_citations": True,
+                },
+            )
+            self.assertEqual(r_ve.status_code, 200)
+            ve_evs = _parse_sse_events(r_ve.text)
+            vd_err = next(e for e in ve_evs if (e.get("event") or e.get("type")) == "verifier_done")
+            self.assertEqual(vd_err["status"], "error")
+            self.assertEqual(vd_err["tokens"], {"input": 180, "output": 5, "total": 185})
+            done_ve = next(e for e in ve_evs if e.get("type") == "done")
+            self.assertEqual(done_ve["reply"], "Draft reply from Lead.")
+            # Lead (220/50) + Worker (140/20) + Verifier fail-open (180/5) => 540 / 75 / 615
+            self.assertEqual(done_ve["tokens"], {"input": 540, "output": 75, "total": 615})
+
+        # Part C3: Verifier skipped on cancel emits zeroed tokens dict
+        skipped_events = []
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        rt_skip = AgentRuntime()
+        with mock.patch("bludai.engine.runtime.get_stream_writer_safe", return_value=skipped_events.append):
+            rt_skip.run_post_processor(
+                {
+                    "verify_citations": True,
+                    "final_draft": "Some draft.",
+                    "collected_sources": [{"type": "file", "ref": "notes.py:L1", "title": "notes.py"}],
+                    "artifacts": [],
+                },
+                config={"configurable": {"thread_id": "v3_s1_ver_skip", "cancel_event": cancel_ev}},
+            )
+        vd_skip = next(e for e in skipped_events if e.get("event") == "verifier_done")
+        self.assertEqual(vd_skip["status"], "skipped")
+        self.assertEqual(vd_skip["tokens"], {"input": 0, "output": 0, "total": 0})
+
+        # --- Part D: Global fallback_model setting + precedence + repo portability ---
+        fake_env = self.tmp / ".env.v3_s1"
+        fake_json = self.tmp / ".bludai_settings.v3_s1.json"
+        fake_env.write_text('NINE_ROUTER_API_KEY="sk-v3-step1-test"\n', encoding="utf-8")
+        fake_json.write_text(json.dumps({"default_model": "ag/gemini-4-hydrogen"}), encoding="utf-8")
+
+        with (
+            mock.patch.object(sm_mod, "ENV_FILE", str(fake_env)),
+            mock.patch.object(sm_mod, "SETTINGS_FILE", str(fake_json)),
+        ):
+            iso_sm = sm_mod.SettingsManager()
+            with mock.patch.object(srv, "settings_manager", iso_sm):
+                r_get0 = self.client.get("/api/settings")
+                self.assertEqual(r_get0.status_code, 200)
+                self.assertEqual(r_get0.json().get("fallback_model"), "")
+
+                r_set = self.client.post("/api/settings", json={"fallback_model": "ag/global-fallback"})
+                self.assertEqual(r_set.status_code, 200)
+                self.assertEqual(r_set.json()["settings"]["fallback_model"], "ag/global-fallback")
+
+                r_clear = self.client.post("/api/settings", json={"fallback_model": None})
+                self.assertEqual(r_clear.status_code, 200)
+                self.assertEqual(r_clear.json()["settings"]["fallback_model"], "")
+
+        # Runtime precedence: bundle.config.llm.fallback_model -> global settings.fallback_model -> None
+        iso_agents_dir = self.tmp / "v3_s1_agents"
+        shutil.copytree(DEFAULT_AGENTS_DIR, iso_agents_dir)
+        loader = AgentLoader(agents_dir=iso_agents_dir, auto_load=True)
+        researcher_bundle = loader.get("researcher")
+        self.assertIsNotNone(researcher_bundle)
+        self.assertIsNone(researcher_bundle.config.llm.fallback_model)
+
+        self.assertEqual(
+            resolve_fallback_model(researcher_bundle.config, settings_fn=lambda: {"fallback_model": "ag/global-fb"}),
+            "ag/global-fb",
+        )
+        self.assertIsNone(
+            resolve_fallback_model(researcher_bundle.config, settings_fn=lambda: {"fallback_model": ""})
+        )
+        pinned_bundle_cfg = researcher_bundle.config.model_copy(
+            update={"llm": researcher_bundle.config.llm.model_copy(update={"fallback_model": "ag/agent-fb"})}
+        )
+        self.assertEqual(
+            resolve_fallback_model(pinned_bundle_cfg, settings_fn=lambda: {"fallback_model": "ag/global-fb"}),
+            "ag/agent-fb",
+        )
+
+        # End-to-end runtime failover using global fallback_model when primary fails
+        attempted_models = []
+
+        class _FailPrimarySucceedFallback:
+            def __init__(self, mid):
+                self.mid = mid
+
+            def bind_tools(self, _tools):
+                return self
+
+            def invoke(self, _msgs):
+                attempted_models.append(self.mid)
+                if self.mid == "ag/broken-primary":
+                    raise RuntimeError("503 primary down")
+                return AIMessage(content=f"Recovered via {self.mid}")
+
+        rt = AgentRuntime(
+            loader=loader,
+            client_factory=lambda role=None, model_id=None, temperature=None, **kw: _FailPrimarySucceedFallback(model_id),
+            settings_fn=lambda: {"fallback_model": "ag/global-backup"},
+        )
+        resp, used_model, used_fb = rt._invoke_step_llm(
+            messages=[HumanMessage(content="ping")],
+            bundle=researcher_bundle,
+            model_id="ag/broken-primary",
+            temperature=None,
+            tools=[],
+        )
+        self.assertTrue(used_fb)
+        self.assertEqual(used_model, "ag/global-backup")
+        self.assertEqual(resp.content, "Recovered via ag/global-backup")
+        self.assertEqual(attempted_models[-1], "ag/global-backup")
+
+        # Repo portability check: no built-in agents/*/config.json hardcodes a fallback_model
+        for cfg_path in sorted(DEFAULT_AGENTS_DIR.glob("*/config.json")):
+            cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertIsNone(
+                cfg_data.get("llm", {}).get("fallback_model"),
+                f"{cfg_path} must keep llm.fallback_model=null for portability",
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

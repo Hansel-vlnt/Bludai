@@ -117,6 +117,7 @@ class SettingsRequest(BaseModel):
     nine_router_base_url: Optional[str] = None
     default_model: Optional[str] = None
     subagent_model: Optional[str] = None
+    fallback_model: Optional[str] = None
     default_temperature: Optional[float] = None
     max_tokens: Optional[int] = None
     system_instructions: Optional[str] = None
@@ -294,28 +295,54 @@ def expand_file_mentions(message: str, active_path: str) -> Tuple[str, List[str]
     return expanded, attached_paths, warnings
 
 
+def _normalize_tokens_dict(raw: Any) -> Dict[str, int]:
+    if not isinstance(raw, dict):
+        return {"input": 0, "output": 0, "total": 0}
+    inp = max(0, int(raw.get("input") or 0))
+    out = max(0, int(raw.get("output") or 0))
+    tot = max(0, int(raw.get("total") or (inp + out)))
+    if tot == 0 and (inp > 0 or out > 0):
+        tot = inp + out
+    return {"input": inp, "output": out, "total": tot}
+
+
 def extract_or_estimate_tokens(
     messages: List[Any],
     start_idx: int = 0,
     prompt_text: str = "",
     reply_text: str = "",
     subagent_tokens: Optional[List[Dict[str, int]]] = None,
+    verifier_tokens: Optional[Dict[str, int]] = None,
 ) -> Dict[str, int]:
     input_tokens = 0
     output_tokens = 0
+    has_verified_msg = False
+    verifier_counted_in_messages = False
     for msg in messages[start_idx:]:
         if isinstance(msg, AIMessage):
+            is_verified_msg = bool((getattr(msg, "additional_kwargs", None) or {}).get("verified"))
+            if is_verified_msg:
+                has_verified_msg = True
             usage = getattr(msg, "usage_metadata", None)
             if isinstance(usage, dict) and (usage.get("input_tokens") or usage.get("output_tokens")):
                 input_tokens += int(usage.get("input_tokens") or 0)
                 output_tokens += int(usage.get("output_tokens") or 0)
+                if is_verified_msg:
+                    verifier_counted_in_messages = True
             elif hasattr(msg, "response_metadata") and isinstance(msg.response_metadata, dict) and "token_usage" in msg.response_metadata:
                 tu = msg.response_metadata["token_usage"] or {}
-                input_tokens += int(tu.get("prompt_tokens") or 0)
-                output_tokens += int(tu.get("completion_tokens") or 0)
+                t_in = int(tu.get("prompt_tokens") or 0)
+                t_out = int(tu.get("completion_tokens") or 0)
+                if t_in or t_out:
+                    input_tokens += t_in
+                    output_tokens += t_out
+                    if is_verified_msg:
+                        verifier_counted_in_messages = True
 
     # Fallback to character estimation (~4 chars/token) if provider omits token usage
+    used_char_fallback = False
     if (input_tokens + output_tokens) == 0:
+        used_char_fallback = True
         p_len = 0
         for msg in messages[:start_idx]:
             p_len += len(str(getattr(msg, "content", "")))
@@ -345,6 +372,17 @@ def extract_or_estimate_tokens(
             else:
                 input_tokens += st_in
                 output_tokens += st_out
+
+    # Fold verifier tokens only when not already accounted for via verified AIMessage in messages
+    if isinstance(verifier_tokens, dict):
+        v_norm = _normalize_tokens_dict(verifier_tokens)
+        already_accounted = verifier_counted_in_messages or (used_char_fallback and has_verified_msg)
+        if v_norm["total"] > 0 and not already_accounted:
+            if v_norm["input"] == 0 and v_norm["output"] == 0:
+                input_tokens += v_norm["total"]
+            else:
+                input_tokens += v_norm["input"]
+                output_tokens += v_norm["output"]
 
     return {"input": input_tokens, "output": output_tokens, "total": input_tokens + output_tokens}
 
@@ -579,13 +617,31 @@ class _TurnTraceBuilder:
                 "status": "running",
                 "sources_checked": int(payload.get("sources_count") or 0),
                 "summary": "",
+                "tokens": {"input": 0, "output": 0, "total": 0},
             }
         elif ev == "verifier_done":
             self.verifier = {
                 "status": str(payload.get("status") or "completed"),
                 "sources_checked": int(payload.get("sources_checked") or 0),
                 "summary": str(payload.get("summary") or ""),
+                "tokens": _normalize_tokens_dict(payload.get("tokens")),
             }
+
+    def mark_cancelled(self) -> None:
+        for sid in self._subagent_order:
+            sub = self._subagents[sid]
+            if sub.get("status") == "running":
+                sub["status"] = "cancelled"
+            for tool in sub.get("tools") or []:
+                if isinstance(tool, dict) and tool.get("status") == "running":
+                    tool["status"] = "cancelled"
+        if isinstance(self.verifier, dict) and self.verifier.get("status") == "running":
+            self.verifier["status"] = "skipped"
+
+    def verifier_tokens(self) -> Optional[Dict[str, int]]:
+        if isinstance(self.verifier, dict) and isinstance(self.verifier.get("tokens"), dict):
+            return _normalize_tokens_dict(self.verifier["tokens"])
+        return None
 
     def accumulated_subagent_tokens(self) -> List[Dict[str, int]]:
         collected: List[Dict[str, int]] = []
@@ -984,15 +1040,18 @@ def _stream_graph_events(
                 prompt_text=user_message_for_trace,
                 reply_text=final_reply,
                 subagent_tokens=new_sub_tokens,
+                verifier_tokens=trace_builder.verifier_tokens(),
             )
 
+            if was_cancelled:
+                trace_builder.mark_cancelled()
             trace = trace_builder.build()
             legacy_thinking = trace_to_legacy_thinking(trace)
             plan = channel_values.get("plan") or (trace["plan"] if trace else [])
             artifacts = _dedupe_list(list(channel_values.get("artifacts") or []))
             sources = _dedupe_sources(list(channel_values.get("collected_sources") or []))
 
-            if not was_cancelled or final_reply or trace or tokens.get("total", 0) > 0:
+            if was_cancelled or final_reply or trace or tokens.get("total", 0) > 0:
                 session_manager.save_turn_trace(
                     thread_id=thread_id,
                     turn_index=turn_index,
@@ -1000,6 +1059,7 @@ def _stream_graph_events(
                     trace=trace,
                     duration=duration,
                     tokens=tokens,
+                    cancelled=was_cancelled,
                 )
 
             if was_cancelled and not emitted_cancelled_event:
@@ -1399,6 +1459,49 @@ def set_role_model(req: RoleAssignmentRequest):
 # History Reconstruction & Chat / Stream / Resume / Stop Endpoints
 # ---------------------------------------------------------------------------
 
+def _is_trace_row_cancelled(trace_row: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(trace_row, dict):
+        return False
+    if trace_row.get("cancelled"):
+        return True
+    trace_obj = trace_row.get("trace")
+    if not isinstance(trace_obj, dict):
+        return False
+    if trace_obj.get("cancelled"):
+        return True
+    for sub in trace_obj.get("subagents") or []:
+        if isinstance(sub, dict) and sub.get("status") == "cancelled":
+            return True
+    ver = trace_obj.get("verifier")
+    if isinstance(ver, dict) and ver.get("status") == "skipped" and "cancelled" in str(ver.get("summary") or "").lower():
+        return True
+    return False
+
+
+def _build_history_item_from_trace(trace_row: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not isinstance(trace_row, dict):
+        return None
+    trace_obj = trace_row.get("trace")
+    is_cancelled = _is_trace_row_cancelled(trace_row)
+    if not is_cancelled and trace_obj is None:
+        return None
+
+    item: Dict[str, Any] = {
+        "role": "assistant",
+        "content": "",
+        "trace": trace_obj,
+        "duration": trace_row.get("duration"),
+        "tokens": _normalize_tokens_dict(trace_row.get("tokens")),
+    }
+    if is_cancelled:
+        item["cancelled"] = True
+    if trace_obj is not None:
+        legacy_th = trace_to_legacy_thinking(trace_obj)
+        if legacy_th:
+            item["thinking"] = legacy_th
+    return item
+
+
 @app.get("/api/sessions/{thread_id}/history")
 def get_session_history(thread_id: str):
     checkpointer = get_checkpointer()
@@ -1409,7 +1512,10 @@ def get_session_history(thread_id: str):
     session_title = session.get("title", "") if session else ""
     session_project_path = session.get("project_path") if session else None
 
-    if not state:
+    saved_traces = session_manager.get_turn_traces(thread_id)
+    traces_by_turn = {int(t["turn_index"]): t for t in saved_traces}
+
+    if not state and not saved_traces:
         return {
             "messages": [],
             "mode": session_mode,
@@ -1420,10 +1526,8 @@ def get_session_history(thread_id: str):
             "sources": [],
         }
 
-    channel_values = state.get("channel_values", {})
+    channel_values = state.get("channel_values", {}) if isinstance(state, dict) else {}
     raw_messages = channel_values.get("messages", [])
-    saved_traces = session_manager.get_turn_traces(thread_id)
-    traces_by_turn = {int(t["turn_index"]): t for t in saved_traces}
 
     # Group messages cleanly into (user_msg, turn_subsequent_messages) turns
     turns: List[Tuple[HumanMessage, List[Any]]] = []
@@ -1457,14 +1561,19 @@ def get_session_history(thread_id: str):
                     final_ai = m
                     break
 
+        trace_row = traces_by_turn.get(turn_idx)
         if final_ai is None:
+            restored = _build_history_item_from_trace(trace_row)
+            if restored is not None:
+                formatted_msgs.append(restored)
             continue
 
         reply_text, inline_think = extract_think_blocks(_content_to_text(final_ai.content))
         item: Dict[str, Any] = {"role": "assistant", "content": reply_text}
 
-        trace_row = traces_by_turn.get(turn_idx)
         if trace_row is not None:
+            if _is_trace_row_cancelled(trace_row):
+                item["cancelled"] = True
             trace_obj = trace_row.get("trace")
             if trace_obj is not None:
                 item["trace"] = trace_obj
@@ -1495,6 +1604,18 @@ def get_session_history(thread_id: str):
                 item["thinking"] = "\n\n---\n\n".join(legacy_thoughts)
 
         formatted_msgs.append(item)
+
+    # Restore trailing cancelled/partial turns aborted before checkpointer committed HumanMessage
+    for trace_row in saved_traces:
+        if int(trace_row["turn_index"]) < len(turns):
+            continue
+        restored = _build_history_item_from_trace(trace_row)
+        if restored is None:
+            continue
+        user_msg_txt = str(trace_row.get("user_message") or "").strip()
+        if user_msg_txt:
+            formatted_msgs.append({"role": "user", "content": user_msg_txt})
+        formatted_msgs.append(restored)
 
     return {
         "messages": formatted_msgs,
@@ -1599,8 +1720,11 @@ def chat(req: ChatRequest):
             prompt_text=expanded_msg,
             reply_text=final_reply,
             subagent_tokens=new_sub_tokens,
+            verifier_tokens=trace_builder.verifier_tokens(),
         )
         duration = round(time.time() - start_time, 2)
+        if was_cancelled:
+            trace_builder.mark_cancelled()
         trace = trace_builder.build()
         legacy_thinking = trace_to_legacy_thinking(trace)
 
@@ -1611,6 +1735,7 @@ def chat(req: ChatRequest):
             trace=trace,
             duration=duration,
             tokens=tokens,
+            cancelled=was_cancelled,
         )
 
         return {

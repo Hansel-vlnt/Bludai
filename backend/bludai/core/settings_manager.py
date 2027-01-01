@@ -15,6 +15,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "nine_router_base_url": "http://localhost:20128/v1",
     "default_model": "ag/gemini-4-hydrogen",
     "subagent_model": "",
+    "fallback_model": "",
     "default_temperature": 0.5,
     "max_tokens": 4096,
     "system_instructions": "You are Bludai, an elite autonomous AI software engineer and terminal assistant. Provide clean, modular, and robust code. Think step-by-step and maintain clarity. When reasoning through problems, formulating architectures, or planning solutions, wrap your preliminary thought process and internal monologue inside <think>...</think> tags before providing your final response.",
@@ -246,6 +247,9 @@ class SettingsManager:
             if is_deprecated_model(settings.get("subagent_model")):
                 settings["subagent_model"] = ""
                 healed = True
+            if is_deprecated_model(settings.get("fallback_model")):
+                settings["fallback_model"] = ""
+                healed = True
 
         if healed:
             self.settings = settings
@@ -296,6 +300,8 @@ class SettingsManager:
     def update_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
         for k, v in updates.items():
             if k in DEFAULT_SETTINGS and not k.endswith("api_key"):
+                if k in ("subagent_model", "fallback_model"):
+                    v = str(v or "").strip()
                 self.settings[k] = v
         self.save_settings()
         return dict(self.settings)

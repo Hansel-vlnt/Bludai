@@ -40,10 +40,15 @@ class SessionManager:
                     trace_json TEXT,
                     duration REAL,
                     tokens_json TEXT,
+                    cancelled INTEGER DEFAULT 0,
                     created_at TIMESTAMP
                 )
                 """
             )
+            try:
+                conn.execute("ALTER TABLE turn_traces ADD COLUMN cancelled INTEGER DEFAULT 0")
+            except Exception:
+                pass
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_turn_traces_thread
@@ -136,6 +141,7 @@ class SessionManager:
         trace: Optional[Dict[str, Any]],
         duration: Optional[float],
         tokens: Optional[Dict[str, Any]],
+        cancelled: bool = False,
     ) -> None:
         now = datetime.datetime.now().isoformat()
         trace_json = json.dumps(trace) if trace is not None else None
@@ -148,9 +154,9 @@ class SessionManager:
             conn.execute(
                 """
                 INSERT INTO turn_traces (
-                    thread_id, turn_index, user_message, trace_json, duration, tokens_json, created_at
+                    thread_id, turn_index, user_message, trace_json, duration, tokens_json, cancelled, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     thread_id,
@@ -159,6 +165,7 @@ class SessionManager:
                     trace_json,
                     float(duration) if duration is not None else None,
                     tokens_json,
+                    1 if cancelled else 0,
                     now,
                 ),
             )
@@ -169,7 +176,7 @@ class SessionManager:
             cur = conn.cursor()
             cur.execute(
                 """
-                SELECT id, thread_id, turn_index, user_message, trace_json, duration, tokens_json, created_at
+                SELECT id, thread_id, turn_index, user_message, trace_json, duration, tokens_json, cancelled, created_at
                 FROM turn_traces
                 WHERE thread_id = ?
                 ORDER BY turn_index ASC, id ASC
@@ -179,6 +186,7 @@ class SessionManager:
             rows = []
             for row in cur.fetchall():
                 item = dict(row)
+                item["cancelled"] = bool(item.get("cancelled"))
                 raw_trace = item.pop("trace_json", None)
                 raw_tokens = item.pop("tokens_json", None)
                 try:
