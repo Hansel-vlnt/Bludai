@@ -2,6 +2,7 @@ from typing import List, Dict, Any, Literal, Optional
 from langchain_core.tools import BaseTool
 
 from bludai.tools.file_tools import create_file, read_file, replace_content, list_dir, grep_search
+from bludai.tools.git_tools import git_diff, git_log_recent, git_status
 from bludai.tools.shell_tools import run_terminal_command
 from bludai.tools.vector_tools import semantic_code_search, index_project_codebase
 from bludai.tools.web_tools import web_search, web_fetch
@@ -18,6 +19,9 @@ ALL_TOOLS: Dict[str, BaseTool] = {
     "replace_content": replace_content,
     "list_dir": list_dir,
     "grep_search": grep_search,
+    "git_status": git_status,
+    "git_diff": git_diff,
+    "git_log_recent": git_log_recent,
     "run_terminal_command": run_terminal_command,
     "semantic_code_search": semantic_code_search,
     "index_project_codebase": index_project_codebase,
@@ -68,6 +72,30 @@ TOOL_METADATA: List[Dict[str, Any]] = [
         "name": "Grep Code Search",
         "category": "Codebase Search",
         "description": "Search workspace files using regular expressions and file globs.",
+        "risk": "low",
+        "privilege": "read_only",
+    },
+    {
+        "id": "git_status",
+        "name": "Git Status",
+        "category": "Git",
+        "description": "Show compact branch and working-tree status jailed to the active workspace.",
+        "risk": "low",
+        "privilege": "read_only",
+    },
+    {
+        "id": "git_diff",
+        "name": "Git Diff",
+        "category": "Git",
+        "description": "Inspect bounded unstaged or staged unified diffs in the active workspace without dumping binaries.",
+        "risk": "low",
+        "privilege": "read_only",
+    },
+    {
+        "id": "git_log_recent",
+        "name": "Git Recent Log",
+        "category": "Git",
+        "description": "Inspect recent oneline commit history (up to 25 commits) scoped to the active workspace.",
         "risk": "low",
         "privilege": "read_only",
     },

@@ -39,6 +39,8 @@
       "list_dir",
       "grep_search",
       "read_file",
+      "git_status",
+      "git_diff",
       "create_file",
       "replace_content",
       "run_terminal_command",

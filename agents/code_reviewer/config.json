@@ -38,6 +38,8 @@
       "list_dir",
       "grep_search",
       "read_file",
+      "git_status",
+      "git_diff",
       "write_artifact",
       "read_artifact"
     ],

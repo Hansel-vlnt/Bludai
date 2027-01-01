@@ -179,7 +179,18 @@ Focused 5-step upgrade plan closing the real architectural gaps identified again
   - `git status -s` / `git check-ignore -v`: Clean backend-only diff (`backend/bludai/api/server.py`, `backend/bludai/core/session_manager.py`, `backend/bludai/core/settings_manager.py`, `backend/bludai/engine/runtime.py`, `backend/tests/test_phase3_server.py`, `docs/agent-engine/plan_v3_multiagent.md`); `.env`, `.bludai_settings.json`, `.bludai_roles.json`, `.bludai_agents.json`, `graphify-out/`, and `web-ui/dist/` confirmed gitignored; `web-ui/` untouched.
 
 ### Step 2 — Native Git / Diff Tools
-- **Status:** Pending
+- **Status:** `[BE]` Committed & Pushed
+- **[BE] Commit:** `Git update`
+- **[BE] Changed Files:**
+  - `backend/bludai/tools/git_tools.py` [NEW]: Added read-only `git_status`, `git_diff`, and `git_log_recent` tools jailed via `safe_join_and_resolve` to the active workspace, executing `git --no-pager` with `shell=False`, `--` pathspec separator, `--no-ext-diff`/`--no-textconv` binary/hook safety, `GIT_TERMINAL_PROMPT=0`, 15s timeout, 12,000-char output truncation with narrowing guidance, `--max-count` capped at 25, and clear non-git workspace errors.
+  - `backend/bludai/tools/registry.py`: Registered `git_status`, `git_diff`, and `git_log_recent` in `ALL_TOOLS` and `TOOL_METADATA` (`privilege: "read_only"`, category `"Git"`).
+  - `agents/code_reviewer/config.json` & `agents/code_reviewer/prompt.md`: Wired `git_status` and `git_diff` into `allowed_tools` with concise diff-first review guidance.
+  - `agents/coder/config.json` & `agents/coder/prompt.md`: Wired `git_status` and `git_diff` into `allowed_tools` with edit-review verification guidance (`agents/lead_orchestrator/config.json` kept minimal).
+  - `backend/tests/test_git_tools.py` [NEW]: Added 8 unit tests covering clean/dirty/scoped status, unstaged/staged/scoped/binary diffs, log history + `--max-count=25` cap, path-traversal blocking, non-git workspace errors, truncation cap + guidance, `shell=False` + `--output=...` option-injection safety, and registry/bundle wiring.
+- **[BE] Verification:**
+  - `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v`: **PASS** (`Ran 88 tests in 10.317s — OK`, `exit 0`).
+  - `cd d:\Bludai; graphify update .`: **PASS** (`exit 0`).
+  - `git status -s` / `git check-ignore -v`: Scoped strictly to `backend/bludai/tools/{git_tools.py,registry.py}`, `backend/tests/test_git_tools.py`, `agents/{code_reviewer,coder}/{config.json,prompt.md}`, and `docs/agent-engine/plan_v3_multiagent.md`; secrets, `.bludai*`, `graphify-out/`, and `web-ui/dist/` gitignored; `web-ui/` untouched.
 
 ### Step 3 — MCP Client Support
 - **Status:** Pending
