@@ -225,4 +225,29 @@ Focused 5-step upgrade plan closing the real architectural gaps identified again
   - `git status -s` / `git check-ignore -v`: Scoped strictly to `agents/lead_orchestrator/prompt.md`, `backend/bludai/{core/graph.py,core/state.py,engine/context_manager.py,engine/runtime.py,schemas/agent_config.py,schemas/contracts.py}`, `backend/tests/test_context_compaction.py`, and `docs/agent-engine/plan_v3_multiagent.md`; secrets, `.bludai*`, `graphify-out/`, and `web-ui/dist/` gitignored; `web-ui/` untouched.
 
 ### Step 5 — Live Trajectory Eval CLI & Worktree Spec
-- **Status:** Pending
+- **Status:** `[BE]` Committed & Pushed
+- **[BE] Commit:** `update workspace`
+- **[BE] Changed Files:**
+  - `backend/scripts/eval_agents.py` [NEW]: Standalone trajectory eval CLI (`--models`, `--tasks`, `--dry-run`, `--out`) using stdlib + existing backend deps only; creates and tears down an isolated temporary git fixture workspace (`src/auth.py` with an unstaged security regression, `src/billing.py`, `src/storage.py`) so evals never mutate `d:\Bludai`; evaluates 5 deterministic tasks (`direct`, `lookup`, `parallel`, `git_review`, `web_cite`) with objective scoring (`pass`, `subagents_spawned`, `parallel_fanout`, `budget_reached_count`, `tool_calls`, `latency_s`, `input_tokens`, `output_tokens`, `verifier_tokens`) and Markdown/JSON report output.
+  - `backend/tests/test_eval_agents.py` [NEW]: Added 4 unit tests covering isolated dirty git fixture creation, objective trajectory scoring pass/fail boundaries across all 5 tasks (including destructive shell detection), `--dry-run` CLI + Markdown report rendering + invalid task exit code `2`, and mocked live runner collection of `parallel_fanout`, `tools_used`, and `verifier_tokens`.
+- **[BE] Verification:**
+  - `cd d:\Bludai; $env:PYTHONIOENCODING="utf-8"; .\backend\.venv\Scripts\python.exe backend\scripts\eval_agents.py --dry-run`: **PASS** (`5/5` tasks passed, `100.0%`, `DRYRUN_EXIT=0`, zero API calls).
+  - `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v`: **PASS** (`Ran 99 tests in 15.230s — OK`, `UNITTEST_EXIT=0`).
+  - `cd d:\Bludai; graphify update .`: **PASS** (`GRAPHIFY_EXIT=0`).
+  - Live `9Router :20128` check: `PORT_20128_LISTENING=False` — skipped live eval per Rule 7 (ready to run `.\backend\.venv\Scripts\python.exe backend\scripts\eval_agents.py --models ag/gemini-4-hydrogen-low --tasks direct,lookup,parallel,git_review --out docs/testing/evals/<timestamp>.md` once `9Router` is started).
+  - `git status -s` / `git check-ignore -v`: Scoped strictly to `backend/scripts/eval_agents.py`, `backend/tests/test_eval_agents.py`, and `docs/agent-engine/plan_v3_multiagent.md`; secrets, `.bludai*`, `graphify-out/`, and `web-ui/dist/` gitignored; `web-ui/` untouched.
+
+---
+
+## Design Notes & Follow-Up Backlog (Doc-Only)
+
+### Parallel `Coder` Git Worktree Isolation (Deferred Until Needed)
+- **Trigger to build:** Only implement if workflows routinely dispatch 2+ concurrent `Coder` agents modifying disjoint modules simultaneously (currently Lead enforces 1 `Coder` per edit+verify loop).
+- **Clean lifecycle:**
+  1. **Provision:** Before dispatching a `Coder` task `task_id`, create a detached/branch worktree via `git worktree add -b bludai/task-<task_id> <temp_worktree_dir> HEAD` (`shell=False`) and bind `workspace_manager.active_workspace_ctx` to `<temp_worktree_dir>` for that child only.
+  2. **Diff review:** Upon completion, capture `git diff HEAD --stat` and unified diff via `git_tools` (Step 2) and attach them as an `artifact://` report + `TaskResult.files_touched`.
+  3. **Merge or discard:** Present the reviewed diff to the user (or Lead verification gate) to fast-forward/cherry-pick onto the base branch (`git merge --no-ff` / `git apply`), then always clean up via `git worktree remove --force <temp_worktree_dir>` and `git branch -D bludai/task-<task_id>` in `finally`.
+
+### Durable Parallel Interrupts (Follow-Up Backlog)
+- **Current limitation:** [`runtime.py:58`](file:///d:/Bludai/backend/bludai/engine/runtime.py#L58) stores `_paused_runtime_state` in memory (lost on backend restart) and [`runtime.py:675`](file:///d:/Bludai/backend/bludai/engine/runtime.py#L675) propagates `GraphInterrupt` only for 1 sequential child.
+- **Planned follow-up:** Persist pending approval requests (`thread_id`, `task_id`, `resume_stage`, serialized messages/payload) in a `pending_approvals` table inside `~/.bludai_sessions.db` and serialize approval prompts from 2+ parallel children through a per-thread approval queue before resuming each paused child cleanly.
