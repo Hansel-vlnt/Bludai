@@ -19,7 +19,7 @@ class PlanStep(TypedDict):
     assigned_role: Optional[str]
 
 
-class SubagentReport(TypedDict):
+class SubagentReport(TypedDict, total=False):
     subagent_id: str
     role: str
     objective: str
@@ -27,6 +27,8 @@ class SubagentReport(TypedDict):
     summary: str
     sources: List[Dict[str, str]]  # [{"type": "url"|"file", "ref": "...", "title": "..."}]
     artifacts: List[str]           # ["artifact://..."]
+    files_touched: List[str]
+    unresolved_issues: List[str]
     tool_calls_used: int
     tokens: Dict[str, int]
 

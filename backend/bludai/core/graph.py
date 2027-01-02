@@ -553,9 +553,17 @@ def _format_reports_for_lead(reports: List[SubagentReport]) -> str:
         )
         lines = [header, f"**Objective:** {rep.get('objective', '')}", "", str(rep.get("summary") or "").strip()]
 
+        rep_files = rep.get("files_touched") or []
+        if rep_files:
+            lines.append("\n**Files Touched:** " + ", ".join(f"`{f}`" for f in rep_files))
+
         rep_artifacts = rep.get("artifacts") or []
         if rep_artifacts:
             lines.append("\n**Artifacts:** " + ", ".join(rep_artifacts))
+
+        rep_issues = rep.get("unresolved_issues") or []
+        if rep_issues:
+            lines.append("\n**Unresolved Issues:**\n" + "\n".join(f"- {iss}" for iss in rep_issues[:8]))
 
         rep_sources = rep.get("sources") or []
         if rep_sources:

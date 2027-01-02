@@ -27,6 +27,7 @@ from bludai.core.telemetry import emit_semantic_event
 from bludai.core.workspace_manager import workspace_manager
 from bludai.engine.context_manager import (
     assemble_task_result,
+    compact_messages_if_needed,
     format_task_prompt,
     maybe_offload_output,
 )
@@ -545,19 +546,21 @@ class AgentRuntime:
         rendered = bundle.render_prompt(variables)
         rendered = _MULTI_BLANK_RE.sub("\n\n", rendered).strip()
 
-        # Append compact operational protocol for isolated worker/subagent executions
+        # Append stable workspace rules before per-assignment dynamic protocol lines for cache stability
         if delegation_depth > 0:
+            tail_sections: List[str] = []
+            if project_rules and "[PROJECT WORKSPACE RULES]" not in rendered:
+                tail_sections.append(f"[PROJECT WORKSPACE RULES]\n{project_rules}")
             protocol_lines = [
-                "\n[RUNTIME OPERATING PROTOCOL]",
+                "[RUNTIME OPERATING PROTOCOL]",
                 f"- Active Workspace: {project_name} ({project_path})",
-                f"- Tool Call Budget: At most {budget} tool calls for this assignment.",
                 "- Context Compression: Return a concise, cited report; use `write_artifact` for bulky raw data.",
+                f"- Tool Call Budget: At most {budget} tool calls for this assignment.",
             ]
             if delegation_depth >= effective_max_depth and bundle.config.capabilities.allowed_subagents:
                 protocol_lines.append("- Delegation Depth Limit Reached: Complete this task directly without spawning further subagents.")
-            if project_rules and "[PROJECT WORKSPACE RULES]" not in rendered:
-                protocol_lines.append(f"\n[PROJECT WORKSPACE RULES]\n{project_rules}")
-            rendered = rendered + "\n" + "\n".join(protocol_lines)
+            tail_sections.append("\n".join(protocol_lines))
+            rendered = rendered + "\n\n" + "\n\n".join(tail_sections)
 
         return rendered
 
@@ -912,6 +915,8 @@ class AgentRuntime:
                 seen_calls: Dict[Tuple[str, str], int] = resumed["seen_calls"]
                 sources: List[Dict[str, str]] = resumed["sources"]
                 artifacts: List[str] = resumed["artifacts"]
+                files_touched: List[str] = list(resumed.get("files_touched") or [])
+                unresolved_issues: List[str] = list(resumed.get("unresolved_issues") or [])
                 total_tokens: Dict[str, int] = resumed["total_tokens"]
                 used_model: str = resumed["used_model"]
                 used_fallback: bool = resumed["used_fallback"]
@@ -942,6 +947,8 @@ class AgentRuntime:
                 tool_calls_used = 0
                 seen_calls = {}
                 sources = []
+                files_touched = []
+                unresolved_issues = []
                 total_tokens = {"input": 0, "output": 0, "total": 0}
                 used_model = model_id
                 used_fallback = False
@@ -983,6 +990,8 @@ class AgentRuntime:
                         "seen_calls": seen_calls,
                         "sources": sources,
                         "artifacts": artifacts,
+                        "files_touched": files_touched,
+                        "unresolved_issues": unresolved_issues,
                         "total_tokens": total_tokens,
                         "used_model": used_model,
                         "used_fallback": used_fallback,
@@ -993,6 +1002,11 @@ class AgentRuntime:
 
             def _finalize() -> RuntimeOutcome:
                 nonlocal final_text
+                final_issues = list(unresolved_issues)
+                if status == "budget_reached":
+                    final_issues.append(f"Tool budget reached ({tool_calls_used}/{tool_budget}) before normal completion.")
+                elif error_text:
+                    final_issues.append(error_text[:240])
                 task_res = assemble_task_result(
                     task_id=resolved_run_id,
                     agent_id=agent_cfg.id,
@@ -1002,6 +1016,8 @@ class AgentRuntime:
                     summary=final_text,
                     sources=dedupe_sources(sources),
                     artifacts=dedupe_list(artifacts),
+                    files_touched=dedupe_list(files_touched),
+                    unresolved_issues=dedupe_list(final_issues)[:8],
                     tool_calls_used=tool_calls_used,
                     tokens=total_tokens,
                     error=error_text,
@@ -1392,8 +1408,14 @@ class AgentRuntime:
                     if is_execution_tool(t_name) and tool_status == "completed":
                         # Workspace state changed on disk; allow fresh re-reads or re-running checks
                         seen_calls.clear()
+                        if t_name in ("create_file", "replace_content"):
+                            fp_val = str(t_args.get("filepath") or "").strip().replace("\\", "/")
+                            if fp_val:
+                                files_touched.append(fp_val)
                     else:
                         seen_calls[call_key] = seen_calls.get(call_key, 0) + 1
+                        if tool_status == "error":
+                            unresolved_issues.append(f"{t_name}: {t_output[:160]}")
 
                     new_sources, new_artifacts = extract_sources_and_artifacts(t_name, t_args, t_output)
                     sources.extend(new_sources)
@@ -1489,11 +1511,15 @@ class AgentRuntime:
                         child_tokens.extend(child_out.child_tokens)
                         sources.extend(s.model_dump() for s in cr.sources)
                         artifacts.extend(cr.artifacts)
+                        files_touched.extend(cr.files_touched)
+                        unresolved_issues.extend(cr.unresolved_issues)
                         tool_calls_used += 1
                         report_block = (
                             f"[Subagent Report: {cr.role} ({cr.status})]\n"
                             f"{cr.summary}\n"
+                            + (f"Files Touched: {', '.join(cr.files_touched)}\n" if cr.files_touched else "")
                             + (f"Artifacts: {', '.join(cr.artifacts)}\n" if cr.artifacts else "")
+                            + (f"Unresolved Issues: {'; '.join(cr.unresolved_issues)}\n" if cr.unresolved_issues else "")
                         ).strip()
                         local_messages.append(
                             ToolMessage(
@@ -1526,6 +1552,11 @@ class AgentRuntime:
                 if tool_calls_used >= tool_budget:
                     break
 
+                local_messages = compact_messages_if_needed(
+                    local_messages,
+                    max_chars=agent_cfg.context_policy.compaction_threshold_chars,
+                    keep_recent=agent_cfg.context_policy.compaction_keep_recent,
+                )
                 prompt_chars = sum(len(content_to_text(getattr(m, "content", ""))) for m in local_messages)
                 try:
                     resp, used_model, step_fb = self._invoke_step_llm(
@@ -1621,6 +1652,11 @@ class AgentRuntime:
                         f"Synthesize all findings gathered so far into a concise final report matching:\n{expected_output}"
                     )
                 )
+            )
+            local_messages = compact_messages_if_needed(
+                local_messages,
+                max_chars=agent_cfg.context_policy.compaction_threshold_chars,
+                keep_recent=agent_cfg.context_policy.compaction_keep_recent,
             )
             prompt_chars = sum(len(content_to_text(getattr(m, "content", ""))) for m in local_messages)
             try:
@@ -1801,7 +1837,11 @@ class AgentRuntime:
             temperature = float(req_temp) if req_temp is not None else agent_cfg.llm.temperature
 
             history = sanitize_chat_history(raw_messages)
-            prompt_messages: List[BaseMessage] = [SystemMessage(content=system_prompt)] + history
+            prompt_messages: List[BaseMessage] = compact_messages_if_needed(
+                [SystemMessage(content=system_prompt)] + history,
+                max_chars=agent_cfg.context_policy.compaction_threshold_chars,
+                keep_recent=agent_cfg.context_policy.compaction_keep_recent,
+            )
 
             max_plan_attempts = 1 + max(0, agent_cfg.guardrails.max_retries_per_task) if planning_only else 1
             response: Any = None

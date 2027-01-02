@@ -209,7 +209,20 @@ Focused 5-step upgrade plan closing the real architectural gaps identified again
   - `git status -s` / `git check-ignore -v`: Scoped strictly to `backend/pyproject.toml`, `backend/bludai/{schemas/agent_config.py,engine/mcp_client.py,engine/runtime.py,core/graph.py,api/agents_router.py}`, `backend/tests/test_mcp_client.py`, and `docs/agent-engine/plan_v3_multiagent.md`; secrets, `.bludai*`, `graphify-out/`, and `web-ui/dist/` gitignored; `web-ui/` untouched.
 
 ### Step 4 — Rolling Context Compaction & Cache-Stable Prompt Layout
-- **Status:** Pending
+- **Status:** `[BE]` Committed & Pushed
+- **[BE] Commit:** `context Compact and cache`
+- **[BE] Changed Files:**
+  - `agents/lead_orchestrator/prompt.md`: Reordered prompt so static identity, `[EFFORT-SCALING & ORCHESTRATION DIRECTIVES]`, `[ACTIVE SPECIALIST ROSTER]`, skills, user/project rules, and `[WORKSPACE]` sit at token 0 onward, moving dynamic per-turn sections (`[TURN CONTEXT]` / `{{current_datetime}}`, `[CURRENT PLAN]`, `[SESSION ARTIFACTS]`, `[SEMANTIC LONG-TERM MEMORY]`, `[LONG-TERM FACTS]`) to the tail block for prefix cache stability.
+  - `backend/bludai/schemas/agent_config.py`: Added optional `compaction_threshold_chars` (default `48000`) and `compaction_keep_recent` (default `6`) to `ContextPolicy` (keeping all existing `agents/*/config.json` valid under `extra="forbid"`).
+  - `backend/bludai/schemas/contracts.py` & `backend/bludai/core/state.py`: Added optional `files_touched: List[str]` and `unresolved_issues: List[str]` to `TaskResult` (deduped, backwards-compatible default `[]`, surfaced in `to_subagent_report()` when populated) and updated `SubagentReport` TypedDict.
+  - `backend/bludai/engine/context_manager.py`: Added `compact_messages_if_needed(messages, max_chars=48000, keep_recent=6, summarizer=None)` keeping leading `SystemMessage`s untouched, grouping `(AIMessage(tool_calls), ToolMessage*)` as atomic units so tool pairs never break, enforcing strict user/assistant alternation across OpenAI/Anthropic/Gemini APIs, preserving all `artifact://` URIs and referenced/touched file paths in the digest (including fail-open custom `summarizer`), and forwarding `files_touched`/`unresolved_issues` in `assemble_task_result()`.
+  - `backend/bludai/engine/runtime.py` & `backend/bludai/core/graph.py`: Ordered worker runtime tail (`[PROJECT WORKSPACE RULES]` before per-assignment budget) for prefix stability; wired `compact_messages_if_needed()` before worker LLM turns (and wrap-up) and before Lead synthesis turns without mutating checkpointer history; tracked `files_touched` (`create_file`/`replace_content`) and `unresolved_issues` deterministically in `execute_task()` and surfaced them in `_format_reports_for_lead()`.
+  - `backend/tests/test_context_compaction.py` [NEW]: Added 3 test groups verifying byte-identical static prompt prefix across dynamic turns and worker budgets, threshold no-op vs compaction, `artifact://` URI & file-path retention, atomic tool-call/tool-message pairing + strict alternation, custom summarizer fail-open, `TaskResult` backwards compatibility, and live runtime compaction + `files_touched` / `unresolved_issues` capture.
+- **[BE] Verification:**
+  - `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v`: **PASS** (`Ran 95 tests in 10.452s — OK`, `exit 0`).
+  - `cd d:\Bludai; graphify update .`: **PASS** (`exit 0`).
+  - Live 9Router 3-specialist token comparison: deferred until live `9Router :20128` is running (can be measured directly via Step 5 eval CLI).
+  - `git status -s` / `git check-ignore -v`: Scoped strictly to `agents/lead_orchestrator/prompt.md`, `backend/bludai/{core/graph.py,core/state.py,engine/context_manager.py,engine/runtime.py,schemas/agent_config.py,schemas/contracts.py}`, `backend/tests/test_context_compaction.py`, and `docs/agent-engine/plan_v3_multiagent.md`; secrets, `.bludai*`, `graphify-out/`, and `web-ui/dist/` gitignored; `web-ui/` untouched.
 
 ### Step 5 — Live Trajectory Eval CLI & Worktree Spec
 - **Status:** Pending

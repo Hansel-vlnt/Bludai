@@ -132,9 +132,16 @@ class TaskResult(BaseModel):
     summary: str = Field(default="")
     sources: List[SourceRef] = Field(default_factory=list)
     artifacts: List[str] = Field(default_factory=list)
+    files_touched: List[str] = Field(default_factory=list)
+    unresolved_issues: List[str] = Field(default_factory=list)
     tool_calls_used: int = Field(default=0, ge=0)
     tokens: Dict[str, int] = Field(default_factory=lambda: {"input": 0, "output": 0, "total": 0})
     error: Optional[str] = None
+
+    @field_validator("files_touched", "unresolved_issues")
+    @classmethod
+    def _clean_string_lists(cls, value: List[str]) -> List[str]:
+        return list(dict.fromkeys(str(v).strip() for v in value if str(v).strip()))
 
     @field_validator("tokens")
     @classmethod
@@ -146,7 +153,7 @@ class TaskResult(BaseModel):
 
     def to_subagent_report(self) -> Dict[str, Any]:
         """Convert to AgentState SubagentReport dict preserving existing trace/UI contracts."""
-        return {
+        report: Dict[str, Any] = {
             "subagent_id": self.task_id,
             "role": self.role,
             "objective": self.objective,
@@ -157,3 +164,8 @@ class TaskResult(BaseModel):
             "tool_calls_used": self.tool_calls_used,
             "tokens": dict(self.tokens),
         }
+        if self.files_touched:
+            report["files_touched"] = list(self.files_touched)
+        if self.unresolved_issues:
+            report["unresolved_issues"] = list(self.unresolved_issues)
+        return report

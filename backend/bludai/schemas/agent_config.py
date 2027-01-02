@@ -279,6 +279,8 @@ class ContextPolicy(BaseModel):
     pass_full_history: bool = False
     offload_raw_outputs_to_artifacts: bool = True
     offload_threshold_chars: int = Field(default=6000, ge=500, le=100000)
+    compaction_threshold_chars: int = Field(default=48000, ge=2000, le=400000)
+    compaction_keep_recent: int = Field(default=6, ge=2, le=50)
 
 
 class AgentConfig(BaseModel):
