@@ -31,6 +31,7 @@ from bludai.engine.context_manager import (
     maybe_offload_output,
 )
 from bludai.engine.loader import AgentBundle, AgentLoader, get_agent_loader
+from bludai.engine.mcp_client import open_mcp_session
 from bludai.schemas.agent_config import AgentConfig
 from bludai.schemas.contracts import ExecutionPlan, PlanStepContract, TaskPayload, TaskResult, TaskStatus
 from bludai.tools.artifact_tools import active_thread_id_ctx
@@ -505,6 +506,7 @@ class AgentRuntime:
         prompt_vars: Optional[Mapping[str, Any]] = None,
         delegation_depth: int = 0,
         effective_max_depth: int = 0,
+        extra_tool_names: Optional[Sequence[str]] = None,
     ) -> str:
         settings = self._settings_fn()
         max_parallel = max(1, min(int(settings.get("max_parallel_subagents", 5)), 10))
@@ -513,6 +515,10 @@ class AgentRuntime:
 
         plan_block = format_plan_markdown(list(plan_steps)) if plan_steps else "None yet"
         artifacts_block = "\n".join(f"- {a}" for a in dict.fromkeys(artifacts)) if artifacts else "None"
+        all_tool_names = list(bundle.config.capabilities.allowed_tools)
+        for et in extra_tool_names or ():
+            if et and et not in all_tool_names:
+                all_tool_names.append(et)
 
         variables: Dict[str, Any] = {
             "current_datetime": datetime.now().strftime("%A, %B %d, %Y %I:%M %p"),
@@ -528,7 +534,7 @@ class AgentRuntime:
             "project_rules": f"[PROJECT WORKSPACE RULES]\n{project_rules}" if project_rules else "",
             "max_parallel_subagents": str(max_parallel),
             "default_subagent_budget": str(min(10, default_budget)),
-            "allowed_tools": ", ".join(bundle.config.capabilities.allowed_tools) or "none",
+            "allowed_tools": ", ".join(all_tool_names) or "none",
             "allowed_subagents": ", ".join(bundle.config.capabilities.allowed_subagents) or "none",
             "agent_name": bundle.config.name,
             "agent_id": bundle.config.id,
@@ -565,9 +571,15 @@ class AgentRuntime:
         *,
         delegation_depth: int,
         effective_max_depth: int,
+        extra_tools: Optional[Sequence[BaseTool]] = None,
     ) -> List[BaseTool]:
         tools: List[BaseTool] = list(resolve_tools(bundle.config.capabilities.allowed_tools))
         existing_names = {t.name for t in tools}
+
+        for et in extra_tools or ():
+            if et.name not in existing_names:
+                tools.append(et)
+                existing_names.add(et.name)
 
         # Allow updating plan step statuses during execution for planning-enabled agents
         if bundle.config.planning_policy.require_plan_first != "never" and "save_plan" not in existing_names:
@@ -877,8 +889,16 @@ class AgentRuntime:
                 phase_history.append(phase.value)
 
         _enter(RuntimePhase.IDLE)
+        mcp_session = None
 
         try:
+            mcp_session = open_mcp_session(
+                agent_cfg.capabilities.mcp_servers,
+                thread_id=resolved_thread,
+                cancel_event=cancel_event,
+            ).connect()
+            mcp_tools = list(mcp_session.tools)
+
             # Check pause cache for LangGraph Command(resume=...) continuation
             with _pause_lock:
                 resumed = _paused_runtime_state.pop(cache_key, None)
@@ -915,6 +935,7 @@ class AgentRuntime:
                     prompt_vars=prompt_vars,
                     delegation_depth=delegation_depth,
                     effective_max_depth=effective_max_depth,
+                    extra_tool_names=[t.name for t in mcp_tools],
                 )
                 history = sanitize_chat_history(messages)
                 local_messages = [SystemMessage(content=sys_prompt)] + history
@@ -1239,6 +1260,7 @@ class AgentRuntime:
                 bundle,
                 delegation_depth=delegation_depth,
                 effective_max_depth=effective_max_depth,
+                extra_tools=mcp_tools,
             )
             tools_by_name = {t.name: t for t in exec_tools}
             allowed_tool_names = set(tools_by_name.keys())
@@ -1626,6 +1648,8 @@ class AgentRuntime:
 
             return _finalize()
         finally:
+            if mcp_session is not None:
+                mcp_session.close()
             workspace_manager.active_workspace_ctx.reset(ws_token)
             active_thread_id_ctx.reset(tid_token)
 
@@ -1727,95 +1751,111 @@ class AgentRuntime:
         if not existing_plan and state.get("checklist"):
             mem_vars["current_plan"] = str(state["checklist"])
 
-        system_prompt = self._render_system_prompt(
-            bundle,
-            project_path=project_path,
-            project_name=project_name,
-            project_rules=project_rules,
-            budget=agent_cfg.guardrails.max_steps,
-            plan_steps=existing_plan,
-            artifacts=existing_artifacts,
-            prompt_vars=mem_vars,
-            delegation_depth=0,
-            effective_max_depth=agent_cfg.guardrails.max_delegation_depth,
-        )
-
         # Physical tool gating: when require_plan_first == "always" and no plan exists, bind ONLY save_plan
         planning_only = agent_cfg.planning_policy.require_plan_first == "always" and not existing_plan
-        if planning_only:
-            bound_tools = self._get_planning_tools(bundle)
-        else:
-            bound_tools = self._get_execution_tools(
+        mcp_session = None
+        try:
+            mcp_tools: List[BaseTool] = []
+            if not planning_only and agent_cfg.capabilities.mcp_servers:
+                mcp_session = open_mcp_session(
+                    agent_cfg.capabilities.mcp_servers,
+                    thread_id=thread_id,
+                    cancel_event=cancel_event,
+                ).connect()
+                mcp_tools = list(mcp_session.tools)
+
+            system_prompt = self._render_system_prompt(
                 bundle,
+                project_path=project_path,
+                project_name=project_name,
+                project_rules=project_rules,
+                budget=agent_cfg.guardrails.max_steps,
+                plan_steps=existing_plan,
+                artifacts=existing_artifacts,
+                prompt_vars=mem_vars,
                 delegation_depth=0,
                 effective_max_depth=agent_cfg.guardrails.max_delegation_depth,
+                extra_tool_names=[t.name for t in mcp_tools],
             )
-        bound_tool_names = {t.name for t in bound_tools}
-        fallback_tool_names = set(bound_tool_names)
-        if not planning_only and agent_cfg.capabilities.allowed_subagents:
-            fallback_tool_names.add("spawn_subagents")
 
-        lead_model = resolve_agent_model(
-            agent_cfg,
-            override_model=state.get("lead_model"),
-            settings_fn=get_cfg,
-        )
-        req_temp = state.get("temperature")
-        temperature = float(req_temp) if req_temp is not None else agent_cfg.llm.temperature
-
-        history = sanitize_chat_history(raw_messages)
-        prompt_messages: List[BaseMessage] = [SystemMessage(content=system_prompt)] + history
-
-        max_plan_attempts = 1 + max(0, agent_cfg.guardrails.max_retries_per_task) if planning_only else 1
-        response: Any = None
-        used_model = lead_model
-        content_str = ""
-        raw_content_str = ""
-        reasoning_text = ""
-        tool_calls: List[Dict[str, Any]] = []
-
-        for attempt in range(max_plan_attempts):
-            try:
-                response, used_model, _used_fb = self._invoke_step_llm(
-                    messages=prompt_messages,
-                    bundle=bundle,
-                    model_id=lead_model,
-                    temperature=temperature,
-                    tools=bound_tools,
-                )
-            except Exception as err:
-                err_msg = f"Lead Agent encountered a model error: {err}"
-                emit_stream(writer, {"event": "model_error", "error": str(err), "retryable": True})
-                return {
-                    "messages": [AIMessage(content=err_msg, additional_kwargs={"agent": agent_cfg.name})],
-                    "next": "FINISH",
-                    "final_draft": err_msg,
-                    "needs_verification": False,
-                }
-
-            raw_content_str = content_to_text(getattr(response, "content", "")).strip()
-            content_str, inline_think = extract_think_blocks(raw_content_str)
-            native_reasoning = extract_native_reasoning(response)
-            if native_reasoning and inline_think and inline_think != native_reasoning:
-                reasoning_text = f"{native_reasoning}\n\n{inline_think}"
+            if planning_only:
+                bound_tools = self._get_planning_tools(bundle)
             else:
-                reasoning_text = native_reasoning or inline_think
-
-            tool_calls = list(getattr(response, "tool_calls", None) or [])
-            if not tool_calls and ("<tool_call>" in content_str or '"arguments"' in content_str):
-                extracted = extract_fallback_tool_calls(content_str, allowed_names=fallback_tool_names)
-                if extracted:
-                    tool_calls = extracted
-
-            if planning_only and not tool_calls and attempt < max_plan_attempts - 1:
-                prompt_messages.append(AIMessage(content=content_str))
-                prompt_messages.append(
-                    HumanMessage(
-                        content="Planning policy requires a structured plan first. Call `save_plan` with 1 or more steps."
-                    )
+                bound_tools = self._get_execution_tools(
+                    bundle,
+                    delegation_depth=0,
+                    effective_max_depth=agent_cfg.guardrails.max_delegation_depth,
+                    extra_tools=mcp_tools,
                 )
-                continue
-            break
+            bound_tool_names = {t.name for t in bound_tools}
+            fallback_tool_names = set(bound_tool_names)
+            if not planning_only and agent_cfg.capabilities.allowed_subagents:
+                fallback_tool_names.add("spawn_subagents")
+
+            lead_model = resolve_agent_model(
+                agent_cfg,
+                override_model=state.get("lead_model"),
+                settings_fn=get_cfg,
+            )
+            req_temp = state.get("temperature")
+            temperature = float(req_temp) if req_temp is not None else agent_cfg.llm.temperature
+
+            history = sanitize_chat_history(raw_messages)
+            prompt_messages: List[BaseMessage] = [SystemMessage(content=system_prompt)] + history
+
+            max_plan_attempts = 1 + max(0, agent_cfg.guardrails.max_retries_per_task) if planning_only else 1
+            response: Any = None
+            used_model = lead_model
+            content_str = ""
+            raw_content_str = ""
+            reasoning_text = ""
+            tool_calls: List[Dict[str, Any]] = []
+
+            for attempt in range(max_plan_attempts):
+                try:
+                    response, used_model, _used_fb = self._invoke_step_llm(
+                        messages=prompt_messages,
+                        bundle=bundle,
+                        model_id=lead_model,
+                        temperature=temperature,
+                        tools=bound_tools,
+                    )
+                except Exception as err:
+                    err_msg = f"Lead Agent encountered a model error: {err}"
+                    emit_stream(writer, {"event": "model_error", "error": str(err), "retryable": True})
+                    return {
+                        "messages": [AIMessage(content=err_msg, additional_kwargs={"agent": agent_cfg.name})],
+                        "next": "FINISH",
+                        "final_draft": err_msg,
+                        "needs_verification": False,
+                    }
+
+                raw_content_str = content_to_text(getattr(response, "content", "")).strip()
+                content_str, inline_think = extract_think_blocks(raw_content_str)
+                native_reasoning = extract_native_reasoning(response)
+                if native_reasoning and inline_think and inline_think != native_reasoning:
+                    reasoning_text = f"{native_reasoning}\n\n{inline_think}"
+                else:
+                    reasoning_text = native_reasoning or inline_think
+
+                tool_calls = list(getattr(response, "tool_calls", None) or [])
+                if not tool_calls and ("<tool_call>" in content_str or '"arguments"' in content_str):
+                    extracted = extract_fallback_tool_calls(content_str, allowed_names=fallback_tool_names)
+                    if extracted:
+                        tool_calls = extracted
+
+                if planning_only and not tool_calls and attempt < max_plan_attempts - 1:
+                    prompt_messages.append(AIMessage(content=content_str))
+                    prompt_messages.append(
+                        HumanMessage(
+                            content="Planning policy requires a structured plan first. Call `save_plan` with 1 or more steps."
+                        )
+                    )
+                    continue
+                break
+        finally:
+            if mcp_session is not None:
+                mcp_session.close()
 
         add_kwargs = dict(getattr(response, "additional_kwargs", {}) or {})
         add_kwargs["agent"] = agent_cfg.name

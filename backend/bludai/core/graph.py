@@ -8,16 +8,20 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.runnables.config import RunnableConfig
+from langchain_core.tools import BaseTool
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, StateGraph
 from langgraph.types import Send, interrupt
 from pydantic import ValidationError
 
 from bludai.core.memory import get_checkpointer, get_store
+from bludai.core.run_manager import run_manager
 from bludai.core.settings_manager import settings_manager
 from bludai.core.state import AgentState, SubagentReport
 from bludai.core.workspace_manager import workspace_manager
-from bludai.engine.context_manager import build_task_payload
+from bludai.engine.context_manager import build_task_payload, maybe_offload_output
 from bludai.engine.loader import AgentBundle, AgentLoader, get_agent_loader
+from bludai.engine.mcp_client import open_mcp_session
 from bludai.engine.runtime import AgentRuntime, emit_stream, get_stream_writer_safe
 from bludai.schemas.contracts import ExecutionPlan, PlanStepContract
 from bludai.tools.artifact_tools import active_thread_id_ctx
@@ -94,6 +98,7 @@ def _execute_single_lead_tool(
     store: Any = None,
     lead_bundle: Optional[AgentBundle] = None,
     project_path: Optional[str] = None,
+    extra_tools: Optional[Dict[str, BaseTool]] = None,
 ) -> Tuple[ToolMessage, Dict[str, Any]]:
     """Execute one non-dispatch Lead Orchestrator tool (`save_plan` or any configured `allowed_tools`)."""
     t_name = str(tc.get("name") or "")
@@ -168,7 +173,9 @@ def _execute_single_lead_tool(
         if lead_bundle is not None
         else ["read_artifact", "list_artifacts"]
     )
-    tools_by_name = {t.name: t for t in resolve_tools(allowed_ids)}
+    tools_by_name: Dict[str, BaseTool] = {t.name: t for t in resolve_tools(allowed_ids)}
+    for k, v in (extra_tools or {}).items():
+        tools_by_name.setdefault(k, v)
     tool_obj = tools_by_name.get(t_name)
 
     if tool_obj is None:
@@ -186,7 +193,18 @@ def _execute_single_lead_tool(
     ws_token = workspace_manager.active_workspace_ctx.set(project_path or workspace_manager.get_active_path())
     try:
         out = str(tool_obj.invoke(t_args))
+        if lead_bundle is not None and t_name.startswith("mcp__"):
+            out, offloaded_uri = maybe_offload_output(
+                out,
+                context_policy=lead_bundle.config.context_policy,
+                thread_id=thread_id,
+                label=f"{lead_bundle.id}_{t_name}",
+            )
+            if offloaded_uri:
+                state_updates["artifacts"] = [offloaded_uri]
         return ToolMessage(content=out, name=t_name, tool_call_id=t_id), state_updates
+    except GraphInterrupt:
+        raise
     except Exception as err:
         return (
             ToolMessage(content=f"Error executing lead tool '{t_name}': {err}", name=t_name, tool_call_id=t_id),
@@ -195,6 +213,22 @@ def _execute_single_lead_tool(
     finally:
         workspace_manager.active_workspace_ctx.reset(ws_token)
         active_thread_id_ctx.reset(tid_token)
+
+
+def _open_lead_mcp_tools(
+    lead_bundle: Optional[AgentBundle],
+    tool_calls: List[Dict[str, Any]],
+    *,
+    thread_id: str,
+    cancel_event: Any,
+):
+    needs_mcp = bool(
+        lead_bundle is not None
+        and lead_bundle.config.capabilities.mcp_servers
+        and any(str(tc.get("name") or "").startswith("mcp__") for tc in tool_calls if isinstance(tc, dict))
+    )
+    servers = lead_bundle.config.capabilities.mcp_servers if needs_mcp and lead_bundle is not None else []
+    return open_mcp_session(servers, thread_id=thread_id, cancel_event=cancel_event)
 
 
 def lead_tools_node(
@@ -206,6 +240,7 @@ def lead_tools_node(
     """Execute non-dispatch Lead Agent tools (`save_plan` and configured `allowed_tools`)."""
     cfg_configurable = (config or {}).get("configurable", {}) if isinstance(config, dict) else {}
     thread_id = str(cfg_configurable.get("thread_id") or "default")
+    cancel_event = cfg_configurable.get("cancel_event") or run_manager.get_cancel_event(thread_id)
     writer = get_stream_writer_safe()
     active_loader = loader or get_agent_loader()
     lead_bundle = active_loader.get_lead_orchestrator()
@@ -217,16 +252,24 @@ def lead_tools_node(
 
     tool_messages: List[Any] = []
     state_updates: Dict[str, Any] = {}
-    for tc in last_ai.tool_calls:
-        tm, patch = _execute_single_lead_tool(
-            tc,
-            thread_id=thread_id,
-            writer=writer,
-            lead_bundle=lead_bundle,
-            project_path=project_path,
-        )
-        tool_messages.append(tm)
-        state_updates.update(patch)
+    collected_artifacts: List[str] = []
+    with _open_lead_mcp_tools(lead_bundle, last_ai.tool_calls, thread_id=thread_id, cancel_event=cancel_event) as mcp_sess:
+        extra_map = {t.name: t for t in mcp_sess.tools}
+        for tc in last_ai.tool_calls:
+            tm, patch = _execute_single_lead_tool(
+                tc,
+                thread_id=thread_id,
+                writer=writer,
+                lead_bundle=lead_bundle,
+                project_path=project_path,
+                extra_tools=extra_map,
+            )
+            tool_messages.append(tm)
+            if patch.get("artifacts"):
+                collected_artifacts.extend(patch.pop("artifacts"))
+            state_updates.update(patch)
+    if collected_artifacts:
+        state_updates["artifacts"] = collected_artifacts
 
     if state_updates.get("next") == "FINISH" and state_updates.get("final_draft"):
         lead_name = lead_bundle.config.name if lead_bundle else "LeadAgent"
@@ -250,6 +293,7 @@ def prepare_dispatch_node(
     """
     cfg_configurable = (config or {}).get("configurable", {}) if isinstance(config, dict) else {}
     thread_id = str(cfg_configurable.get("thread_id") or "default")
+    cancel_event = cfg_configurable.get("cancel_event") or run_manager.get_cancel_event(thread_id)
     writer = get_stream_writer_safe()
     active_loader = loader or get_agent_loader()
     lead_bundle = active_loader.get_lead_orchestrator()
@@ -277,204 +321,213 @@ def prepare_dispatch_node(
 
     sibling_messages: List[ToolMessage] = []
     state_updates: Dict[str, Any] = {}
+    collected_artifacts: List[str] = []
     dispatch_call_ids: List[str] = []
     pending_tasks: List[Dict[str, Any]] = []
     batch_nonce = uuid.uuid4().hex[:6]
     task_counter = 0
 
-    for tc in last_ai.tool_calls:
-        t_name = str(tc.get("name") or "")
-        t_args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
-        t_id = str(tc.get("id") or f"dispatch_tc_{uuid.uuid4().hex[:8]}")
+    with _open_lead_mcp_tools(lead_bundle, last_ai.tool_calls, thread_id=thread_id, cancel_event=cancel_event) as mcp_sess:
+        extra_map = {t.name: t for t in mcp_sess.tools}
+        for tc in last_ai.tool_calls:
+            t_name = str(tc.get("name") or "")
+            t_args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+            t_id = str(tc.get("id") or f"dispatch_tc_{uuid.uuid4().hex[:8]}")
 
-        if not _is_dispatch_tool_name(t_name):
-            tm, patch = _execute_single_lead_tool(
-                tc,
-                thread_id=thread_id,
-                writer=writer,
-                lead_bundle=lead_bundle,
-                project_path=project_path,
-            )
-            sibling_messages.append(tm)
-            state_updates.update(patch)
-            continue
-
-        # Path A: Config-driven dynamic `delegate_to_<agent_id>` handoff call
-        if t_name.startswith(HANDOFF_TOOL_PREFIX):
-            remaining = max_parallel - len(pending_tasks)
-            if remaining <= 0:
-                sibling_messages.append(
-                    ToolMessage(
-                        content=f"Error: `max_parallel_subagents={max_parallel}` limit reached; skipped `{t_name}`.",
-                        name=t_name,
-                        tool_call_id=t_id,
-                    )
+            if not _is_dispatch_tool_name(t_name):
+                tm, patch = _execute_single_lead_tool(
+                    tc,
+                    thread_id=thread_id,
+                    writer=writer,
+                    lead_bundle=lead_bundle,
+                    project_path=project_path,
+                    extra_tools=extra_map,
                 )
+                sibling_messages.append(tm)
+                if patch.get("artifacts"):
+                    collected_artifacts.extend(patch.pop("artifacts"))
+                state_updates.update(patch)
                 continue
 
-            try:
-                parsed = parse_handoff_tool_calls(
-                    [tc],
-                    parent_agent_id=lead_id,
-                    allowed_subagents=allowed_subagents,
-                    delegation_depth=1,
-                    max_parallel=remaining,
-                    default_budget=default_budget,
-                )
-            except (ValueError, ValidationError) as err:
-                sibling_messages.append(
-                    ToolMessage(
-                        content=f"Delegation rejected: {err}",
-                        name=t_name,
-                        tool_call_id=t_id,
+            # Path A: Config-driven dynamic `delegate_to_<agent_id>` handoff call
+            if t_name.startswith(HANDOFF_TOOL_PREFIX):
+                remaining = max_parallel - len(pending_tasks)
+                if remaining <= 0:
+                    sibling_messages.append(
+                        ToolMessage(
+                            content=f"Error: `max_parallel_subagents={max_parallel}` limit reached; skipped `{t_name}`.",
+                            name=t_name,
+                            tool_call_id=t_id,
+                        )
                     )
-                )
-                continue
+                    continue
 
-            if not parsed:
-                sibling_messages.append(
-                    ToolMessage(
-                        content=f"Error: No valid task payload parsed for `{t_name}`.",
-                        name=t_name,
-                        tool_call_id=t_id,
+                try:
+                    parsed = parse_handoff_tool_calls(
+                        [tc],
+                        parent_agent_id=lead_id,
+                        allowed_subagents=allowed_subagents,
+                        delegation_depth=1,
+                        max_parallel=remaining,
+                        default_budget=default_budget,
                     )
-                )
-                continue
+                except (ValueError, ValidationError) as err:
+                    sibling_messages.append(
+                        ToolMessage(
+                            content=f"Delegation rejected: {err}",
+                            name=t_name,
+                            tool_call_id=t_id,
+                        )
+                    )
+                    continue
 
-            _cid, payload = parsed[0]
-            task_counter += 1
-            target_bundle = active_loader.resolve(payload.target_agent_id, enabled_only=True)
-            role_label = target_bundle.config.name if target_bundle is not None else payload.target_agent_id
-            subagent_id = f"sub_{task_counter}_{payload.target_agent_id}_{batch_nonce}"
+                if not parsed:
+                    sibling_messages.append(
+                        ToolMessage(
+                            content=f"Error: No valid task payload parsed for `{t_name}`.",
+                            name=t_name,
+                            tool_call_id=t_id,
+                        )
+                    )
+                    continue
 
-            task_payload = {
-                "subagent_id": subagent_id,
-                "task_id": subagent_id,
-                "dispatch_call_id": t_id,
-                "dispatch_tool_name": t_name,
-                "parent_agent_id": lead_id,
-                "target_agent_id": payload.target_agent_id,
-                "role": role_label,
-                "objective": payload.objective,
-                "boundaries": payload.boundaries,
-                "output_format": payload.expected_output,
-                "expected_output": payload.expected_output,
-                "context_artifacts": list(payload.context_artifacts),
-                "context_notes": payload.context_notes,
-                "max_tool_calls": payload.max_tool_calls,
-                "delegation_depth": payload.delegation_depth,
-                "inherited_max_depth": lead_max_depth,
-                "project_path": project_path,
-                "project_name": project_name,
-                "project_rules": project_rules,
-                "temperature": temperature,
-                "thread_id": thread_id,
-            }
-            pending_tasks.append(task_payload)
-            dispatch_call_ids.append(t_id)
+                _cid, payload = parsed[0]
+                task_counter += 1
+                target_bundle = active_loader.resolve(payload.target_agent_id, enabled_only=True)
+                role_label = target_bundle.config.name if target_bundle is not None else payload.target_agent_id
+                subagent_id = f"sub_{task_counter}_{payload.target_agent_id}_{batch_nonce}"
 
-            emit_stream(
-                writer,
-                {
-                    "event": "packet_transfer",
-                    "from": "orchestrator",
-                    "to": role_label,
-                    "type": "delegation",
+                task_payload = {
                     "subagent_id": subagent_id,
-                    "payload_summary": payload.objective[:120],
-                },
-            )
-            continue
+                    "task_id": subagent_id,
+                    "dispatch_call_id": t_id,
+                    "dispatch_tool_name": t_name,
+                    "parent_agent_id": lead_id,
+                    "target_agent_id": payload.target_agent_id,
+                    "role": role_label,
+                    "objective": payload.objective,
+                    "boundaries": payload.boundaries,
+                    "output_format": payload.expected_output,
+                    "expected_output": payload.expected_output,
+                    "context_artifacts": list(payload.context_artifacts),
+                    "context_notes": payload.context_notes,
+                    "max_tool_calls": payload.max_tool_calls,
+                    "delegation_depth": payload.delegation_depth,
+                    "inherited_max_depth": lead_max_depth,
+                    "project_path": project_path,
+                    "project_name": project_name,
+                    "project_rules": project_rules,
+                    "temperature": temperature,
+                    "thread_id": thread_id,
+                }
+                pending_tasks.append(task_payload)
+                dispatch_call_ids.append(t_id)
 
-        # Path B: Legacy `spawn_subagents` batch call (preserved for backwards compatibility)
-        raw_tasks = t_args.get("tasks")
-        if not isinstance(raw_tasks, list) or len(raw_tasks) == 0:
-            sibling_messages.append(
-                ToolMessage(
-                    content="Error: `spawn_subagents` requires a non-empty `tasks` list.",
-                    name="spawn_subagents",
-                    tool_call_id=t_id,
+                emit_stream(
+                    writer,
+                    {
+                        "event": "packet_transfer",
+                        "from": "orchestrator",
+                        "to": role_label,
+                        "type": "delegation",
+                        "subagent_id": subagent_id,
+                        "payload_summary": payload.objective[:120],
+                    },
                 )
-            )
-            continue
-
-        valid_for_call = 0
-        for raw_task in raw_tasks:
-            if len(pending_tasks) >= max_parallel:
-                break
-            if not isinstance(raw_task, dict):
                 continue
-            objective = str(raw_task.get("objective") or "").strip()
-            if not objective:
+
+            # Path B: Legacy `spawn_subagents` batch call (preserved for backwards compatibility)
+            raw_tasks = t_args.get("tasks")
+            if not isinstance(raw_tasks, list) or len(raw_tasks) == 0:
+                sibling_messages.append(
+                    ToolMessage(
+                        content="Error: `spawn_subagents` requires a non-empty `tasks` list.",
+                        name="spawn_subagents",
+                        tool_call_id=t_id,
+                    )
+                )
                 continue
-            role = str(raw_task.get("role") or "CodebaseExplorer").strip() or "CodebaseExplorer"
-            boundaries = str(raw_task.get("boundaries") or "").strip()
-            output_format = str(
-                raw_task.get("output_format")
-                or raw_task.get("expected_output")
-                or "Concise structured summary with exact URLs or file:line citations"
-            ).strip()
-            try:
-                req_budget = int(raw_task.get("max_tool_calls") or default_budget)
-            except (TypeError, ValueError):
-                req_budget = default_budget
-            req_budget = max(1, min(req_budget, 20))
 
-            task_counter += 1
-            slug = re.sub(r"[^a-z0-9]+", "_", role.lower()).strip("_") or "agent"
-            subagent_id = f"sub_{task_counter}_{slug}_{batch_nonce}"
+            valid_for_call = 0
+            for raw_task in raw_tasks:
+                if len(pending_tasks) >= max_parallel:
+                    break
+                if not isinstance(raw_task, dict):
+                    continue
+                objective = str(raw_task.get("objective") or "").strip()
+                if not objective:
+                    continue
+                role = str(raw_task.get("role") or "CodebaseExplorer").strip() or "CodebaseExplorer"
+                boundaries = str(raw_task.get("boundaries") or "").strip()
+                output_format = str(
+                    raw_task.get("output_format")
+                    or raw_task.get("expected_output")
+                    or "Concise structured summary with exact URLs or file:line citations"
+                ).strip()
+                try:
+                    req_budget = int(raw_task.get("max_tool_calls") or default_budget)
+                except (TypeError, ValueError):
+                    req_budget = default_budget
+                req_budget = max(1, min(req_budget, 20))
 
-            task_payload = {
-                "subagent_id": subagent_id,
-                "task_id": subagent_id,
-                "dispatch_call_id": t_id,
-                "dispatch_tool_name": "spawn_subagents",
-                "parent_agent_id": lead_id,
-                "target_agent_id": role,
-                "role": role,
-                "objective": objective,
-                "boundaries": boundaries,
-                "output_format": output_format,
-                "expected_output": output_format,
-                "context_artifacts": list(raw_task.get("context_artifacts") or []),
-                "context_notes": str(raw_task.get("context_notes") or ""),
-                "max_tool_calls": req_budget,
-                "delegation_depth": 1,
-                "inherited_max_depth": lead_max_depth,
-                "project_path": project_path,
-                "project_name": project_name,
-                "project_rules": project_rules,
-                "temperature": temperature,
-                "thread_id": thread_id,
-            }
-            pending_tasks.append(task_payload)
-            valid_for_call += 1
+                task_counter += 1
+                slug = re.sub(r"[^a-z0-9]+", "_", role.lower()).strip("_") or "agent"
+                subagent_id = f"sub_{task_counter}_{slug}_{batch_nonce}"
 
-            emit_stream(
-                writer,
-                {
-                    "event": "packet_transfer",
-                    "from": "orchestrator",
-                    "to": role,
-                    "type": "delegation",
+                task_payload = {
                     "subagent_id": subagent_id,
-                    "payload_summary": objective[:120],
-                },
-            )
+                    "task_id": subagent_id,
+                    "dispatch_call_id": t_id,
+                    "dispatch_tool_name": "spawn_subagents",
+                    "parent_agent_id": lead_id,
+                    "target_agent_id": role,
+                    "role": role,
+                    "objective": objective,
+                    "boundaries": boundaries,
+                    "output_format": output_format,
+                    "expected_output": output_format,
+                    "context_artifacts": list(raw_task.get("context_artifacts") or []),
+                    "context_notes": str(raw_task.get("context_notes") or ""),
+                    "max_tool_calls": req_budget,
+                    "delegation_depth": 1,
+                    "inherited_max_depth": lead_max_depth,
+                    "project_path": project_path,
+                    "project_name": project_name,
+                    "project_rules": project_rules,
+                    "temperature": temperature,
+                    "thread_id": thread_id,
+                }
+                pending_tasks.append(task_payload)
+                valid_for_call += 1
 
-        if valid_for_call > 0:
-            dispatch_call_ids.append(t_id)
-        else:
-            sibling_messages.append(
-                ToolMessage(
-                    content=(
-                        f"Error: No valid tasks dispatched for `spawn_subagents` "
-                        f"(either missing `objective` or `max_parallel_subagents={max_parallel}` limit reached)."
-                    ),
-                    name="spawn_subagents",
-                    tool_call_id=t_id,
+                emit_stream(
+                    writer,
+                    {
+                        "event": "packet_transfer",
+                        "from": "orchestrator",
+                        "to": role,
+                        "type": "delegation",
+                        "subagent_id": subagent_id,
+                        "payload_summary": objective[:120],
+                    },
                 )
-            )
+
+            if valid_for_call > 0:
+                dispatch_call_ids.append(t_id)
+            else:
+                sibling_messages.append(
+                    ToolMessage(
+                        content=(
+                            f"Error: No valid tasks dispatched for `spawn_subagents` "
+                            f"(either missing `objective` or `max_parallel_subagents={max_parallel}` limit reached)."
+                        ),
+                        name="spawn_subagents",
+                        tool_call_id=t_id,
+                    )
+                )
+
+    if collected_artifacts:
+        state_updates["artifacts"] = collected_artifacts
 
     return {
         "messages": sibling_messages,

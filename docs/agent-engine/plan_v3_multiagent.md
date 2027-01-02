@@ -193,7 +193,20 @@ Focused 5-step upgrade plan closing the real architectural gaps identified again
   - `git status -s` / `git check-ignore -v`: Scoped strictly to `backend/bludai/tools/{git_tools.py,registry.py}`, `backend/tests/test_git_tools.py`, `agents/{code_reviewer,coder}/{config.json,prompt.md}`, and `docs/agent-engine/plan_v3_multiagent.md`; secrets, `.bludai*`, `graphify-out/`, and `web-ui/dist/` gitignored; `web-ui/` untouched.
 
 ### Step 3 — MCP Client Support
-- **Status:** Pending
+- **Status:** `[BE]` Committed & Pushed (`[UI]` Pending)
+- **[BE] Commit:** `mcp support`
+- **[BE] Changed Files:**
+  - `backend/pyproject.toml`: Added optional dependency group `[project.optional-dependencies] mcp = ["mcp>=1.0.0"]` while keeping core startup working without `mcp` installed.
+  - `backend/bludai/schemas/agent_config.py`: Added `validate_mcp_http_url()` (blocking cloud metadata, link-local `169.254.0.0/16` & `fe80::/10`, unspecified, multicast, and external DNS rebinding while explicitly allowing `127.0.0.1` / `::1` / `localhost`), strict `MCPServerConfig` (`extra="forbid"`, slug name without `__`, env-var-name-only `env_vars` rejecting inline `KEY=VALUE` secrets, transport-specific field guards), and `capabilities.mcp_servers` (default empty, unique names per agent).
+  - `backend/bludai/engine/mcp_client.py` [NEW]: Added `is_mcp_available()`, `make_mcp_tool_name()` (`mcp__<server>__<tool>`, `<=64` chars), `MCPToolSession` / `open_mcp_session()` (per-run background asyncio loop + `AsyncExitStack`, stdio & Streamable HTTP connectors, connect/call timeouts, `MAX_MCP_TOOLS_PER_SERVER=32`, allowlist filtering, `require_approval` gating via LangGraph `interrupt()` + `approval_manager` scope `mcp:<server>`, secret redaction on errors, graceful degradation when `mcp` is missing or a server crashes, guaranteed cleanup on exit/cancel/interrupt), and `probe_agent_mcp_servers()`.
+  - `backend/bludai/engine/runtime.py` & `backend/bludai/core/graph.py`: Merged per-run MCP tools into worker & supervisor execution tool lists (and `{{allowed_tools}}`), applied existing `maybe_offload_output()` (`offload_threshold_chars`), preserved `GraphInterrupt` propagation on Lead tools, and closed MCP sessions in `finally`.
+  - `backend/bludai/api/agents_router.py`: Added read-only `GET /api/agents/{agent_id}/mcp-status` matching the exact shared status contract without leaking env var values/secrets; supported `capabilities.mcp_servers` (and flat `mcp_servers`) in `_extract_config_and_prompt()`.
+  - `backend/tests/test_mcp_client.py` [NEW]: Added 4 comprehensive test groups covering `MCPServerConfig` schema/SSRF/DNS-rebinding validation, `mcp__<server>__<tool>` namespacing & allowlisting, missing-`mcp` graceful degradation, partial-failure resilience + secret redaction, mid-call cancel cleanup, LangGraph `interrupt`/`Command(resume)` approval gating + `always_allow` + artifact offloading, and `GET /api/agents/{id}/mcp-status` contract.
+- **[BE] Verification:**
+  - `cd d:\Bludai\backend; $env:PYTHONIOENCODING="utf-8"; .\.venv\Scripts\python.exe -m unittest discover -s tests -v`: **PASS** (`Ran 92 tests in 10.648s — OK`, `exit 0`).
+  - Optional `mcp` package check in `backend/.venv`: `mcp_installed=False` — graceful degradation verified with `mcp` absent; stdio/HTTP protocol wrapping, offloading, cancellation teardown, and HITL approval verified via deterministic async stub sessions (live local stdio MCP server smoke check deferred until optional `pip install -e ".[mcp]"` is installed).
+  - `cd d:\Bludai; graphify update .`: **PASS** (`exit 0`).
+  - `git status -s` / `git check-ignore -v`: Scoped strictly to `backend/pyproject.toml`, `backend/bludai/{schemas/agent_config.py,engine/mcp_client.py,engine/runtime.py,core/graph.py,api/agents_router.py}`, `backend/tests/test_mcp_client.py`, and `docs/agent-engine/plan_v3_multiagent.md`; secrets, `.bludai*`, `graphify-out/`, and `web-ui/dist/` gitignored; `web-ui/` untouched.
 
 ### Step 4 — Rolling Context Compaction & Cache-Stable Prompt Layout
 - **Status:** Pending

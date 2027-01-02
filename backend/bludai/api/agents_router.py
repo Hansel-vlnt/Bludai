@@ -10,6 +10,7 @@ from bludai.core.graph import recompile_graph
 from bludai.core.path_sanitizer import InvalidPathError, PathTraversalError, safe_join_and_resolve
 from bludai.engine.guardrails import ALLOWED_PROMPT_PLACEHOLDERS, AgentValidationError
 from bludai.engine.loader import AgentBundle, AgentLoader, get_agent_loader
+from bludai.engine.mcp_client import probe_agent_mcp_servers
 from bludai.tools.registry import list_available_tools
 
 router = APIRouter(prefix="/api", tags=["agents"])
@@ -164,6 +165,8 @@ def _extract_config_and_prompt(
         cap_patch["allowed_tools"] = list(raw["tools"])
     if "allowed_subagents" in raw and "allowed_subagents" not in nested_cap and raw["allowed_subagents"] is not None:
         cap_patch["allowed_subagents"] = list(raw["allowed_subagents"])
+    if "mcp_servers" in raw and "mcp_servers" not in nested_cap and raw["mcp_servers"] is not None:
+        cap_patch["mcp_servers"] = list(raw["mcp_servers"])
     if cap_patch:
         _merge_section(cfg_dict, "capabilities", cap_patch)
 
@@ -189,6 +192,7 @@ def _extract_config_and_prompt(
         "color",
         "tools",
         "allowed_subagents",
+        "mcp_servers",
         *_STRUCTURED_SECTIONS,
         *_UI_META_KEYS,
     }
@@ -294,6 +298,16 @@ def get_agent(agent_id: str):
     if bundle is None:
         raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found.")
     return {"data": serialize_bundle(bundle)}
+
+
+@router.get("/agents/{agent_id}/mcp-status")
+def get_agent_mcp_status(agent_id: str):
+    """Read-only probe of configured MCP servers for an agent (never leaks env var values or secrets)."""
+    loader = get_agent_loader()
+    bundle = loader.get(agent_id)
+    if bundle is None:
+        raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found.")
+    return probe_agent_mcp_servers(bundle.id, bundle.config.capabilities.mcp_servers)
 
 
 @router.get("/agents/{agent_id}/files")

@@ -23,5 +23,8 @@ dependencies = [
     "langchain-openai>=1.6.2",
 ]
 
+[project.optional-dependencies]
+mcp = ["mcp>=1.0.0"]
+
 [project.scripts]
 bludai = "bludai.cli:main"
